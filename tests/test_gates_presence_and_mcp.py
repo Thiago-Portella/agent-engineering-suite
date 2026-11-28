@@ -80,6 +80,15 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
     assert stop_partial["decision"] == "continue"
 
     dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
+    # PreToolUse sozinho não limpa mais dirty_code antes da confirmação sem erro no PostToolUse
+    assert dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
+    dispatch_hook_event("post-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
+    # Como rs_file é novo módulo de produção, exige revisão independente assinada por subagentes revisores antes do allow
+    for rev_role, sub_id in (("spec-reviewer", "sub-rust-spec"), ("security-reviewer", "sub-rust-sec")):
+        dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})
+        dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": [str(rust_ws)], "lastUserInput": ""})
+        from suite.controllers.mcp_server import dispatch_mcp_tool
+        assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(rust_ws), "conv_id": sub_id, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "Rust OK"})["ok"] is True
     stop_after = dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})
     assert stop_after["decision"] == "allow"
 
@@ -87,9 +96,8 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
 def test_scenario_1_and_3_presence_mesh_blocks_unaligned_peer_and_keeps_repo_clean(tmp_path: Path) -> None:
     from suite.services.lifecycle_service import dispatch_hook_event
 
-    ws = tmp_path / "shared_repo"
+    ws = tmp_path / "ws_mesh"
     ws.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
 
     start_a = dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Refatorar"})
     assert start_a == {}

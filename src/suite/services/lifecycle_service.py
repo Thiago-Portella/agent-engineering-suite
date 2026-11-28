@@ -5,7 +5,11 @@ from typing import Any
 
 from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
-from suite.services.verification_service import evaluate_stop_gate, process_pre_tool_gate
+from suite.services.verification_service import (
+    evaluate_stop_gate,
+    process_post_tool_gate,
+    process_pre_tool_gate,
+)
 
 
 def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -25,6 +29,9 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         if pres_res.get("decision") == "deny":
             return pres_res
         return process_pre_tool_gate(payload)
+
+    if ev == "post-tool":
+        return process_post_tool_gate(payload)
 
     if ev == "stop":
         ver_res = evaluate_stop_gate(payload)

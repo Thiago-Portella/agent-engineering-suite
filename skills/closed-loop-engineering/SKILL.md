@@ -40,7 +40,7 @@ Deve conter obrigatoriamente:
 ## 4. Instrumento de Voo Único (`tools/dev.py doctor` e `check`)
 1. **`doctor`:** Valida versão do runtime, dependências, ausência de artefatos indevidos e integridade relacional SQLite (`PRAGMA integrity_check == [('ok',)]` e `PRAGMA foreign_key_check == []`).
 2. **`build --if-stale` (quando aplicável):** Compara `mtime` real das fontes contra artefatos empacotados (nunca apenas `exists()`).
-3. **`check`:** Executa `doctor`, valida `Role:`, limite de 250 linhas, ausência de `utils`/`helpers`, higiene de comentários, sincronia de `docs/ARCHITECTURE.md`, auto-teste `test_manual_sync` e 100% da suíte de testes sem filtros parciais.
+3. **`check`:** Executa `doctor`, valida `Role:`, limite de 250 linhas, ausência de `utils`/`helpers`, higiene de comentários, sincronia de `docs/ARCHITECTURE.md`, auto-teste `test_manual_sync`, **Orçamento de Velocidade de Testes** (AST anti-`venv`/`sleep` + `--durations=5` dentro dos tetos) e 100% da suíte sem filtros parciais.
 
 ---
 

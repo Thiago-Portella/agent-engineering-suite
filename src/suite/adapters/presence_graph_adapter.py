@@ -18,18 +18,32 @@ class PresenceGraphAdapter:
     def __init__(self, store: PresenceStoreAdapter) -> None:
         self.store = store
 
-    def record_subagent_spawn(self, parent_id: str, repo_root: str, now_ts: float) -> None:
+    def record_subagent_spawn(
+        self,
+        parent_id: str,
+        repo_root: str,
+        now_ts: float,
+        agent_role: str = "subagent",
+        slots: int = 1,
+    ) -> None:
         root_id = self.store.get_root_session_id(parent_id)
-        with closing(self.store.connect()) as conn, conn:
-            conn.execute(
-                "DELETE FROM subagent_spawns WHERE spawned_at < ?",
-                (now_ts - SUBAGENT_GRACE_SECONDS * 2,),
-            )
-            conn.execute(
-                "INSERT INTO subagent_spawns (parent_id, root_session_id, repo_root, spawned_at) "
-                "VALUES (?, ?, ?, ?)",
-                (parent_id, root_id, repo_root, now_ts),
-            )
+        safe_slots = max(1, int(slots))
+        with closing(self.store.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM subagent_spawns WHERE spawned_at < ? OR remaining_slots <= 0",
+                    (now_ts - SUBAGENT_GRACE_SECONDS * 2,),
+                )
+                conn.execute(
+                    "INSERT INTO subagent_spawns (parent_id, root_session_id, agent_role, remaining_slots, repo_root, spawned_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (parent_id, root_id, (agent_role or "subagent").strip().lower(), safe_slots, repo_root, now_ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def list_active_peers(
         self,
@@ -129,26 +143,32 @@ class PresenceGraphAdapter:
     ) -> None:
         sender_root = self.store.get_root_session_id(sender_id)
         recipient_root = self.store.get_root_session_id(recipient_id)
-        with closing(self.store.connect()) as conn, conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO agent_handshakes "
-                "(sender_id, recipient_id, repo_root, message_excerpt, sent_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (sender_root, recipient_root, repo_root, message_text[:200], now_ts),
-            )
-            conn.execute(
-                "INSERT INTO agent_file_alignments "
-                "(sender_root_id, recipient_root_id, repo_root, message_text, sent_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                (sender_root, recipient_root, repo_root, message_text, now_ts),
-            )
+        with closing(self.store.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO agent_handshakes "
+                    "(sender_id, recipient_id, repo_root, message_excerpt, sent_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (sender_root, recipient_root, repo_root, message_text[:200], now_ts),
+                )
+                conn.execute(
+                    "INSERT INTO agent_file_alignments "
+                    "(sender_root_id, recipient_root_id, repo_root, message_text, sent_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (sender_root, recipient_root, repo_root, message_text, now_ts),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
     def record_touched_file(
         self, conversation_id: str, repo_root: str, rel_path: str, now_ts: float
     ) -> None:
         if not rel_path:
             return
-        with closing(self.store.connect()) as conn, conn:
+        with closing(self.store.connect()) as conn:
             conn.execute(
                 "INSERT OR REPLACE INTO agent_touched_files "
                 "(conversation_id, repo_root, rel_path, touched_at) VALUES (?, ?, ?, ?)",

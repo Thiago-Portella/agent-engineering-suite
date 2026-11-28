@@ -4,7 +4,6 @@ description: Subagente que pesquisa documentação atualizada de bibliotecas e f
 tools:
     - send_message
     - read_file
-    - list_dir
     - write_file
     - search_web
     - run_command

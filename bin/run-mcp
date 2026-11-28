@@ -2,20 +2,28 @@
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 export PLUGIN_ROOT
-DATA_DIR="${SUITE_DATA_DIR:-${PLUGIN_DATA:-$HOME/.gemini/plugin-data/agent-engineering-suite}}"
+if [ -n "${SUITE_DATA_DIR:-}" ]; then DATA_DIR="$SUITE_DATA_DIR"
+elif [ -n "${PLUGIN_DATA:-}" ]; then DATA_DIR="$PLUGIN_DATA"
+elif [ -d "$HOME/.gemini/antigravity/plugin_data" ]; then DATA_DIR="$HOME/.gemini/antigravity/plugin_data/agent-engineering-suite"
+else DATA_DIR="$HOME/.gemini/plugin-data/agent-engineering-suite"; fi
 SYS_PY=""
-if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
-  SYS_PY="python3"
-elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
-  SYS_PY="python"
-elif [ "${OS:-}" = "Windows_NT" ] && command -v cmd.exe >/dev/null 2>&1; then
-  exec cmd.exe //c "$PLUGIN_ROOT\\bin\\run-mcp.cmd" "$@"
-fi
-if [ -x "$DATA_DIR/.venv/bin/python" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ] && [ -n "$SYS_PY" ]; then
-  REQ_SHA=$("$SYS_PY" -B "$PLUGIN_ROOT/src/suite/adapters/plugin_data_paths.py" 2>/dev/null)
-  READY_SHA=$(cat "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null | tr -d ' \r\n')
-  if [ -n "$REQ_SHA" ] && [ "$REQ_SHA" = "$READY_SHA" ]; then
-    exec "$DATA_DIR/.venv/bin/python" -B "$PLUGIN_ROOT/src/suite/controllers/mcp_server.py" "$@"
+for cand in python3 python /c/Python314/python.exe /c/Python313/python.exe /c/Python312/python.exe /c/Python311/python.exe; do
+  resolved=$(command -v "$cand" 2>/dev/null || echo "$cand")
+  case "$resolved" in
+    *WindowsApps*|*windowsapps*) continue ;;
+  esac
+  if [ -x "$resolved" ] && "$resolved" -c "import sys" >/dev/null 2>&1; then
+    SYS_PY="$resolved"
+    break
   fi
-fi
+done
+for vpy in "$DATA_DIR/.venv/bin/python" "$DATA_DIR/.venv/Scripts/python.exe"; do
+  if [ -x "$vpy" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ] && [ -n "$SYS_PY" ]; then
+    REQ_SHA=$("$SYS_PY" -B "$PLUGIN_ROOT/src/suite/adapters/plugin_data_paths.py" 2>/dev/null | tr -d ' \r\n')
+    READY_SHA=$(cat "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null | tr -d ' \r\n')
+    if [ -n "$REQ_SHA" ] && [ "$REQ_SHA" = "$READY_SHA" ]; then
+      exec "$vpy" -B "$PLUGIN_ROOT/src/suite/controllers/mcp_server.py" "$@"
+    fi
+  fi
+done
 exec "$SYS_PY" -B "$PLUGIN_ROOT/src/suite/controllers/mcp_server.py" "$@"

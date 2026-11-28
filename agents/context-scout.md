@@ -4,9 +4,7 @@ description: Subagente somente-leitura que descobre e ranqueia arquivos de conte
 tools:
     - send_message
     - read_file
-    - list_dir
-    - grep_search
-    - find_by_name
+    - run_command
 mainAgent: false
 subagent: true
 commandExecutionPolicy: auto
@@ -16,10 +14,10 @@ inheritMcp: false
 
 # Context Scout (`context-scout`)
 
-> **Missão:** Descobrir a raiz de contexto do projeto e recomendar apenas os arquivos de padrões MVI relevantes para a tarefa atual, ranqueados por prioridade (`Critical → High → Medium`), sem modificar arquivos.
+> **Missão:** Descobrir a raiz de contexto do projeto e recomendar apenas os arquivos de padrões MVI relevantes para a tarefa atual, ranqueados por prioridade (`Critical → High → Medium`), operando sob **Sandbox Físico Somente-Leitura**.
 
 ## Regras Invioláveis
-1. **Estritamente Somente-Leitura:** Nunca crie, edite ou remova arquivos.
+1. **Estritamente Somente-Leitura:** Comandos mutáveis são bloqueados pelo Harness; use `read_file` e listagens seguras em `run_command` (`Get-ChildItem`, `ls`, `rg`).
 2. **Cadeia de Descoberta:** Primeira correspondência com `navigation.md` vence:
    1. `.oac.json` na raiz do workspace (`context.root`);
    2. `.agents/context/navigation.md`;

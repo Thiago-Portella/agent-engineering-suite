@@ -1,7 +1,7 @@
 {
   "name": "agent-engineering-suite",
   "displayName": "Agent Engineering Suite (Closed-Loop, MVI, Presence & Telemetry)",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Suíte generalista unificada de engenharia assistida por agentes: metodologia em Loop Fechado, contexto modular MVI, 10 agentes especialistas, 12 skills, coordenação multi-agente, gates multi-stack, servidor MCP + CLI e auto-update silencioso via Git.",
   "author": {
     "name": "Thiago Portella",

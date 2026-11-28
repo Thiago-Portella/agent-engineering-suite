@@ -5,9 +5,9 @@ Suíte generalista unificada e multiplataforma (Windows, Linux e macOS) para eng
 - **Engenharia em Loop Fechado:** Os 5 Movimentos antes do código, decisões congeladas (`**Decided**`), vocabulário estrito de papéis de módulo (`Role:`), limite de 250 linhas para arquivos novos, `docs/ARCHITECTURE.md` acessível e instrumento de voo único (`tools/dev.py check`).
 - **Contexto Modular MVI & Orquestração:** Descoberta e extração de padrões locais em `.agents/context/` (`< 200` linhas por documento) + 10 agentes especialistas e 12 skills com nomes limpos.
 - **Coordenação Multi-Agente (`[PRESENCE-MESH]`):** Prevenção determinística de colisão de arquivos entre sessões paralelas de topo em SQLite WAL.
-- **Zero-Bug Gates Multi-Stack:** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), além de Gate `Stop` que reconhece a suíte completa de cada stack (`pytest`, `npm/pnpm/yarn/bun test`, `cargo test`, `go test ./...`, `dotnet test`).
+- **Zero-Bug Gates Multi-Stack (Zero Falso-Verde):** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), validação pós-execução via `PostToolUse` sem válvula de escape, mutação AST incremental automática em políticas puras e acoplamento criptográfico SHA-256 exigindo revisão independente (`spec-reviewer` + `security-reviewer`) em mudanças não-triviais.
 - **Arquiteto de Telemetria MCP:** Radiografia automática, migração `.jsonl` -> SQLite WAL (5 tabelas + 4 índices) e revisão supervisionada por Duplo Gatilho.
-- **Runtime Isolado + Auto-Update Silencioso:** `.venv` gerenciada fora do repositório (`$PLUGIN_DATA/.venv`) e atualização silenciosa em background a cada 24h via `git fetch` + `git pull --ff-only`.
+- **Runtime Isolado, Auto-Reparo & Invisibilidade Total:** `.venv` gerenciada e auto-reparável (`ensurepip`) fora do repositório (`$PLUGIN_DATA/.venv`), subprocessos 100% silenciosos no Windows (`CREATE_NO_WINDOW` + `SW_HIDE`, zero janela visível) e atualização em background a cada 24h via `git fetch` + `git pull --ff-only`.
 
 ---
 
@@ -46,6 +46,9 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 - `suite_update` / `bin/suite-cli update --now`
 - `presence_status` / `bin/suite-cli presence status --workspace .`
 - `check_code_gates` / `bin/suite-cli check-gates --file-path <arquivo>`
+- `verify_full_suite` / `bin/suite-cli verify --workspace . --conv-id <id>`
+- `record_review_verdict` / `bin/suite-cli review-verdict --workspace . --conv-id <sub_id> --reviewer-role <spec-reviewer|security-reviewer> --verdict APPROVED --summary "..."`
+- `gate_status` / `bin/suite-cli gate-status --workspace . --conv-id <id>`
 - `run_mutation_check` / `bin/suite-cli mutation-check --target-file <arquivo> --test-command "<cmd>"`
 - `telemetry_scan`, `telemetry_migrate_jsonl`, `telemetry_verify`, `telemetry_register_plugin`
 

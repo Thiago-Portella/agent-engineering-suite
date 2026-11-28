@@ -4,7 +4,11 @@ set "SCRIPT_DIR=%~dp0"
 for %%I in ("%SCRIPT_DIR%..") do set "PLUGIN_ROOT=%%~fI"
 if defined SUITE_DATA_DIR goto use_suite_dir
 if defined PLUGIN_DATA goto use_plugin_dir
-set "DATA_DIR=%USERPROFILE%\.gemini\plugin-data\agent-engineering-suite"
+if exist "%USERPROFILE%\.gemini\antigravity\plugin_data" (
+    set "DATA_DIR=%USERPROFILE%\.gemini\antigravity\plugin_data\agent-engineering-suite"
+) else (
+    set "DATA_DIR=%USERPROFILE%\.gemini\plugin-data\agent-engineering-suite"
+)
 goto find_python
 :use_suite_dir
 set "DATA_DIR=%SUITE_DATA_DIR%"
@@ -13,13 +17,14 @@ goto find_python
 set "DATA_DIR=%PLUGIN_DATA%"
 :find_python
 set "PY_CMD="
-py -3 -c "import sys" >nul 2>nul
-if not errorlevel 1 set "PY_CMD=py -3"
-if defined PY_CMD goto check_venv
-python -c "import sys" >nul 2>nul
-if not errorlevel 1 set "PY_CMD=python"
+for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined PY_CMD set "PY_CMD=py -3"
 if defined PY_CMD goto check_venv
 for /f "delims=" %%P in ('dir /b /ad /o-n C:\Python* 2^>nul') do if not defined PY_CMD if exist "C:\%%P\python.exe" set "PY_CMD=C:\%%P\python.exe"
+if defined PY_CMD goto check_venv
+for /f "delims=" %%P in ('where python.exe 2^>nul') do (
+    echo %%P | findstr /i "WindowsApps" >nul
+    if errorlevel 1 if not defined PY_CMD set "PY_CMD=%%P"
+)
 if not defined PY_CMD set "PY_CMD=python3"
 :check_venv
 if not exist "%DATA_DIR%\.venv\Scripts\python.exe" goto run_sys

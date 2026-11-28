@@ -1,0 +1,243 @@
+# Role: adapter
+"""Adaptador SQLite WAL transacional (BEGIN IMMEDIATE) sem conexão aninhada e com unicidade de conversa revisora."""
+
+import hashlib
+import json
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from pathlib import Path
+from typing import Any
+
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.policies.agent_gate_policy import (
+    compute_files_snapshot_digest,
+    normalize_agent_role,
+    validate_review_verdict_submission,
+)
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+class VerificationStoreAdapter:
+    """Persiste atomicamente estado de dirty_code, arquivos tocados e vereditos de revisão no SQLite WAL."""
+
+    def __init__(self, store: PresenceStoreAdapter | None = None) -> None:
+        self.store = store or PresenceStoreAdapter()
+
+    @contextmanager
+    def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        with closing(self.store.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
+    def resolve_tree_identity(self, conv_id: str) -> tuple[str, str]:
+        """Retorna (root_session_id, agent_role) da conversa."""
+        return self.store.get_session_identity(conv_id or "default")
+
+    def get_tree_state(self, root_session_id: str) -> dict[str, Any]:
+        """Lê o estado consolidado de verificação da árvore da sessão."""
+        root_id = root_session_id or "default"
+        with closing(self.store.connect()) as conn:
+            row = conn.execute("SELECT * FROM verification_trees WHERE root_session_id = ?", (root_id,)).fetchone()
+            verdicts = conn.execute(
+                "SELECT reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at "
+                "FROM review_verdicts WHERE root_session_id = ?",
+                (root_id,),
+            ).fetchall()
+        vmap = {
+            r["reviewer_role"]: {
+                "reviewer_conv_id": r["reviewer_conv_id"],
+                "verdict": r["verdict"],
+                "files_digest": r["files_digest"],
+                "summary": r["summary"],
+                "recorded_at": r["recorded_at"],
+            }
+            for r in verdicts
+        }
+        if row is None:
+            return {
+                "root_session_id": root_id,
+                "repo_root": "",
+                "dirty_code": False,
+                "new_prod_files": [],
+                "touched_files": [],
+                "pre_cmd_snapshot": [],
+                "last_edit_ts": 0.0,
+                "last_verified_ts": 0.0,
+                "last_verified_cmd": "",
+                "last_verified_digest": "",
+                "verdicts": vmap,
+            }
+        return {
+            "root_session_id": root_id,
+            "repo_root": row["repo_root"],
+            "dirty_code": bool(row["dirty_code"]),
+            "new_prod_files": json.loads(row["new_prod_files_json"] or "[]"),
+            "touched_files": json.loads(row["touched_files_json"] or "[]"),
+            "pre_cmd_snapshot": json.loads(row["pre_cmd_snapshot_json"] or "[]"),
+            "last_edit_ts": float(row["last_edit_ts"] or 0.0),
+            "last_verified_ts": float(row["last_verified_ts"] or 0.0),
+            "last_verified_cmd": row["last_verified_cmd"],
+            "last_verified_digest": row["last_verified_digest"],
+            "verdicts": vmap,
+        }
+
+    def mark_tree_dirty(
+        self, conv_id: str, file_path: str, is_new_file: bool = False, repo_root: str = ""
+    ) -> str:
+        """Marca a árvore como suja em transação BEGIN IMMEDIATE única (zero lost update entre subagentes)."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        norm_path = str(Path(file_path).resolve(strict=False))
+        now = time.time()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, "
+                "last_verified_ts, last_verified_cmd, last_verified_digest "
+                "FROM verification_trees WHERE root_session_id = ?",
+                (root_id,),
+            ).fetchone()
+            touched = json.loads(row["touched_files_json"] or "[]") if row else []
+            new_prod = json.loads(row["new_prod_files_json"] or "[]") if row else []
+            pre_snap = row["pre_cmd_snapshot_json"] if row else "[]"
+            ver_ts = float(row["last_verified_ts"] or 0.0) if row else 0.0
+            ver_cmd = row["last_verified_cmd"] if row else ""
+            ver_dig = row["last_verified_digest"] if row else ""
+
+            if norm_path not in touched:
+                touched.append(norm_path)
+            if is_new_file and is_production_code_file(norm_path) and norm_path not in new_prod:
+                new_prod.append(norm_path)
+
+            conn.execute(
+                """
+                INSERT INTO verification_trees (
+                    root_session_id, repo_root, dirty_code, new_prod_files_json,
+                    touched_files_json, pre_cmd_snapshot_json, last_edit_ts,
+                    last_verified_ts, last_verified_cmd, last_verified_digest
+                ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(root_session_id) DO UPDATE SET
+                    repo_root = CASE WHEN excluded.repo_root != '' THEN excluded.repo_root ELSE verification_trees.repo_root END,
+                    dirty_code = 1,
+                    new_prod_files_json = excluded.new_prod_files_json,
+                    touched_files_json = excluded.touched_files_json,
+                    last_edit_ts = excluded.last_edit_ts
+                """,
+                (
+                    root_id,
+                    repo_root,
+                    json.dumps(new_prod[-80:], ensure_ascii=False),
+                    json.dumps(touched[-120:], ensure_ascii=False),
+                    pre_snap,
+                    now,
+                    ver_ts,
+                    ver_cmd,
+                    ver_dig,
+                ),
+            )
+        return root_id
+
+    def save_pre_command_snapshot(self, conv_id: str, entries: list[tuple[str, str]]) -> None:
+        """Salva o snapshot SHA-256 dos arquivos de código antes de run_command."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json)
+                VALUES (?, ?)
+                ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json
+                """,
+                (root_id, json.dumps(entries, ensure_ascii=False)),
+            )
+
+    def mark_tree_verified(self, conv_id: str, command: str, files_digest: str) -> None:
+        """Limpa dirty_code apenas após execução confirmada com exit 0 e assina o digest verificado."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        now = time.time()
+        with self._immediate_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO verification_trees (
+                    root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest
+                ) VALUES (?, 0, ?, ?, ?)
+                ON CONFLICT(root_session_id) DO UPDATE SET
+                    dirty_code = 0,
+                    last_verified_ts = excluded.last_verified_ts,
+                    last_verified_cmd = excluded.last_verified_cmd,
+                    last_verified_digest = excluded.last_verified_digest
+                """,
+                (root_id, now, command[:300], files_digest),
+            )
+
+    def compute_candidate_entries_and_digest(
+        self, candidate_paths: list[str]
+    ) -> tuple[list[tuple[str, str]], str]:
+        """Calcula [(caminho_abs_norm, sha256)] e o digest consolidado SHA-256."""
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for raw in candidate_paths:
+            p = Path(raw).resolve(strict=False)
+            key = str(p)
+            if key not in seen and p.suffix.lower() in CODE_EXTENSIONS and p.is_file():
+                seen.add(key)
+                entries.append((key, _sha256_file(p)))
+        return entries, compute_files_snapshot_digest(entries)
+
+    def record_signed_verdict(
+        self, conv_id: str, claimed_role: str, verdict: str, files_digest: str, summary: str
+    ) -> dict[str, Any]:
+        """Valida anti-spoofing, exige conversas revisoras distintas por papel e persiste selo criptográfico."""
+        root_id, actual_role = self.resolve_tree_identity(conv_id)
+        spoof_err = validate_review_verdict_submission(
+            conv_id=conv_id,
+            root_session_id=root_id,
+            actual_session_role=actual_role,
+            claimed_reviewer_role=claimed_role,
+            verdict=verdict,
+        )
+        if spoof_err:
+            return {"ok": False, "error": spoof_err}
+        norm_role = normalize_agent_role(claimed_role)
+        norm_verdict = verdict.strip().upper()
+        now = time.time()
+        with self._immediate_tx() as conn:
+            other = conn.execute(
+                "SELECT reviewer_role FROM review_verdicts "
+                "WHERE root_session_id = ? AND reviewer_conv_id = ? AND reviewer_role != ?",
+                (root_id, conv_id, norm_role),
+            ).fetchone()
+            if other is not None:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Anti-Spoofing: a conversa '{conv_id}' já assinou como '{other['reviewer_role']}' "
+                        "e não pode acumular dois papéis de revisão independente."
+                    ),
+                }
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO review_verdicts (
+                    root_session_id, reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (root_id, norm_role, conv_id, norm_verdict, files_digest, summary[:500], now),
+            )
+        return {
+            "ok": True,
+            "root_session_id": root_id,
+            "reviewer_role": norm_role,
+            "verdict": norm_verdict,
+            "files_digest": files_digest,
+        }

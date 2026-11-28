@@ -1,11 +1,12 @@
 # Role: adapter
-"""Adaptador SQLite WAL em PLUGIN_DATA com closing() explícito e verificação rápida de esquema."""
+"""Adaptador SQLite WAL em PLUGIN_DATA com papéis de sessão, fila tipada de subagentes e esquemas de verificação."""
 
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
 from suite.adapters.plugin_data_paths import presence_db_path
+from suite.policies.agent_gate_policy import normalize_agent_role
 
 ACTIVE_HEARTBEAT_TTL_SECONDS = 180.0
 IDLE_FILE_TTL_SECONDS = 1200.0
@@ -15,6 +16,7 @@ SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_sessions (
     conversation_id TEXT PRIMARY KEY,
     root_session_id TEXT NOT NULL DEFAULT '',
+    agent_role TEXT NOT NULL DEFAULT 'main',
     repo_root TEXT NOT NULL,
     workspace_path TEXT NOT NULL,
     model_name TEXT NOT NULL,
@@ -56,8 +58,32 @@ CREATE INDEX IF NOT EXISTS idx_alignments_pair
 CREATE TABLE IF NOT EXISTS subagent_spawns (
     parent_id TEXT NOT NULL,
     root_session_id TEXT NOT NULL DEFAULT '',
+    agent_role TEXT NOT NULL DEFAULT 'subagent',
+    remaining_slots INTEGER NOT NULL DEFAULT 1,
     repo_root TEXT NOT NULL,
     spawned_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_trees (
+    root_session_id TEXT PRIMARY KEY,
+    repo_root TEXT NOT NULL DEFAULT '',
+    dirty_code INTEGER NOT NULL DEFAULT 0,
+    new_prod_files_json TEXT NOT NULL DEFAULT '[]',
+    touched_files_json TEXT NOT NULL DEFAULT '[]',
+    pre_cmd_snapshot_json TEXT NOT NULL DEFAULT '[]',
+    last_edit_ts REAL NOT NULL DEFAULT 0.0,
+    last_verified_ts REAL NOT NULL DEFAULT 0.0,
+    last_verified_cmd TEXT NOT NULL DEFAULT '',
+    last_verified_digest TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS review_verdicts (
+    root_session_id TEXT NOT NULL,
+    reviewer_role TEXT NOT NULL,
+    reviewer_conv_id TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    files_digest TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    recorded_at REAL NOT NULL,
+    PRIMARY KEY (root_session_id, reviewer_role)
 );
 """
 
@@ -71,7 +97,7 @@ class PresenceStoreAdapter:
         self._ensure_schema()
 
     def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -81,29 +107,35 @@ class PresenceStoreAdapter:
 
     def _ensure_schema(self) -> None:
         with closing(self.connect()) as conn:
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subagent_spawns'"
-            ).fetchone()
-            if exists is None:
-                with conn:
-                    conn.executescript(SCHEMA_SQL)
+            conn.executescript(SCHEMA_SQL)
+            sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()}
+            if "agent_role" not in sess_cols:
+                conn.execute("ALTER TABLE agent_sessions ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'main'")
+            spawn_cols = {r["name"] for r in conn.execute("PRAGMA table_info(subagent_spawns)").fetchall()}
+            if "agent_role" not in spawn_cols:
+                conn.execute("ALTER TABLE subagent_spawns ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'subagent'")
+            if "remaining_slots" not in spawn_cols:
+                conn.execute("ALTER TABLE subagent_spawns ADD COLUMN remaining_slots INTEGER NOT NULL DEFAULT 1")
 
-    def _resolve_root_for_new_session(
+    def _resolve_root_and_role_for_new_session(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, current_task: str, now_ts: float
-    ) -> str:
-        # Chats iniciados explicitamente pelo humano possuem lastUserInput preenchido e são raízes de topo
+    ) -> tuple[str, str]:
         if current_task:
-            return conversation_id
+            return conversation_id, "main"
         cutoff = now_ts - SUBAGENT_GRACE_SECONDS
         spawn = conn.execute(
-            "SELECT rowid, parent_id, root_session_id FROM subagent_spawns "
-            "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? "
-            "ORDER BY spawned_at DESC LIMIT 1",
+            "SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns "
+            "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 "
+            "ORDER BY spawned_at ASC LIMIT 1",
             (repo_root, cutoff, conversation_id),
         ).fetchone()
         if spawn is not None:
-            conn.execute("DELETE FROM subagent_spawns WHERE rowid = ?", (spawn["rowid"],))
-            return spawn["root_session_id"] or spawn["parent_id"]
+            rem = int(spawn["remaining_slots"]) - 1
+            if rem <= 0:
+                conn.execute("DELETE FROM subagent_spawns WHERE rowid = ?", (spawn["rowid"],))
+            else:
+                conn.execute("UPDATE subagent_spawns SET remaining_slots = ? WHERE rowid = ?", (rem, spawn["rowid"]))
+            return (spawn["root_session_id"] or spawn["parent_id"]), normalize_agent_role(spawn["agent_role"])
         active_cutoff = now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS
         top_active = conn.execute(
             "SELECT DISTINCT root_session_id FROM agent_sessions "
@@ -112,8 +144,8 @@ class PresenceStoreAdapter:
             (repo_root, conversation_id, active_cutoff),
         ).fetchall()
         if len(top_active) == 1:
-            return top_active[0]["root_session_id"]
-        return conversation_id
+            return top_active[0]["root_session_id"], "subagent"
+        return conversation_id, "main"
 
     def upsert_session(
         self,
@@ -125,41 +157,55 @@ class PresenceStoreAdapter:
         status: str,
         now_ts: float,
     ) -> str:
-        with closing(self.connect()) as conn, conn:
-            existing = conn.execute(
-                "SELECT conversation_id, root_session_id, current_task "
-                "FROM agent_sessions WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
-            if existing is None:
-                root_id = self._resolve_root_for_new_session(
-                    conn, conversation_id, repo_root, current_task, now_ts
-                )
-                conn.execute(
-                    "INSERT INTO agent_sessions ("
-                    "conversation_id, root_session_id, repo_root, workspace_path, "
-                    "model_name, current_task, status, started_at, last_heartbeat_at"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (conversation_id, root_id, repo_root, workspace_path, model_name, current_task, status, now_ts, now_ts),
-                )
-            else:
-                root_id = existing["root_session_id"] or conversation_id
-                task_to_save = current_task or existing["current_task"]
-                conn.execute(
-                    "UPDATE agent_sessions SET root_session_id = ?, repo_root = ?, workspace_path = ?, "
-                    "model_name = ?, current_task = ?, status = ?, last_heartbeat_at = ? "
-                    "WHERE conversation_id = ?",
-                    (root_id, repo_root, workspace_path, model_name, task_to_save, status, now_ts, conversation_id),
-                )
-            return root_id
+        with closing(self.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT conversation_id, root_session_id, agent_role, current_task "
+                    "FROM agent_sessions WHERE conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                if existing is None:
+                    root_id, ag_role = self._resolve_root_and_role_for_new_session(
+                        conn, conversation_id, repo_root, current_task, now_ts
+                    )
+                    conn.execute(
+                        "INSERT INTO agent_sessions ("
+                        "conversation_id, root_session_id, agent_role, repo_root, workspace_path, "
+                        "model_name, current_task, status, started_at, last_heartbeat_at"
+                        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (conversation_id, root_id, ag_role, repo_root, workspace_path, model_name, current_task, status, now_ts, now_ts),
+                    )
+                else:
+                    root_id = existing["root_session_id"] or conversation_id
+                    task_to_save = current_task or existing["current_task"]
+                    conn.execute(
+                        "UPDATE agent_sessions SET root_session_id = ?, repo_root = ?, workspace_path = ?, "
+                        "model_name = ?, current_task = ?, status = ?, last_heartbeat_at = ? "
+                        "WHERE conversation_id = ?",
+                        (root_id, repo_root, workspace_path, model_name, task_to_save, status, now_ts, conversation_id),
+                    )
+                conn.execute("COMMIT")
+                return root_id
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
 
-    def get_root_session_id(self, conversation_id: str) -> str:
+    def get_session_identity(self, conversation_id: str) -> tuple[str, str]:
+        """Retorna (root_session_id, agent_role) da sessão consultada."""
+        if not conversation_id:
+            return "default", "main"
         with closing(self.connect()) as conn:
             row = conn.execute(
-                "SELECT root_session_id FROM agent_sessions WHERE conversation_id = ?",
+                "SELECT root_session_id, agent_role FROM agent_sessions WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
-            return row["root_session_id"] if (row and row["root_session_id"]) else conversation_id
+            if row:
+                return (row["root_session_id"] or conversation_id), normalize_agent_role(row["agent_role"])
+            return conversation_id, "main"
+
+    def get_root_session_id(self, conversation_id: str) -> str:
+        return self.get_session_identity(conversation_id)[0]
 
     def get_notified_hash(self, conversation_id: str) -> str:
         with closing(self.connect()) as conn:
@@ -170,14 +216,14 @@ class PresenceStoreAdapter:
             return row["last_notified_peers_hash"] if row else ""
 
     def update_notified_hash(self, conversation_id: str, peers_hash: str) -> None:
-        with closing(self.connect()) as conn, conn:
+        with closing(self.connect()) as conn:
             conn.execute(
                 "UPDATE agent_sessions SET last_notified_peers_hash = ? WHERE conversation_id = ?",
                 (peers_hash, conversation_id),
             )
 
     def mark_session_status(self, conversation_id: str, status: str, now_ts: float) -> None:
-        with closing(self.connect()) as conn, conn:
+        with closing(self.connect()) as conn:
             conn.execute(
                 "UPDATE agent_sessions SET status = ?, last_heartbeat_at = ? WHERE conversation_id = ?",
                 (status, now_ts, conversation_id),
@@ -185,6 +231,6 @@ class PresenceStoreAdapter:
 
     def clear_stale(self, now_ts: float, ttl_sec: float = IDLE_FILE_TTL_SECONDS) -> int:
         cutoff = now_ts - ttl_sec
-        with closing(self.connect()) as conn, conn:
+        with closing(self.connect()) as conn:
             cur = conn.execute("DELETE FROM agent_sessions WHERE last_heartbeat_at < ?", (cutoff,))
             return cur.rowcount

@@ -55,6 +55,51 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
     assert found_agents == EXPECTED_AGENTS
     assert found_skills == EXPECTED_SKILLS
 
+    valid_agy_tools = {
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+        "send_message",
+        "invoke_subagent",
+        "manage_subagents",
+        "define_subagent",
+        "run_workflow",
+        "swarm",
+        "ask_question",
+        "schedule",
+        "manage_task",
+        "search_web",
+        "search_marketplace",
+        "list_plugin_accounts",
+        "call_mcp_tool",
+        "list_resources",
+        "read_resource",
+    }
+    readonly_agents = {"spec-reviewer", "security-reviewer", "context-scout"}
+    mcp_enabled_agents = {"spec-reviewer", "security-reviewer", "telemetry-reviewer"}
+
+    for ag_path in (ROOT / "agents").glob("*.md"):
+        raw = ag_path.read_text(encoding="utf-8")
+        frontmatter = raw.split("---", 2)[1]
+        declared_tools = [
+            ln.strip()[2:].strip()
+            for ln in frontmatter.splitlines()
+            if ln.strip().startswith("- ")
+        ]
+        unknown = set(declared_tools) - valid_agy_tools
+        assert not unknown, f"{ag_path.name} declara ferramentas inexistentes no runtime: {sorted(unknown)}"
+        if ag_path.stem in readonly_agents:
+            assert not ({"write_file", "edit_file", "invoke_subagent", "define_subagent"} & set(declared_tools)), (
+                f"{ag_path.name} somente-leitura não pode ter ferramentas de escrita/spawn"
+            )
+            assert "run_command" in declared_tools, f"{ag_path.name} precisa de run_command (protegido pelo hook read-only)"
+        if ag_path.stem in mcp_enabled_agents:
+            assert "inheritMcp: true" in frontmatter
+            assert {"call_mcp_tool", "list_resources", "read_resource"}.issubset(set(declared_tools))
+        if ag_path.stem == "orchestrator":
+            assert "swarm" in declared_tools
+
     # Zero caminhos locais fixos ou prefixos legados oac- nos nomes
     for md_file in [*(ROOT / "agents").glob("*.md"), *(ROOT / "skills").rglob("*.md"), ROOT / "rules" / "AGENTS.md"]:
         txt = md_file.read_text(encoding="utf-8")
@@ -71,7 +116,7 @@ def test_plugin_manifest_and_hooks_schema_validity() -> None:
     hooks = json.loads((ROOT / "hooks.json").read_text(encoding="utf-8"))
     suite_hooks = hooks["agent-engineering-suite"]
     assert suite_hooks["enabled"] is True
-    for ev in ("SessionStart", "PreInvocation", "PreToolUse", "Stop"):
+    for ev in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
         assert ev in suite_hooks
 
     # Executa literalmente a string de comando de hooks.json e mcp_config.json no shell nativo do SO

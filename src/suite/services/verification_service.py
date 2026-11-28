@@ -1,18 +1,19 @@
 # Role: service
-"""Serviço Zero-Bug Gates (PreToolUse multi-linguagem, Stop multi-stack e mutação AST)."""
+"""Serviço Zero-Bug Gates de ciclo de vida (PreToolUse read-only/AST, PostToolUse zero-falso-verde e Stop escalonado)."""
 
 from typing import Any
 
-from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path
+from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
-from suite.adapters.verification_state_adapter import (
-    execute_mutation_trial,
-    inspect_git_modified_code_files,
-    load_verification_state,
-    mark_code_dirty,
-    read_target_file_snapshot,
-    record_verification_run,
-    save_verification_state,
+from suite.adapters.verification_state_adapter import read_target_file_snapshot
+from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+from suite.policies.agent_gate_policy import (
+    is_readonly_agent_role,
+    is_safe_readonly_command,
+    is_safe_readonly_mcp_tool,
+    missing_or_stale_reviews,
+    requires_independent_reviews,
 )
 from suite.policies.code_hygiene_policy import (
     CODE_EXTENSIONS,
@@ -25,11 +26,15 @@ from suite.policies.stack_command_policy import (
     is_full_verification_command,
     suggest_verification_command,
 )
+from suite.services.review_certification_service import (
+    collect_candidate_code_files,
+    run_incremental_mutation_check,
+)
 
 EDIT_TOOLS = frozenset(
     {"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"}
 )
-PARTIAL_TEST_HINTS = ("pytest", "unittest", "npm test", "vitest", "cargo test", "go test", "dotnet test")
+FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm"})
 
 
 def check_file_gates(
@@ -53,18 +58,43 @@ def check_file_gates(
 
 
 def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
-    """Aplica Gate U7, AST Guard Python/Poliglota e rastreamento de verificação."""
+    """Aplica Sandbox Somente-Leitura, Gate U7/AST e captura snapshot pré-comando sem limpar dirty_code."""
     conv_id = str(payload.get("conversationId") or "default")
+    workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
+    repo_root, _ = resolve_repo_root(workspaces)
+    vstore = VerificationStoreAdapter()
+    _, agent_role = vstore.resolve_tree_identity(conv_id)
+
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").lower()
     args = tool_call.get("args") or {}
 
+    if is_readonly_agent_role(agent_role):
+        if tool_name in FORBIDDEN_READONLY_TOOLS:
+            return {
+                "decision": "deny",
+                "reason": f"SANDBOX SOMENTE-LEITURA: agente '{agent_role}' é proibido de chamar '{tool_name}'.",
+            }
+        if tool_name == "run_command":
+            cmd_ro = str(args.get("CommandLine") or args.get("command") or "")
+            if not is_safe_readonly_command(cmd_ro):
+                return {
+                    "decision": "deny",
+                    "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'.",
+                }
+        if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+            mcp_tname = str(args.get("ToolName") or args.get("name") or tool_name.rsplit("_", 1)[-1])
+            if not is_safe_readonly_mcp_tool(mcp_tname):
+                return {
+                    "decision": "deny",
+                    "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP mutável '{mcp_tname}' bloqueada para '{agent_role}'.",
+                }
+
     if tool_name == "run_command":
-        cmd_line = str(args.get("CommandLine") or args.get("command") or "")
-        if is_full_verification_command(cmd_line):
-            record_verification_run(conv_id, cmd_line, is_full_suite=True)
-        elif any(tok in cmd_line.lower() for tok in PARTIAL_TEST_HINTS):
-            record_verification_run(conv_id, cmd_line, is_full_suite=False)
+        root_id, _ = vstore.resolve_tree_identity(conv_id)
+        tstate = vstore.get_tree_state(root_id)
+        entries, _ = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(tstate, workspaces))
+        vstore.save_pre_command_snapshot(conv_id, [("__armed__", "1"), *entries])
         return {"decision": "allow"}
 
     if tool_name not in EDIT_TOOLS:
@@ -94,100 +124,125 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations),
         }
 
-    mark_code_dirty(conv_id, file_path)
+    vstore.mark_tree_dirty(conv_id, file_path, is_new_file=(not file_exists), repo_root=repo_root)
     return {"decision": "allow"}
 
 
-def _collect_candidate_code_files(conv_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
-    seen: set[str] = set()
-    candidates: list[str] = []
-    for raw_path in conv_state.get("touched_files") or []:
-        _, suffix, _ = extract_stem_and_suffix(raw_path)
-        exists, _ = read_target_file_snapshot(raw_path)
-        if suffix in CODE_EXTENSIONS and exists and raw_path not in seen:
-            seen.add(raw_path)
-            candidates.append(raw_path)
-    for ws in workspace_paths:
-        for p in inspect_git_modified_code_files(ws):
-            key = str(p)
-            if key not in seen:
-                seen.add(key)
-                candidates.append(key)
-    return candidates
+def process_post_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
+    """Detecta edições de código via shell e só limpa dirty_code quando a suíte completa passou sem erro."""
+    conv_id = str(payload.get("conversationId") or "default")
+    workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
+    repo_root, _ = resolve_repo_root(workspaces)
+    tool_call = payload.get("toolCall") or {}
+    tool_name = str(tool_call.get("name") or "").lower()
+    args = tool_call.get("args") or {}
+    if tool_name != "run_command":
+        return {}
+
+    vstore = VerificationStoreAdapter()
+    root_id, _ = vstore.resolve_tree_identity(conv_id)
+    tstate = vstore.get_tree_state(root_id)
+    raw_snap = list(tstate.get("pre_cmd_snapshot") or [])
+    has_armed_snap = any(k == "__armed__" for k, _ in raw_snap)
+    pre_map = {k: v for k, v in raw_snap if k != "__armed__"}
+    if has_armed_snap:
+        vstore.save_pre_command_snapshot(conv_id, [])
+    post_entries, post_digest = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(tstate, workspaces))
+    shell_changed_code = False
+    post_violations: list[str] = []
+    if has_armed_snap:
+        for fpath, fhash in post_entries:
+            if pre_map.get(fpath) != fhash:
+                shell_changed_code = True
+                is_new_sh = fpath not in pre_map
+                vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root)
+                _, sh_txt = read_target_file_snapshot(fpath)
+                sh_syn = summarize_polyglot_syntax(fpath, sh_txt)
+                post_violations.extend(validate_code_hygiene(fpath, sh_txt, is_new_file=is_new_sh, syntax_summary=sh_syn))
+
+    cmd_line = str(args.get("CommandLine") or args.get("command") or "")
+    has_error = bool(str(payload.get("error") or "").strip())
+    if not has_error and not shell_changed_code and not post_violations and is_full_verification_command(cmd_line):
+        vstore.mark_tree_verified(conv_id, cmd_line, post_digest)
+    if post_violations:
+        append_diagnostic_log("post_tool_gate", "Violações em escrita via shell: " + " | ".join(post_violations[:5]))
+    return {}
 
 
 def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
-    """Bloqueia NO_TOOL_CALL se houver violação no disco ou suíte multi-stack pendente."""
+    """Bloqueia NO_TOOL_CALL sem válvula de escape se houver violação, teste pendente ou revisão faltando."""
     if str(payload.get("terminationReason") or "") != "NO_TOOL_CALL":
         return {"decision": "allow"}
 
     conv_id = str(payload.get("conversationId") or "default")
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
-    state = load_verification_state()
-    conv_state = state.get(conv_id) if isinstance(state.get(conv_id), dict) else {}
+    vstore = VerificationStoreAdapter()
+    root_id, agent_role = vstore.resolve_tree_identity(conv_id)
+    if is_readonly_agent_role(agent_role):
+        return {"decision": "allow"}
 
-    candidate_files = _collect_candidate_code_files(conv_state, workspaces)
+    tstate = vstore.get_tree_state(root_id)
+    candidate_files = collect_candidate_code_files(tstate, workspaces)
+    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files)
+
+    new_prod_set = set(tstate.get("new_prod_files") or [])
     disk_violations: list[str] = []
     for fpath in candidate_files:
         _, text = read_target_file_snapshot(fpath)
         syn = summarize_polyglot_syntax(fpath, text)
         _, _, parts = extract_stem_and_suffix(fpath)
         fname = parts[-1] if parts else fpath
-        for err in validate_code_hygiene(fpath, text, is_new_file=False, existing_content="", syntax_summary=syn):
+        for err in validate_code_hygiene(fpath, text, is_new_file=(fpath in new_prod_set), existing_content="", syntax_summary=syn):
             disk_violations.append(f"{fname}: {err}")
 
     if disk_violations:
         return {
             "decision": "continue",
+            "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations[:8]),
+        }
+
+    touched = list(tstate.get("touched_files") or [])
+    new_prod = list(tstate.get("new_prod_files") or [])
+    dirty_code = bool(tstate.get("dirty_code", False))
+    digest_changed = bool(touched) and (tstate.get("last_verified_digest") != current_digest)
+    unverified_git = (
+        bool(candidate_files)
+        and any(is_production_code_file(p) for p in candidate_files)
+        and tstate.get("last_verified_ts", 0.0) == 0.0
+    )
+
+    if dirty_code or digest_changed or unverified_git:
+        stack_id, dev_py = detect_workspace_stack(workspaces, touched or candidate_files)
+        suggested = suggest_verification_command(
+            stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py"
+        )
+        return {
+            "decision": "continue",
             "reason": (
-                "[SUITE STOP GATE — VIOLAÇÃO DETECTADA NO DISCO]\n"
-                "Arquivos modificados violam regras arquiteturais/AST:\n- "
-                + "\n- ".join(disk_violations[:8])
-                + "\nCorrija todas as violações antes de encerrar."
+                f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\n"
+                "Código alterado aguarda suíte completa com exit 0 (ou certificação via verify_full_suite / suite-cli verify):\n"
+                f"  {suggested}"
             ),
         }
 
-    touched = list(conv_state.get("touched_files") or [])
-    dirty_code = bool(conv_state.get("dirty_code", False))
-    last_edit_ts = float(conv_state.get("last_edit_ts") or 0.0)
-    last_check_ts = float(conv_state.get("last_check_ts") or 0.0)
-    has_modified = dirty_code or (
-        bool(candidate_files) and any(is_production_code_file(p) for p in candidate_files) and last_check_ts == 0.0
-    )
-    if has_modified and (dirty_code or last_edit_ts > last_check_ts):
-        stack_id, dev_py = detect_workspace_stack(workspaces, touched)
-        suggested = suggest_verification_command(
-            stack_id,
-            has_dev_py=(dev_py is not None),
-            dev_py_rel=str(dev_py) if dev_py else "tools/dev.py",
-        )
-        retry_count = int(conv_state.get("stop_block_count") or 0)
-        conv_state["stop_block_count"] = retry_count + 1
-        state[conv_id] = conv_state
-        save_verification_state(state)
-        if retry_count < 3:
+    if conv_id == root_id and requires_independent_reviews(touched, new_prod):
+        missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest)
+        if missing:
             return {
                 "decision": "continue",
                 "reason": (
-                    "[SUITE STOP GATE — VERIFICAÇÃO MULTI-STACK PENDENTE]\n"
-                    f"Stack detectada: {stack_id}. Código modificado aguarda execução da suíte completa.\n"
-                    f"Execute agora via run_command (sem filtros parciais):\n  {suggested}\n"
-                    "Só encerre após código de saída 0."
+                    "[SUITE STOP GATE — REVISÃO INDEPENDENTE OBRIGATÓRIA]\n"
+                    f"Impacto não-trivial detectado. Revisões pendentes/expiradas para o SHA-256 atual: {', '.join(missing)}.\n"
+                    "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict."
                 ),
             }
     return {"decision": "allow"}
 
 
-def run_incremental_mutation_check(
-    target_file: str,
-    test_command: str,
-    max_mutants: int = 12,
-    timeout_sec: int = 20,
-) -> dict[str, Any]:
-    """Delega ao adaptador a execução segura de mutação AST sem shell=True."""
-    return execute_mutation_trial(
-        target_file=target_file,
-        test_command=test_command,
-        max_mutants=max_mutants,
-        timeout_sec=timeout_sec,
-    )
+__all__ = [
+    "check_file_gates",
+    "evaluate_stop_gate",
+    "process_post_tool_gate",
+    "process_pre_tool_gate",
+    "run_incremental_mutation_check",
+]

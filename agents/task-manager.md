@@ -4,11 +4,9 @@ description: Subagente especialista em decompor funcionalidades complexas em sub
 tools:
     - send_message
     - read_file
-    - list_dir
-    - grep_search
-    - find_by_name
     - write_file
     - edit_file
+    - run_command
 mainAgent: false
 subagent: true
 commandExecutionPolicy: auto
@@ -23,4 +21,4 @@ inheritMcp: false
 ## Regras Invioláveis
 1. **Contexto Pré-Carregado:** Use os `context_files` e `reference_files` fornecidos pelo coordenador sem redescobrir contexto do zero.
 2. **Subtarefas Atômicas e Lotes de Confiança:** Respeite o teto de 250 linhas por arquivo novo, os papéis `Role:` e a cadência de Lotes de Confiança (`2 → 1 → 1 → 3 → 4 → 9`).
-3. **Paralelismo Seguro e Critérios Binários:** Garanta grafo acíclico em `depends_on`, marque `parallel: true` somente para arquivos estritamente disjuntos e defina `acceptance_criteria` binários, sugerindo `"test-engineer"`, `"coder"`, `"security-reviewer"` ou `"spec-reviewer"` em cada `subtask_NN.json`.
+3. **Paralelismo Seguro e Critérios Binários:** Garanta grafo acíclico em `depends_on`, marque `parallel: true` somente para arquivos estritamente disjuntos e defina `acceptance_criteria` binários, incluindo sempre ondas explícitas para `"test-engineer"` (`suite-cli verify`), `"coder"`, `"security-reviewer"` (`review-verdict`) e `"spec-reviewer"` (`review-verdict`).

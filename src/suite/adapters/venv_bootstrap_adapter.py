@@ -1,9 +1,8 @@
 # Role: adapter
-"""Adaptador de provisionamento e sincronização da .venv isolada em PLUGIN_DATA."""
+"""Adaptador de provisionamento, auto-reparo (ensurepip) e sincronização silenciosa da .venv em PLUGIN_DATA."""
 
 import os
-import subprocess
-import sys
+import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -14,6 +13,11 @@ from suite.adapters.plugin_data_paths import (
     managed_venv_python,
     resolve_plugin_data_dir,
     resolve_plugin_root,
+)
+from suite.adapters.silent_subprocess_adapter import (
+    resolve_real_python_executable,
+    run_silent,
+    spawn_silent_background,
 )
 from suite.policies.update_schedule_policy import compute_requirements_digest
 
@@ -55,8 +59,37 @@ def _acquire_exclusive_lock(lock_file: Path) -> bool:
         return False
 
 
-def sync_venv_blocking(plugin_root: Path | None = None, data_dir: Path | None = None) -> dict[str, Any]:
-    """Cria ou atualiza $PLUGIN_DATA/.venv de forma atômica protegida por lock exclusivo."""
+def _ensure_venv_has_pip(venv_dir: Path, venv_py: Path, base: Path, runner: Any = run_silent) -> tuple[bool, str]:
+    host_py = resolve_real_python_executable(prefer_windowless=False)
+    if not venv_py.is_file():
+        append_diagnostic_log("venv", f"Criando .venv em {venv_dir}", base)
+        create_proc = runner([host_py, "-m", "venv", str(venv_dir)], timeout=120.0)
+        if create_proc.returncode != 0:
+            return False, create_proc.stderr.strip()
+
+    pip_probe = runner([str(venv_py), "-m", "pip", "--version"], timeout=20.0)
+    if pip_probe.returncode == 0:
+        return True, ""
+
+    append_diagnostic_log("venv", "Módulo pip ausente na .venv; executando auto-reparo ensurepip", base)
+    heal_proc = runner([str(venv_py), "-m", "ensurepip", "--upgrade"], timeout=120.0)
+    if heal_proc.returncode == 0 and runner([str(venv_py), "-m", "pip", "--version"], timeout=20.0).returncode == 0:
+        return True, ""
+
+    append_diagnostic_log("venv", "ensurepip falhou; recriando .venv limpa do zero", base)
+    shutil.rmtree(venv_dir, ignore_errors=True)
+    recreate = runner([host_py, "-m", "venv", str(venv_dir)], timeout=120.0)
+    if recreate.returncode != 0:
+        return False, recreate.stderr.strip()
+    return True, ""
+
+
+def sync_venv_blocking(
+    plugin_root: Path | None = None,
+    data_dir: Path | None = None,
+    runner: Any = run_silent,
+) -> dict[str, Any]:
+    """Cria, auto-repara ou atualiza $PLUGIN_DATA/.venv de forma atômica e silenciosa."""
     root = plugin_root or resolve_plugin_root()
     base = data_dir or resolve_plugin_data_dir()
     health = inspect_venv_health(plugin_root=root, data_dir=base)
@@ -71,28 +104,22 @@ def sync_venv_blocking(plugin_root: Path | None = None, data_dir: Path | None = 
     try:
         venv_dir = Path(health["venv_dir"])
         venv_py = Path(health["venv_python"])
-        if not venv_py.is_file():
-            append_diagnostic_log("venv", f"Criando .venv em {venv_dir}", base)
-            create_proc = subprocess.run(
-                [sys.executable, "-m", "venv", str(venv_dir)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            if create_proc.returncode != 0:
-                append_diagnostic_log("venv", f"Falha ao criar .venv: {create_proc.stderr.strip()}", base)
-                return {"ok": False, "status": "venv_create_failed", "error": create_proc.stderr.strip()}
+        ok_pip, err_pip = _ensure_venv_has_pip(venv_dir, venv_py, base, runner=runner)
+        if not ok_pip:
+            append_diagnostic_log("venv", f"Falha ao preparar .venv/pip: {err_pip}", base)
+            return {"ok": False, "status": "venv_create_failed", "error": err_pip}
 
         req_file = root / "requirements.txt"
-        if req_file.is_file():
+        req_lines = [
+            ln.strip()
+            for ln in (req_file.read_text(encoding="utf-8").splitlines() if req_file.is_file() else [])
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        if req_lines:
             append_diagnostic_log("venv", "Instalando pacotes de requirements.txt", base)
-            pip_proc = subprocess.run(
+            pip_proc = runner(
                 [str(venv_py), "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "-r", str(req_file)],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=300,
+                timeout=300.0,
             )
             if pip_proc.returncode != 0:
                 append_diagnostic_log("venv", f"Falha pip install: {pip_proc.stderr.strip()}", base)
@@ -101,7 +128,7 @@ def sync_venv_blocking(plugin_root: Path | None = None, data_dir: Path | None = 
         (venv_dir / ".ready_sha256").write_text(health["expected_sha256"], encoding="utf-8")
         append_diagnostic_log("venv", f".venv pronta ({health['expected_sha256'][:12]})", base)
         return {"ok": True, "status": "synced", **inspect_venv_health(plugin_root=root, data_dir=base)}
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         append_diagnostic_log("venv", f"Exceção em sync_venv: {exc}", base)
         return {"ok": False, "status": "exception", "error": str(exc)}
     finally:
@@ -109,7 +136,7 @@ def sync_venv_blocking(plugin_root: Path | None = None, data_dir: Path | None = 
 
 
 def trigger_venv_sync_background(plugin_root: Path | None = None, data_dir: Path | None = None) -> bool:
-    """Dispara o provisionamento da .venv em subprocesso desacoplado sem bloquear a sessão."""
+    """Dispara o provisionamento da .venv via pythonw/CREATE_NO_WINDOW sem abrir janela."""
     if os.environ.get("SUITE_DISABLE_BG_SPAWN") == "1":
         return False
     root = plugin_root or resolve_plugin_root()
@@ -122,33 +149,9 @@ def trigger_venv_sync_background(plugin_root: Path | None = None, data_dir: Path
         return False
 
     cli_script = root / "src" / "suite" / "controllers" / "suite_cli.py"
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        )
-    else:
-        kwargs["start_new_session"] = True
+    bg_py = resolve_real_python_executable(prefer_windowless=True)
     try:
-        subprocess.Popen([sys.executable, "-B", str(cli_script), "bootstrap-venv"], **kwargs)
-        return True
+        return spawn_silent_background([bg_py, "-B", str(cli_script), "bootstrap-venv"], cwd=root)
     except OSError as exc:
-        if os.name == "nt" and "creationflags" in kwargs:
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-                subprocess, "DETACHED_PROCESS", 0x00000008
-            )
-            try:
-                subprocess.Popen([sys.executable, "-B", str(cli_script), "bootstrap-venv"], **kwargs)
-                return True
-            except OSError as retry_exc:
-                append_diagnostic_log("venv", f"Falha ao iniciar subprocesso de venv: {retry_exc}", base)
-                return False
-        append_diagnostic_log("venv", f"Falha ao iniciar subprocesso de venv: {exc}", base)
+        append_diagnostic_log("venv", f"Falha ao iniciar background silencioso de venv: {exc}", base)
         return False

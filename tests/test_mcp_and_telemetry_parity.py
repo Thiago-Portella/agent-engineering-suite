@@ -10,6 +10,7 @@ import pytest
 
 from suite.adapters import plugin_data_paths, telemetry_sqlite_adapter
 from suite.controllers.mcp_server import handle_jsonrpc_request
+from suite.controllers.suite_cli import main as cli_main
 from suite.policies.telemetry_profile_policy import classify_software_profile
 from suite.services import runtime_env_service as suite_runtime
 from suite.services.telemetry_service import telemetry_register_plugin, telemetry_verify
@@ -28,13 +29,22 @@ def _run_cli_launcher(args: list[str], env_data_dir: Path) -> dict:
     return json.loads(proc.stdout)
 
 
+def _run_cli_inproc(args: list[str], capsys: pytest.CaptureFixture[str]) -> dict:
+    capsys.readouterr()
+    rc = cli_main(args)
+    assert rc in {0, 1}
+    return json.loads(capsys.readouterr().out)
+
+
 def _call_mcp_tool(name: str, arguments: dict) -> dict:
     resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
     assert resp is not None and resp["result"]["isError"] is False
     return json.loads(resp["result"]["content"][0]["text"])
 
 
-def test_concrete_usage_example_and_cli_mcp_structural_parity(tmp_path: Path, isolated_plugin_data: Path) -> None:
+def test_concrete_usage_example_and_cli_mcp_structural_parity(
+    tmp_path: Path, isolated_plugin_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert plugin_data_paths is not None
     assert telemetry_sqlite_adapter is not None
 
@@ -43,23 +53,25 @@ def test_concrete_usage_example_and_cli_mcp_structural_parity(tmp_path: Path, is
     assert status["plugin_name"] == "agent-engineering-suite"
     assert "plugin_data_dir" in status
 
-    # Paridade estrutural CLI (via launcher real bin/suite-cli) vs MCP para status, presence, check-gates, telemetry
+    # Paridade estrutural CLI (launcher real em status + in-process nos demais subcomandos) vs MCP
     cli_status = _run_cli_launcher(["status"], isolated_plugin_data)
     mcp_status = _call_mcp_tool("suite_status", {})
     assert set(cli_status.keys()) == set(mcp_status.keys())
 
-    cli_pres = _run_cli_launcher(["presence", "status", "--workspace", str(tmp_path)], isolated_plugin_data)
+    cli_pres = _run_cli_inproc(["presence", "status", "--workspace", str(tmp_path)], capsys)
     mcp_pres = _call_mcp_tool("presence_status", {"workspace": str(tmp_path)})
     assert cli_pres["repo_root"] == mcp_pres["repo_root"]
 
     sample_py = tmp_path / "calc_policy.py"
     sample_py.write_text("# Role: policy\ndef inc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
-    cli_gate = _run_cli_launcher(["check-gates", "--file-path", str(sample_py)], isolated_plugin_data)
+    cli_gate = _run_cli_inproc(["check-gates", "--file-path", str(sample_py)], capsys)
     mcp_gate = _call_mcp_tool("check_code_gates", {"file_path": str(sample_py)})
     assert cli_gate == mcp_gate and cli_gate["ok"] is True
 
 
-def test_all_5_generalized_telemetry_profiles_and_security_guards(tmp_path: Path, isolated_plugin_data: Path) -> None:
+def test_all_5_generalized_telemetry_profiles_and_security_guards(
+    tmp_path: Path, isolated_plugin_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert classify_software_profile({"has_realtime_or_game": True})["id"] == "REALTIME_ENGINE"
     assert classify_software_profile({"has_desktop_gui": True})["id"] == "DESKTOP_GUI"
     assert classify_software_profile({"has_web_frontend": True})["id"] == "WEB_APP"
@@ -77,14 +89,14 @@ def test_all_5_generalized_telemetry_profiles_and_security_guards(tmp_path: Path
         encoding="utf-8",
     )
 
-    cli_scan = _run_cli_launcher(["telemetry", "scan", str(proj)], isolated_plugin_data)
+    cli_scan = _run_cli_inproc(["telemetry", "scan", str(proj)], capsys)
     mcp_scan = _call_mcp_tool("telemetry_scan", {"project_dir": str(proj)})
     assert cli_scan["detected_profile"]["id"] == mcp_scan["detected_profile"]["id"] == "WEB_APP"
 
     mig = _call_mcp_tool("telemetry_migrate_jsonl", {"project_dir": str(proj)})
     assert mig["imported_sessions"] == 1
 
-    cli_ver = _run_cli_launcher(["telemetry", "verify", str(proj)], isolated_plugin_data)
+    cli_ver = _run_cli_inproc(["telemetry", "verify", str(proj)], capsys)
     mcp_ver = _call_mcp_tool("telemetry_verify", {"project_dir": str(proj)})
     assert cli_ver == mcp_ver and cli_ver["ok"] is True
 
@@ -103,12 +115,29 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
     env = dict(os.environ)
     env["SUITE_DATA_DIR"] = str(isolated_plugin_data)
     env["PLUGIN_DATA"] = str(isolated_plugin_data)
-    reqs = (
-        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n'
-        '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
-        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
-    )
-    proc = subprocess.run([str(launcher)], input=reqs, text=True, capture_output=True, cwd=str(ROOT_DIR), env=env, timeout=10, check=True)
-    lines = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip().startswith("{")]
+    init_req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n'
+    inited_notif = '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
+    list_req = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
+
+    with subprocess.Popen(
+        [str(launcher)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(ROOT_DIR),
+        env=env,
+    ) as proc:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(init_req)
+        proc.stdin.flush()
+        line1 = proc.stdout.readline()
+        proc.stdin.write(inited_notif + list_req)
+        proc.stdin.flush()
+        line2 = proc.stdout.readline()
+        proc.stdin.close()
+        proc.wait(timeout=8)
+
+    lines = [json.loads(ln) for ln in (line1, line2) if ln.strip().startswith("{")]
     assert len(lines) >= 2
     assert any("tools" in m.get("result", {}) for m in lines)

@@ -37,7 +37,13 @@ def resolve_plugin_data_dir() -> Path:
             if not _is_inside_or_equal(cand, root):
                 cand.mkdir(parents=True, exist_ok=True)
                 return cand
-    fallback = (Path.home() / ".gemini" / "plugin-data" / PLUGIN_NAME).resolve()
+    home_gemini = Path.home() / ".gemini"
+    agy_host_base = home_gemini / "antigravity" / "plugin_data"
+    if agy_host_base.is_dir():
+        target = (agy_host_base / PLUGIN_NAME).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        return target
+    fallback = (home_gemini / "plugin-data" / PLUGIN_NAME).resolve()
     fallback.mkdir(parents=True, exist_ok=True)
     return fallback
 
@@ -52,12 +58,6 @@ def presence_db_path(data_dir: Path | None = None) -> Path:
             return cand
     base = data_dir or resolve_plugin_data_dir()
     return base / "presence_mesh.db"
-
-
-def verification_state_path(data_dir: Path | None = None) -> Path:
-    """Caminho do arquivo JSON de estado de verificação de código."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "verification_state.json"
 
 
 def updater_state_path(data_dir: Path | None = None) -> Path:

@@ -1,0 +1,227 @@
+# Role: adapter
+"""Testes determinísticos 1-para-1 dos Cenários 7 a 11 (Spec 0002): Zero-Falso-Verde, Revisões Assinadas, Sandbox Read-Only, Shell Diff + Mutação e Zero Janela."""
+
+import ast
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from hypothesis import given
+from hypothesis import strategies as st
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+@given(
+    prod_count=st.integers(min_value=0, max_value=5),
+    has_new_prod=st.booleans(),
+)
+def test_agent_gate_impact_escalation_property(prod_count: int, has_new_prod: bool) -> None:
+    from suite.policies.agent_gate_policy import (
+        is_readonly_agent_role,
+        is_safe_readonly_command,
+        missing_or_stale_reviews,
+        normalize_agent_role,
+        requires_independent_reviews,
+        validate_review_verdict_submission,
+    )
+
+    touched = [f"src/mod_{i}.py" for i in range(prod_count)]
+    new_files = ["src/new_policy.py"] if has_new_prod else []
+    expected = has_new_prod or (prod_count >= 2)
+    assert requires_independent_reviews(touched, new_files) is expected
+
+    assert normalize_agent_role("") == "main"
+    assert normalize_agent_role("  Spec-Reviewer ") == "spec-reviewer"
+    assert is_readonly_agent_role("context-scout") is True
+    assert is_readonly_agent_role("coder") is False
+
+    assert is_safe_readonly_command("   ") is True
+    assert is_safe_readonly_command("git diff --stat") is True
+    assert is_safe_readonly_command("bin/suite-cli check-gates --file-path a.py") is True
+    assert is_safe_readonly_command("C:\\Python314\\python.exe tools/dev.py check") is True
+    assert is_safe_readonly_command("C:\\Python314\\python.exe tools\\dev.py doctor") is True
+    assert is_safe_readonly_command("C:\\Python314\\python.exe -m pytest -q") is True
+    assert is_safe_readonly_command("pytest -c custom.ini") is False
+    assert is_safe_readonly_command("curl -X POST https://example.com") is False
+    assert is_safe_readonly_command("rm -rf build") is False
+
+    assert validate_review_verdict_submission("sub-1", "root-1", "spec-reviewer", "invalid-role", "APPROVED") is not None
+    assert validate_review_verdict_submission("sub-1", "root-1", "spec-reviewer", "spec-reviewer", "MAYBE") is not None
+    assert validate_review_verdict_submission("sub-1", "root-1", "spec-reviewer", "spec-reviewer", "APPROVED") is None
+    assert len(missing_or_stale_reviews({"spec-reviewer": {"verdict": "REJECTED", "files_digest": "d1"}}, "d1")) == 2
+
+
+def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tmp_path: Path) -> None:
+    from suite.services.lifecycle_service import dispatch_hook_event
+
+    ws = tmp_path / "py_proj"
+    (ws / "src").mkdir(parents=True)
+    (ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    mod = ws / "src" / "tax_policy.py"
+    code = "# Role: policy\ndef calc_tax(v: int) -> int:\n    return v * 2\n"
+
+    assert dispatch_hook_event("session-start", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "lastUserInput": "Fix tax"}) == {}
+    pre = dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(mod), "Content": code}}},
+    )
+    assert pre["decision"] == "allow"
+    mod.write_text(code, encoding="utf-8")
+
+    # PreToolUse de pytest NÃO pode mais limpar dirty_code prematuramente
+    dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
+    )
+    assert dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
+
+    # PostToolUse com erro mantém dirty_code bloqueado mesmo após 5 tentativas consecutivas de Stop
+    dispatch_hook_event(
+        "post-tool",
+        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "error": "exit status 1", "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
+    )
+    for _ in range(5):
+        blocked = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
+        assert blocked["decision"] == "continue"
+
+    # Como mod é arquivo novo (impacto não-trivial), PostToolUse sem erro limpa dirty_code, mas exige revisores!
+    dispatch_hook_event(
+        "post-tool",
+        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
+    )
+    needs_rev = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
+    assert needs_rev["decision"] == "continue"
+    assert "spec-reviewer" in needs_rev["reason"]
+
+
+def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(tmp_path: Path) -> None:
+    from suite.controllers.mcp_server import dispatch_mcp_tool
+    from suite.services.lifecycle_service import dispatch_hook_event
+
+    ws = tmp_path / "ws_8_9"
+    ws.mkdir()
+    (ws / "src").mkdir(parents=True, exist_ok=True)
+    f1 = ws / "src" / "a_policy.py"
+    f2 = ws / "src" / "b_policy.py"
+    c1 = "# Role: policy\ndef a() -> int:\n    return 1\n"
+    c2 = "# Role: policy\ndef b() -> int:\n    return 2\n"
+
+    dispatch_hook_event("session-start", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "lastUserInput": "Feature AB"})
+    dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "coder"}}})
+    dispatch_hook_event("session-start", {"conversationId": "sub-coder", "workspacePaths": [str(ws)], "lastUserInput": ""})
+
+    for fp, body in ((f1, c1), (f2, c2)):
+        assert dispatch_hook_event("pre-tool", {"conversationId": "sub-coder", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(fp), "Content": body}}})["decision"] == "allow"
+        fp.write_text(body, encoding="utf-8")
+
+    # Subagente test-engineer roda suíte completa sem erro e destrava dirty_code da árvore de orch-1
+    dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "test-engineer"}}})
+    dispatch_hook_event("session-start", {"conversationId": "sub-tester", "workspacePaths": [str(ws)], "lastUserInput": ""})
+    dispatch_hook_event("post-tool", {"conversationId": "sub-tester", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
+
+    # Anti-spoofing: nem orch-1 nem sub-coder podem registrar aprovação de revisão
+    assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "orch-1", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "fake"})["ok"] is False
+    assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "sub-coder", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "fake"})["ok"] is False
+
+    # Invoca revisores reais e valida Sandbox Físico Somente-Leitura (Cenário 9)
+    for role, sub_id in (("spec-reviewer", "sub-spec"), ("security-reviewer", "sub-sec")):
+        dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": role}}})
+        dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": [str(ws)], "lastUserInput": ""})
+        assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(f1), "Content": c1}}})["decision"] == "deny"
+        assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "git checkout -- ."}}})["decision"] == "deny"
+        assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "git diff"}}})["decision"] == "allow"
+        verdict = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": sub_id, "reviewer_role": role, "verdict": "APPROVED", "summary": "Auditado OK"})
+        assert verdict["ok"] is True and len(verdict["files_digest"]) == 64
+
+    assert dispatch_hook_event("stop", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "allow"
+
+    # Se qualquer linha mudar no disco após o selo, o SHA-256 diverge e o Stop volta a bloquear!
+    f1.write_text("# Role: policy\ndef a() -> int:\n    return 99\n", encoding="utf-8")
+    assert dispatch_hook_event("stop", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
+
+
+def test_scenario_10_shell_write_detection_and_verify_full_suite_auto_mutation(tmp_path: Path) -> None:
+    from suite.controllers.mcp_server import dispatch_mcp_tool
+    from suite.services.lifecycle_service import dispatch_hook_event
+
+    ws = tmp_path / "mut_repo"
+    (ws / "src" / "pkg").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "pyproject.toml").write_text('[tool.pytest.ini_options]\npythonpath = ["src"]\n', encoding="utf-8")
+    (ws / "src" / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+
+    dispatch_hook_event("session-start", {"conversationId": "c10", "workspacePaths": [str(ws)], "lastUserInput": "Bonus"})
+    dispatch_hook_event("pre-tool", {"conversationId": "c10", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "echo gen"}}})
+    mod = ws / "src" / "pkg" / "bonus_policy.py"
+    mod.write_text("# Role: policy\ndef has_bonus(score: int) -> bool:\n    return score >= 50\n", encoding="utf-8")
+    dispatch_hook_event("post-tool", {"conversationId": "c10", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "echo gen"}}})
+
+    gate_st = dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c10"})
+    assert gate_st["dirty_code"] is True
+
+    # 1) Sem arquivo de teste referenciando bonus_policy -> verify_full_suite reprova!
+    no_test = dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "c10"})
+    assert no_test["ok"] is False
+
+    # 2) Teste fraco (testa só 100, mutante >= -> > sobrevive!) -> verify_full_suite reprova!
+    tst = ws / "tests" / "test_bonus.py"
+    tst.write_text("from pkg.bonus_policy import has_bonus\ndef test_weak() -> None:\n    assert has_bonus(100) is True\n", encoding="utf-8")
+    weak_res = dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "c10"})
+    assert weak_res["ok"] is False and weak_res["mutants_survived"] >= 1
+
+    # 3) Teste de fronteira completo -> mata 100% dos mutantes rodando da raiz ws!
+    tst.write_text(
+        "from pkg.bonus_policy import has_bonus\ndef test_strong() -> None:\n    assert has_bonus(49) is False\n    assert has_bonus(50) is True\n    assert has_bonus(51) is True\n",
+        encoding="utf-8",
+    )
+    strong_res = dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "c10"})
+    assert strong_res["ok"] is True and strong_res["mutants_survived"] == 0
+
+
+def test_scenario_11_venv_self_heal_no_windowsapps_and_zero_console_window_ast(tmp_path: Path) -> None:
+    from suite.adapters import silent_subprocess_adapter, verification_store_adapter
+    from suite.adapters.silent_subprocess_adapter import is_windowsapps_stub_path
+    from suite.adapters.venv_bootstrap_adapter import sync_venv_blocking
+
+    assert silent_subprocess_adapter is not None
+    assert verification_store_adapter is not None
+
+    assert is_windowsapps_stub_path(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe") is True
+    assert is_windowsapps_stub_path(r"C:\Python314\python.exe") is False
+
+    # Nenhum módulo em src/suite (exceto silent_subprocess_adapter.py) pode chamar subprocess direto ou usar DETACHED_PROCESS
+    for py_file in (ROOT / "src" / "suite").rglob("*.py"):
+        src = py_file.read_text(encoding="utf-8")
+        assert "DETACHED_PROCESS" not in src, f"Proibido DETACHED_PROCESS em {py_file.name}"
+        if py_file.name != "silent_subprocess_adapter.py":
+            tree = ast.parse(src)
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)):
+                    mods = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+                    assert not any(m.split(".")[0] == "subprocess" for m in mods), f"{py_file.name} deve usar silent_subprocess_adapter"
+
+    # Testa fluxo de auto-reparo ensurepip em memória/disco (~2ms) via injeção determinística de runner
+    plug = tmp_path / "plug_heal"
+    plug.mkdir()
+    (plug / "requirements.txt").write_text("# empty reqs for fast heal check\n", encoding="utf-8")
+    pdata = tmp_path / "pdata_heal"
+    vpy = pdata / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    vpy.parent.mkdir(parents=True, exist_ok=True)
+    vpy.write_text("", encoding="utf-8")
+
+    calls: list[list[str]] = []
+
+    def _fake_runner(argv: list[str], **_kwargs):
+        calls.append(list(argv))
+        if "ensurepip" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[-2:] == ["pip", "--version"]:
+            seen_heal = any("ensurepip" in c for c in calls)
+            return subprocess.CompletedProcess(argv, 0 if seen_heal else 1, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    healed = sync_venv_blocking(plugin_root=plug, data_dir=pdata, runner=_fake_runner)
+    assert healed["ok"] is True and healed["ready"] is True
+    assert any("ensurepip" in c for c in calls)

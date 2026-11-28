@@ -17,11 +17,23 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "write_file|edit_file|write_to_file|create_file|replace_file_content|multi_replace_file_content|run_command|send_message|invoke_subagent|run_workflow|swarm",
+        "matcher": "write_file|edit_file|write_to_file|create_file|replace_file_content|multi_replace_file_content|run_command|send_message|invoke_subagent|define_subagent|run_workflow|swarm|call_mcp_tool|mcp_.*",
         "hooks": [
           {
             "type": "command",
             "command": "git -c alias.suitehook=!./bin/run-hook suitehook pre-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c alias.suitehook=!./bin/run-hook suitehook post-tool",
             "timeout": 15
           }
         ]

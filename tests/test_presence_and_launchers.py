@@ -3,7 +3,9 @@
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from suite.adapters import presence_graph_adapter, presence_store_adapter, repo_root_adapter
@@ -12,15 +14,13 @@ from suite.services.lifecycle_service import dispatch_hook_event
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
-def test_scenario_1_real_hook_launcher_keeps_plugin_root_git_clean(tmp_path: Path) -> None:
+def test_scenario_1_real_hook_launcher_keeps_plugin_root_git_clean(tmp_path: Path, fast_git_repo: Path) -> None:
     assert repo_root_adapter is not None
     assert presence_store_adapter is not None
     assert presence_graph_adapter is not None
 
     pdata = tmp_path / "ext_pdata"
-    ws = tmp_path / "demo_ws"
-    ws.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
+    ws = fast_git_repo
 
     launcher = ROOT_DIR / ("bin/run-hook.cmd" if os.name == "nt" else "bin/run-hook")
     env = dict(os.environ)
@@ -48,8 +48,15 @@ def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path:
 
     pdata = tmp_path / "venv_pdata"
     venv_dir = pdata / ".venv"
-    subprocess.run(["python" if os.name != "nt" else os.sys.executable, "-m", "venv", str(venv_dir)], check=True)
     venv_py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    venv_py.parent.mkdir(parents=True, exist_ok=True)
+    base_home = Path(sys.base_prefix).resolve()
+    stub_launcher = base_home / "Lib" / "venv" / "scripts" / "nt" / "venvlauncher.exe"
+    src_bin = stub_launcher if (os.name == "nt" and stub_launcher.is_file()) else Path(getattr(sys, "_base_executable", sys.executable))
+    shutil.copy2(src_bin, venv_py)
+    (venv_dir / "pyvenv.cfg").write_text(
+        f"home = {base_home}\ninclude-system-site-packages = true\n", encoding="utf-8"
+    )
     assert venv_py.is_file()
 
     cli_launcher = ROOT_DIR / ("bin/suite-cli.cmd" if os.name == "nt" else "bin/suite-cli")
@@ -73,9 +80,8 @@ def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path:
 
 
 def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(tmp_path: Path) -> None:
-    ws = tmp_path / "collab_repo"
+    ws = tmp_path / "ws_peer"
     ws.mkdir()
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
 
     # Chat A inicia e edita order_policy.py
     assert dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Order"}) == {}
@@ -127,11 +133,18 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
     )
     assert deny_unaligned["decision"] == "deny"
 
-    # Chat A tenta encerrar (Stop) após Chat B ter entrado -> Stop pede aviso a Chat B primeiro
+    # Chat A conclui verificação + revisores do arquivo novo e tenta encerrar (Stop) após Chat B ter entrado -> Stop pede aviso a Chat B primeiro
+    (ws / "src").mkdir(parents=True, exist_ok=True)
+    (ws / "src" / "order_policy.py").write_text("# Role: policy\ndef a() -> int:\n    return 2\n", encoding="utf-8")
     dispatch_hook_event(
-        "pre-tool",
+        "post-tool",
         {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
     )
+    from suite.controllers.mcp_server import dispatch_mcp_tool
+    for rev_role, sub_rev in (("spec-reviewer", "sub-A-spec"), ("security-reviewer", "sub-A-sec")):
+        dispatch_hook_event("pre-tool", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})
+        dispatch_hook_event("session-start", {"conversationId": sub_rev, "workspacePaths": [str(ws)], "lastUserInput": ""})
+        assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": sub_rev, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "OK"})["ok"] is True
     stop_a_blocked = dispatch_hook_event(
         "stop", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"}
     )

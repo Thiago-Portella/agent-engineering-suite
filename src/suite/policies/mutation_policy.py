@@ -90,10 +90,12 @@ def count_mutation_sites(source_code: str) -> int:
 
 
 def generate_single_ast_mutants(source_code: str, max_mutants: int = 12) -> list[dict[str, Any]]:
-    """Gera mutantes cirúrgicos de alteração única para detectar asserções fracas."""
+    """Gera mutantes cirúrgicos de alteração única preservando o cabeçalho '# Role:' original."""
     total_sites = count_mutation_sites(source_code)
     if total_sites == 0 or max_mutants <= 0:
         return []
+    header_comments = [ln for ln in source_code.splitlines()[:5] if ln.lstrip().startswith("#")]
+    prefix = ("\n".join(header_comments) + "\n") if header_comments else ""
     step = max(1, total_sites // max_mutants)
     indices = list(range(0, total_sites, step))[:max_mutants]
     mutants: list[dict[str, Any]] = []
@@ -107,7 +109,7 @@ def generate_single_ast_mutants(source_code: str, max_mutants: int = 12) -> list
                 {
                     "line": injector.applied_line,
                     "description": injector.applied_desc,
-                    "mutated_code": ast.unparse(mutated_tree) + "\n",
+                    "mutated_code": prefix + ast.unparse(mutated_tree) + "\n",
                 }
             )
     return mutants

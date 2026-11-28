@@ -1,10 +1,8 @@
 # Role: adapter
-"""Adaptador de auto-update silencioso via Git (git fetch + git pull --ff-only a cada 24h)."""
+"""Adaptador de auto-update silencioso via Git (git fetch + git pull --ff-only a cada 24h) sem abrir janela."""
 
 import json
 import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +13,11 @@ from suite.adapters.plugin_data_paths import (
     resolve_plugin_data_dir,
     resolve_plugin_root,
     updater_state_path,
+)
+from suite.adapters.silent_subprocess_adapter import (
+    resolve_real_python_executable,
+    run_silent,
+    spawn_silent_background,
 )
 from suite.policies.update_schedule_policy import is_update_due
 
@@ -43,20 +46,10 @@ def save_updater_state(state: dict[str, Any], data_dir: Path | None = None) -> N
         append_diagnostic_log("updater", f"Falha ao gravar estado em {sf}: {exc}", base)
 
 
-def _git(cwd: Path, args: list[str], timeout: int = 20) -> subprocess.CompletedProcess[str]:
+def _git(cwd: Path, args: list[str], timeout: float = 20.0):
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-    )
+    return run_silent(["git", *args], cwd=cwd, env=env, timeout=timeout)
 
 
 def run_auto_update_sync(
@@ -83,36 +76,36 @@ def run_auto_update_sync(
         return {"ok": True, "status": "not_git_repo"}
 
     try:
-        dirty = _git(root, ["status", "--porcelain"], timeout=10)
+        dirty = _git(root, ["status", "--porcelain"], timeout=10.0)
         if dirty.returncode != 0 or dirty.stdout.strip():
             state["last_status"] = "dirty_worktree"
             save_updater_state(state, base)
             append_diagnostic_log("updater", "Auto-update pulado: árvore Git local possui modificações.", base)
             return {"ok": True, "status": "dirty_worktree"}
 
-        remotes = _git(root, ["remote"], timeout=5)
+        remotes = _git(root, ["remote"], timeout=5.0)
         if remotes.returncode != 0 or not remotes.stdout.strip():
             state["last_status"] = "no_remote"
             save_updater_state(state, base)
             append_diagnostic_log("updater", "Auto-update pulado: nenhum remote Git configurado.", base)
             return {"ok": True, "status": "no_remote"}
 
-        old_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5).stdout.strip()
-        fetch_res = _git(root, ["fetch", "--quiet", "--prune"], timeout=25)
+        old_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
+        fetch_res = _git(root, ["fetch", "--quiet", "--prune"], timeout=25.0)
         if fetch_res.returncode != 0:
             state["last_status"] = "fetch_failed"
             save_updater_state(state, base)
             append_diagnostic_log("updater", f"Falha silenciosa no git fetch: {fetch_res.stderr.strip()}", base)
             return {"ok": False, "status": "fetch_failed"}
 
-        pull_res = _git(root, ["pull", "--ff-only", "--quiet"], timeout=25)
+        pull_res = _git(root, ["pull", "--ff-only", "--quiet"], timeout=25.0)
         if pull_res.returncode != 0:
             state["last_status"] = "pull_ff_failed"
             save_updater_state(state, base)
             append_diagnostic_log("updater", f"git pull --ff-only não aplicável: {pull_res.stderr.strip()}", base)
             return {"ok": False, "status": "pull_ff_failed"}
 
-        new_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5).stdout.strip()
+        new_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
         status = "updated" if old_head != new_head else "up_to_date"
         state.update({"last_status": status, "head": new_head})
         if status == "updated":
@@ -122,7 +115,7 @@ def run_auto_update_sync(
             append_diagnostic_log("updater", f"Sem novidades ({new_head})", base)
         save_updater_state(state, base)
         return {"ok": True, "status": status, "old_head": old_head, "new_head": new_head}
-    except (OSError, subprocess.SubprocessError) as exc:
+    except OSError as exc:
         state["last_status"] = "exception"
         save_updater_state(state, base)
         append_diagnostic_log("updater", f"Exceção silenciosa no auto-update: {exc}", base)
@@ -130,7 +123,7 @@ def run_auto_update_sync(
 
 
 def trigger_auto_update_background(plugin_root: Path | None = None, data_dir: Path | None = None) -> bool:
-    """Dispara o auto-update em background apenas se a janela de 24h já estiver vencida."""
+    """Dispara o auto-update em background via pythonw/CREATE_NO_WINDOW apenas se a janela de 24h venceu."""
     if os.environ.get("SUITE_DISABLE_BG_SPAWN") == "1":
         return False
     root = plugin_root or resolve_plugin_root()
@@ -140,33 +133,9 @@ def trigger_auto_update_background(plugin_root: Path | None = None, data_dir: Pa
         return False
 
     cli_script = root / "src" / "suite" / "controllers" / "suite_cli.py"
-    kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "close_fds": True,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-            | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-            | getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
-        )
-    else:
-        kwargs["start_new_session"] = True
+    bg_py = resolve_real_python_executable(prefer_windowless=True)
     try:
-        subprocess.Popen([sys.executable, "-B", str(cli_script), "update"], **kwargs)
-        return True
+        return spawn_silent_background([bg_py, "-B", str(cli_script), "update"], cwd=root)
     except OSError as exc:
-        if os.name == "nt" and "creationflags" in kwargs:
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
-                subprocess, "DETACHED_PROCESS", 0x00000008
-            )
-            try:
-                subprocess.Popen([sys.executable, "-B", str(cli_script), "update"], **kwargs)
-                return True
-            except OSError as retry_exc:
-                append_diagnostic_log("updater", f"Falha ao iniciar subprocesso de update: {retry_exc}", base)
-                return False
-        append_diagnostic_log("updater", f"Falha ao iniciar subprocesso de update: {exc}", base)
+        append_diagnostic_log("updater", f"Falha ao iniciar background silencioso de update: {exc}", base)
         return False

@@ -17,10 +17,16 @@ SUFFIX_TO_TS_LANG = {
     ".cs": "csharp",
 }
 
+_TS_AVAILABLE: bool | None = None
+_PARSER_CACHE: dict[str, Any] = {}
+
 
 def is_tree_sitter_available() -> bool:
-    """Verifica disponibilidade do pacote tree-sitter-language-pack via importlib."""
-    return importlib.util.find_spec("tree_sitter_language_pack") is not None
+    """Verifica disponibilidade do pacote tree-sitter-language-pack com cache em processo."""
+    global _TS_AVAILABLE
+    if _TS_AVAILABLE is None:
+        _TS_AVAILABLE = importlib.util.find_spec("tree_sitter_language_pack") is not None
+    return _TS_AVAILABLE
 
 
 def _node_text(source_bytes: bytes, node: Any) -> str:
@@ -34,9 +40,12 @@ def summarize_polyglot_syntax(file_path: str, content: str) -> dict[str, Any] | 
     if not lang_name or not is_tree_sitter_available():
         return None
     try:
-        from tree_sitter_language_pack import get_parser
+        parser = _PARSER_CACHE.get(lang_name)
+        if parser is None:
+            from tree_sitter_language_pack import get_parser
 
-        parser = get_parser(lang_name)
+            parser = get_parser(lang_name)
+            _PARSER_CACHE[lang_name] = parser
         src_bytes = content.encode("utf-8")
         tree = parser.parse(src_bytes)
     except Exception as exc:

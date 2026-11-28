@@ -142,7 +142,9 @@ class PresenceCoordService:
             return {"decision": "allow"}
 
         if tool_name in SPAWN_TOOLS:
-            self.graph.record_subagent_spawn(conv_id, repo_root, now_ts)
+            spawn_role = str(args.get("TypeName") or args.get("name") or tool_name).strip().lower()
+            slots = int(args.get("n") or len(args.get("tasks") or []) or (8 if tool_name == "run_workflow" else 1))
+            self.graph.record_subagent_spawn(conv_id, repo_root, now_ts, agent_role=spawn_role, slots=slots)
             return {"decision": "allow"}
 
         if tool_name not in WRITE_TOOLS:

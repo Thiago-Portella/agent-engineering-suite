@@ -1,0 +1,99 @@
+# Role: service
+"""Serviço de certificação determinística da suíte completa, mutação AST e vereditos assinados de revisão."""
+
+from typing import Any
+
+from suite.adapters.verification_state_adapter import (
+    execute_full_workspace_verification,
+    execute_mutation_trial,
+    inspect_git_modified_code_files,
+    read_target_file_snapshot,
+)
+from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+from suite.policies.agent_gate_policy import (
+    missing_or_stale_reviews,
+    requires_independent_reviews,
+)
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+from suite.policies.path_identity_policy import extract_stem_and_suffix
+
+
+def collect_candidate_code_files(tree_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
+    """Reúne de forma ordenada e sem duplicatas os arquivos de código tocados ou modificados no workspace."""
+    seen: set[str] = set()
+    candidates: list[str] = []
+    for raw_path in tree_state.get("touched_files") or []:
+        _, suffix, _ = extract_stem_and_suffix(raw_path)
+        exists, _ = read_target_file_snapshot(raw_path)
+        if suffix in CODE_EXTENSIONS and exists and raw_path not in seen:
+            seen.add(raw_path)
+            candidates.append(raw_path)
+    for ws in workspace_paths:
+        for p in inspect_git_modified_code_files(ws):
+            key = str(p)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(key)
+    return candidates
+
+
+def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
+    """Executa suíte completa na raiz, checa cobertura de novos módulos, mutação em policy/value e grava recibo."""
+    vstore = VerificationStoreAdapter()
+    root_id, _ = vstore.resolve_tree_identity(conv_id)
+    tstate = vstore.get_tree_state(root_id)
+    candidates = collect_candidate_code_files(tstate, [workspace])
+    res = execute_full_workspace_verification(
+        workspace=workspace,
+        touched_files=list(tstate.get("touched_files") or candidates),
+        new_prod_files=list(tstate.get("new_prod_files") or []),
+    )
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    if res["ok"]:
+        vstore.mark_tree_verified(conv_id, res["command"], digest)
+    return {**res, "root_session_id": root_id, "files_digest": digest}
+
+
+def submit_review_verdict(
+    workspace: str, conv_id: str, reviewer_role: str, verdict: str, summary: str = ""
+) -> dict[str, Any]:
+    """Registra laudo criptográfico de subagente revisor contra o SHA-256 atual dos arquivos."""
+    vstore = VerificationStoreAdapter()
+    root_id, _ = vstore.resolve_tree_identity(conv_id)
+    tstate = vstore.get_tree_state(root_id)
+    candidates = collect_candidate_code_files(tstate, [workspace])
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    return vstore.record_signed_verdict(conv_id, reviewer_role, verdict, digest, summary)
+
+
+def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
+    """Inspeciona prontidão completa de encerramento da árvore da sessão."""
+    vstore = VerificationStoreAdapter()
+    root_id, role = vstore.resolve_tree_identity(conv_id)
+    tstate = vstore.get_tree_state(root_id)
+    candidates = collect_candidate_code_files(tstate, [workspace])
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    needs_rev = requires_independent_reviews(tstate["touched_files"], tstate["new_prod_files"])
+    missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest) if needs_rev else []
+    return {
+        "root_session_id": root_id,
+        "agent_role": role,
+        "dirty_code": tstate["dirty_code"],
+        "files_digest": digest,
+        "requires_reviews": needs_rev,
+        "pending_reviews": missing_rev,
+        "touched_files": tstate["touched_files"],
+        "new_prod_files": tstate["new_prod_files"],
+    }
+
+
+def run_incremental_mutation_check(
+    target_file: str, test_command: str, max_mutants: int = 12, timeout_sec: int = 20
+) -> dict[str, Any]:
+    """Delega ao adaptador a execução segura de mutação AST na raiz do repositório."""
+    return execute_mutation_trial(
+        target_file=target_file,
+        test_command=test_command,
+        max_mutants=max_mutants,
+        timeout_sec=timeout_sec,
+    )

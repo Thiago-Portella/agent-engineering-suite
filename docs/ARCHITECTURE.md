@@ -15,7 +15,7 @@ flowchart TD
 2. **Camada de Entrada (`src/suite/controllers/`):** Três pontos de entrada finos — `hook_dispatcher.py` para eventos de ciclo de vida do `hooks.json`, `suite_cli.py` para chamadas de linha de comando e subagentes sem MCP, e `mcp_server.py` para ferramentas MCP tipadas via `stdio`. Nenhum controlador contém regra de domínio.
 3. **Camada de Aplicação (`src/suite/services/`):** Orquestra os fluxos completos de ciclo de vida (`lifecycle_service.py`), coordenação multi-agente (`presence_service.py`), travas estáticas e de verificação final (`verification_service.py`), gerenciamento de `.venv` e auto-update (`runtime_env_service.py`) e arquitetura de telemetria (`telemetry_service.py`).
 4. **Núcleo de Políticas Puras (`src/suite/policies/`):** Módulos 100% determinísticos e livres de I/O (proibidos de importar `os`, `sys`, `pathlib`, `subprocess` ou `sqlite3`), cobrindo Gate U7, AST Python, AST poliglota, detecção de comandos de teste por linguagem, geração de mutantes AST, perfis de telemetria e agendamento de 24h.
-5. **Camada de Adaptadores (`src/suite/adapters/`):** Isola toda leitura e escrita no sistema operacional, mantendo 100% dos dados mutáveis (`presence_mesh.db`, `verification_state.json`, `updater_state.json`, `logs/updater.log` e `.venv`) dentro de `$PLUGIN_DATA`, preservando a árvore Git do plugin limpa para `git pull --ff-only`.
+5. **Camada de Adaptadores (`src/suite/adapters/`):** Isola toda leitura, escrita e subprocessos silenciosos (`CREATE_NO_WINDOW` + `SW_HIDE`, zero janela visível) no sistema operacional, mantendo 100% dos dados mutáveis (`presence_mesh.db` com tabelas de presença, verificação e vereditos de revisão, `updater_state.json`, `logs/updater.log` e `.venv`) dentro de `$PLUGIN_DATA`, preservando a árvore Git do plugin limpa para `git pull --ff-only`.
 
 ---
 
@@ -31,21 +31,27 @@ flowchart TD
 | Guardião AST Multi-Linguagem | `src/suite/policies/polyglot_ast_guard.py` | `policy` | Zero I/O; bloqueia `skip`, `catch` vazio e I/O em `policy`/`value` em TS/JS, Rust, Go e C# |
 | Política Multi-Stack de Testes | `src/suite/policies/stack_command_policy.py` | `policy` | Zero I/O; valida suítes completas sem filtros parciais em 6 stacks |
 | Política de Mutação AST | `src/suite/policies/mutation_policy.py` | `policy` | Zero I/O; injeta 1 mutante cirúrgico por vez e audita rigor da suíte |
+| Política de Velocidade de Testes | `src/suite/policies/test_speed_policy.py` | `policy` | Zero I/O; detecta anti-padrões lentos via AST e aplica orçamento de latência |
+| Política de Gates e Revisão de Agentes | `src/suite/policies/agent_gate_policy.py` | `policy` | Zero I/O; impacto escalonado, sandbox read-only de revisores e anti-spoofing |
+| Catálogo Declarativo de Ferramentas MCP | `src/suite/policies/mcp_tools_catalog.py` | `value` | Esquemas JSON imutáveis das 12 ferramentas do servidor MCP |
 | Perfis Universais de Telemetria | `src/suite/policies/telemetry_profile_policy.py` | `policy` | Zero I/O; classifica projetos em 5 perfis generalistas e define tabelas canônicas |
 | Agendamento de Auto-Update e Hash | `src/suite/policies/update_schedule_policy.py` | `policy` | Zero I/O; janela estrita de 86.400s e digest SHA-256 de requisitos |
 | Pacote de adaptadores | `src/suite/adapters/__init__.py` | `value` | Namespace dos adaptadores de infraestrutura |
 | Resolução de `PLUGIN_DATA` | `src/suite/adapters/plugin_data_paths.py` | `adapter` | Garante zero escrita de runtime dentro de `PLUGIN_ROOT` |
+| Subprocessos Silenciosos Multiplataforma | `src/suite/adapters/silent_subprocess_adapter.py` | `adapter` | Aplica `CREATE_NO_WINDOW` + `SW_HIDE`, zero `DETACHED_PROCESS` e filtra `WindowsApps` |
 | Descoberta de Repositório e Stack | `src/suite/adapters/repo_root_adapter.py` | `adapter` | Resolve `.git`, worktrees e manifestos de linguagem no disco |
-| Bootstrap de `.venv` Isolada | `src/suite/adapters/venv_bootstrap_adapter.py` | `adapter` | Provisiona `$PLUGIN_DATA/.venv` com lock sem bloquear hooks |
+| Bootstrap e Auto-Reparo de `.venv` | `src/suite/adapters/venv_bootstrap_adapter.py` | `adapter` | Provisiona e repara (`ensurepip`) `$PLUGIN_DATA/.venv` com lock sem abrir janela |
 | Auto-Updater Silencioso Git | `src/suite/adapters/git_auto_updater_adapter.py` | `adapter` | Executa `git pull --ff-only` apenas em árvore limpa e registra log em `PLUGIN_DATA` |
-| Armazenamento SQLite de Presença | `src/suite/adapters/presence_store_adapter.py` | `adapter` | SQLite WAL com `PRAGMA foreign_keys=ON` em `$PLUGIN_DATA/presence_mesh.db` |
+| Armazenamento SQLite de Presença | `src/suite/adapters/presence_store_adapter.py` | `adapter` | SQLite WAL com `PRAGMA foreign_keys=ON` e papéis de subagentes em `$PLUGIN_DATA/presence_mesh.db` |
 | Consultas de Grafo de Presença | `src/suite/adapters/presence_graph_adapter.py` | `adapter` | Agrupa sessões por árvore de topo e rastreia alinhamento de arquivos |
-| Estado de Verificação e Git Status | `src/suite/adapters/verification_state_adapter.py` | `adapter` | Persiste `dirty_code` em `$PLUGIN_DATA/verification_state.json` |
+| Armazenamento SQLite de Verificação | `src/suite/adapters/verification_store_adapter.py` | `adapter` | Persiste `dirty_code`, snapshots SHA-256 e selos `review_verdicts` por `root_session_id` |
+| Execução de Verificação e Mutação | `src/suite/adapters/verification_state_adapter.py` | `adapter` | Executa `verify_full_suite` na raiz do repo, `git status` e mutação AST segura |
 | Adaptador Opcional Tree-Sitter | `src/suite/adapters/tree_sitter_adapter.py` | `adapter` | Extrai nós sintáticos reais quando `tree-sitter-language-pack` está presente |
 | Adaptador SQLite de Telemetria | `src/suite/adapters/telemetry_sqlite_adapter.py` | `adapter` | Inspeciona projetos, migra `.jsonl` e valida servidores MCP |
 | Pacote de serviços | `src/suite/services/__init__.py` | `value` | Namespace dos serviços de aplicação |
 | Serviço de Coordenação de Presença | `src/suite/services/presence_service.py` | `service` | Governa alertas de pares, handshakes e prevenção de colisão |
-| Serviço de Verificação Zero-Bug | `src/suite/services/verification_service.py` | `service` | Aplica gates no `PreToolUse`, `Stop` multi-stack e mutação AST |
+| Serviço de Verificação Zero-Bug | `src/suite/services/verification_service.py` | `service` | Aplica gates no `PreToolUse`, `PostToolUse` e `Stop` escalonado |
+| Serviço de Certificação e Vereditos | `src/suite/services/review_certification_service.py` | `service` | Executa `verify_full_suite`, `record_review_verdict`, `gate_status` e mutação AST |
 | Serviço de Ambiente e Auto-Update | `src/suite/services/runtime_env_service.py` | `service` | Coordena `suite_status`, bootstrap de `.venv` e disparo 24h do updater |
 | Serviço Unificado de Ciclo de Vida | `src/suite/services/lifecycle_service.py` | `service` | Combina presença, gates e runtime em 1 chamada por evento de hook |
 | Serviço de Telemetria MCP | `src/suite/services/telemetry_service.py` | `service` | Orquestra `scan`, `migrate-jsonl`, `verify` e `register-plugin` |

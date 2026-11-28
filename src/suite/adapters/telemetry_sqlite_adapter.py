@@ -4,7 +4,6 @@
 import json
 import re
 import sqlite3
-import subprocess
 import sys
 import time
 from contextlib import closing
@@ -12,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.policies.telemetry_profile_policy import (
     REQUIRED_INDEXES,
     REQUIRED_TABLES,
@@ -168,10 +168,12 @@ def verify_telemetry_server(project_dir: Path | str, server_rel: str = "mcp/tele
     if not server_py.is_file():
         errors.append(f"Servidor MCP ausente: {server_py}")
     else:
-        proc = subprocess.run(
-            [sys.executable, "-B", str(server_py)],
-            input='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n',
-            capture_output=True, text=True, cwd=str(Path.home()), timeout=5.0, check=False,
+        py_exe = resolve_real_python_executable(prefer_windowless=False)
+        proc = run_silent(
+            [py_exe, "-B", str(server_py)],
+            input_text='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n',
+            cwd=Path.home(),
+            timeout=5.0,
         )
         if proc.returncode != 0:
             errors.append(f"Falha ao iniciar server.py fora da raiz: {proc.stderr.strip()}")
@@ -214,7 +216,7 @@ def register_telemetry_plugin_bundle(
     (plugins_root / "assets").mkdir(parents=True, exist_ok=True)
     desc = description or f"Servidor MCP integrado de telemetria e diagnóstico ({display_name})."
     manifest = {"name": name, "displayName": display_name, "version": "1.0.0", "description": desc, "logo": "assets/logo.svg"}
-    mcp_cfg = {"mcpServers": {name: {"command": sys.executable, "args": ["-B", str(srv)]}}}
+    mcp_cfg = {"mcpServers": {name: {"command": resolve_real_python_executable(), "args": ["-B", str(srv)]}}}
     logo_svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="24" fill="#0F172A"/></svg>\n'
     (plugins_root / "plugin.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     (plugins_root / "mcp_config.json").write_text(json.dumps(mcp_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

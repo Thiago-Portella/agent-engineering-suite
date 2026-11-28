@@ -9,9 +9,9 @@ import argparse
 import os
 import re
 import sqlite3
-import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -21,8 +21,13 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from suite.adapters.plugin_data_paths import presence_db_path
+from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.mutation_policy import audit_test_suite_rigor
 from suite.policies.python_ast_guard import validate_python_ast_guard
+from suite.policies.test_speed_policy import (
+    audit_test_speed_antipatterns,
+    evaluate_pytest_durations_output,
+)
 
 VALID_ROLES = {"entity", "value", "policy", "port", "adapter", "service", "controller"}
 FORBIDDEN_STEMS = {"utils", "util", "helpers", "helper", "common", "shared", "misc"}
@@ -126,8 +131,14 @@ def check_manual_and_rigor() -> list[str]:
         errors.append("rules/AGENTS.md não deve impor idioma global de thinking.")
 
     prod_map = {f.as_posix(): f.read_text(encoding="utf-8") for f in (ROOT / "src").rglob("*.py")}
+    for p_rel, p_src in prod_map.items():
+        if "DETACHED_PROCESS" in p_src:
+            errors.append(f"{p_rel}: uso proibido de DETACHED_PROCESS (abre janela no Windows).")
+        if not p_rel.endswith("silent_subprocess_adapter.py") and re.search(r"^\s*(?:import|from)\s+subprocess\b", p_src, re.M):
+            errors.append(f"{p_rel}: deve usar silent_subprocess_adapter em vez de subprocess direto.")
     test_map = {f.as_posix(): f.read_text(encoding="utf-8") for f in (ROOT / "tests").glob("*.py")}
     errors.extend(audit_test_suite_rigor(test_map, prod_map))
+    errors.extend(audit_test_speed_antipatterns(test_map))
     return errors
 
 
@@ -159,13 +170,26 @@ def run_all_tests() -> int:
     cache_dir = run_tmp / "pytest_cache"
     env = dict(os.environ)
     env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(run_tmp / "hypothesis_storage")
-    proc = subprocess.run(
-        [sys.executable, "-B", "-m", "pytest", str(ROOT / "tests"), "-q", "-o", f"cache_dir={cache_dir}"],
-        cwd=str(run_tmp),
+    t0 = time.time()
+    proc = run_silent(
+        [sys.executable, "-B", "-m", "pytest", str(ROOT / "tests"), "-q", "--durations=5", "-o", f"cache_dir={cache_dir}"],
+        cwd=run_tmp,
         env=env,
-        check=False,
+        timeout=300.0,
     )
-    return proc.returncode
+    elapsed = time.time() - t0
+    if proc.stdout:
+        print(proc.stdout, end="")
+    if proc.stderr and proc.returncode != 0:
+        print(proc.stderr, file=sys.stderr, end="")
+    if proc.returncode != 0:
+        return proc.returncode
+    speed_errs = evaluate_pytest_durations_output(
+        proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=15.0, elapsed_sec=elapsed
+    )
+    for serr in speed_errs:
+        print(serr)
+    return 1 if speed_errs else 0
 
 
 def cmd_doctor() -> int:

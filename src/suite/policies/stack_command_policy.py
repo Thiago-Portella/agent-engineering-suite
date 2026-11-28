@@ -1,5 +1,5 @@
 # Role: policy
-"""Política pura de reconhecimento de suítes completas multi-stack e sugestão de verificador."""
+"""Política pura de reconhecimento ancorado de suítes completas multi-stack (anti-echo e anti-chaining)."""
 
 import re
 
@@ -12,18 +12,25 @@ PARTIAL_FILTER_PATTERNS = (
     re.compile(r"(?:^|\s)-run\s+\S+"),
 )
 
+COMPOUND_OR_FAKE_RE = re.compile(
+    r"(?:[;|`]|&&|\|\||^\s*(?:echo|printf|write-output|write-host|cat|type)\b|(?:^|\s)-(?:c|e|command)\b)",
+    re.IGNORECASE,
+)
+
 
 def _has_partial_filter(cmd_low: str) -> bool:
     return any(pat.search(cmd_low) for pat in PARTIAL_FILTER_PATTERNS)
 
 
 def is_full_verification_command(cmd_line: str) -> bool:
-    """Retorna True apenas para comandos de verificação completa sem filtro parcial."""
+    """Retorna True apenas para comandos únicos e ancorados de verificação completa sem filtro parcial."""
     low = " ".join((cmd_line or "").strip().lower().split())
-    if not low:
+    if not low or COMPOUND_OR_FAKE_RE.search(low):
         return False
 
-    if "tools/dev.py check" in low or "tools\\dev.py check" in low:
+    if re.search(r"tools[/\\]dev\.py[\"']?\s+check(?:\s|$)", low):
+        return True
+    if re.search(r"(?:suite-cli(?:\.cmd)?|suite_cli\.py)[\"']?\s+verify(?:\s|$)", low):
         return True
     if low in {"make check", "make test", "just check", "just test"}:
         return True
@@ -31,29 +38,32 @@ def is_full_verification_command(cmd_line: str) -> bool:
     if _has_partial_filter(low):
         return False
 
-    # Python: pytest / unittest sem apontar para um único test_foo.py solto
-    if "pytest" in low or "unittest" in low:
-        has_single_file = ("test_" in low and ".py" in low and "tests/" not in low and "tests\\" not in low)
-        return not has_single_file
+    # Python: pytest / unittest sem apontar para arquivo .py individual de teste
+    if re.search(r"(?:^|\s)(?:pytest|unittest)\b", low):
+        py_targets = [
+            tok.strip("\"'")
+            for tok in low.split()
+            if tok.strip("\"'").endswith(".py")
+            and not tok.strip("\"'").endswith(("python.py", "dev.py", "suite_cli.py"))
+        ]
+        return len(py_targets) == 0
 
     # Node / TypeScript
-    if any(tok in low for tok in ("npm test", "npm run test", "pnpm test", "yarn test", "bun test", "npx vitest run")):
-        if ".test." in low or ".spec." in low:
-            return False
-        return True
+    if any(low.startswith(tok) for tok in ("npm test", "npm run test", "pnpm test", "yarn test", "bun test", "npx vitest run")):
+        return ".test." not in low and ".spec." not in low
 
     # Rust: 'cargo test' sem argumento posicional de filtro de teste
-    if "cargo test" in low:
+    if low.startswith("cargo test"):
         tail = low.split("cargo test", 1)[1].strip()
         tokens = [t for t in tail.split() if not t.startswith("-")]
         return len(tokens) == 0
 
     # Go: exige pacote recursivo ./...
-    if "go test" in low:
+    if low.startswith("go test"):
         return "./..." in low
 
     # .NET
-    if "dotnet test" in low:
+    if low.startswith("dotnet test"):
         return True
 
     return False

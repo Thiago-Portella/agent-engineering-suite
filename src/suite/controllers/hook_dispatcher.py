@@ -35,7 +35,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = list(sys.argv[1:] if argv is None else argv)
     event_name = args[0].strip().lower() if args else ""
-    default_out = {} if event_name in {"session-start", "pre-invocation"} else {"decision": "allow"}
+    default_out = {} if event_name in {"session-start", "pre-invocation", "post-tool"} else {"decision": "allow"}
 
     if not event_name:
         sys.stdout.write(json.dumps(default_out, ensure_ascii=True))
