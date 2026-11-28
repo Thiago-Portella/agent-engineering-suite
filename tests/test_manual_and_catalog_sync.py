@@ -1,5 +1,5 @@
 # Role: adapter
-"""Testes de sincronia entre manual, catálogo de 10 agents / 12 skills e tools/dev.py."""
+"""Testes de sincronia entre manual, catálogo de 10 agents / 13 skills e tools/dev.py."""
 
 import json
 import os
@@ -34,6 +34,7 @@ EXPECTED_SKILLS = {
     "code-execution",
     "debugger",
     "security-review",
+    "update-plugin",
 }
 
 
@@ -65,7 +66,6 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         "manage_subagents",
         "define_subagent",
         "run_workflow",
-        "swarm",
         "ask_question",
         "schedule",
         "manage_task",
@@ -95,7 +95,8 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
             assert "inheritMcp: true" in frontmatter
             assert not ({"call_mcp_tool", "list_resources", "read_resource"} & set(declared_tools))
         if ag_path.stem == "orchestrator":
-            assert "swarm" in declared_tools
+            assert "swarm" not in declared_tools
+            assert "invoke_subagent" in declared_tools and "run_workflow" in declared_tools
 
     # Zero caminhos locais fixos ou prefixos legados oac- nos nomes
     for md_file in [*(ROOT / "agents").glob("*.md"), *(ROOT / "skills").rglob("*.md"), ROOT / "rules" / "AGENTS.md"]:
@@ -105,7 +106,7 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         assert "T:\\codigos" not in txt
 
 
-def test_plugin_manifest_and_hooks_schema_validity() -> None:
+def test_plugin_manifest_and_hooks_schema_validity(tmp_path: Path) -> None:
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
     assert manifest["name"] == "agent-engineering-suite"
     assert (ROOT / manifest["logo"]).is_file()
@@ -119,12 +120,14 @@ def test_plugin_manifest_and_hooks_schema_validity() -> None:
     # Executa literalmente a string de comando de hooks.json e mcp_config.json no shell nativo do SO
     hook_cmd = suite_hooks["SessionStart"][0]["command"]
     shell_argv = ["cmd.exe", "/c", hook_cmd] if os.name == "nt" else ["sh", "-c", hook_cmd]
+    iso_env = {**os.environ, "SUITE_DISABLE_BG_SPAWN": "1", "SUITE_DATA_DIR": str(tmp_path / "m_pdata")}
     proc = subprocess.run(
         shell_argv,
         input='{"conversationId":"shell-test","workspacePaths":[]}',
         text=True,
         capture_output=True,
         cwd=str(ROOT),
+        env=iso_env,
         check=True,
     )
     assert json.loads(proc.stdout.strip()) == {}
@@ -139,3 +142,23 @@ def test_plugin_manifest_and_hooks_schema_validity() -> None:
         check=True,
     )
     assert json.loads(mcp_proc.stdout.strip())["id"] == 1
+
+
+def test_update_plugin_skill_contract() -> None:
+    skill_path = ROOT / "skills" / "update-plugin" / "SKILL.md"
+    assert skill_path.is_file()
+    raw = skill_path.read_text(encoding="utf-8")
+    frontmatter, body = raw.split("---", 2)[1:3]
+    assert "name: update-plugin" in frontmatter
+    assert "description:" in frontmatter
+    for token in ("suite_update", "force", "suite-cli", "update --now"):
+        assert token in body
+
+    readme_txt = (ROOT / "README.md").read_text(encoding="utf-8")
+    manifest_txt = (ROOT / "plugin.json").read_text(encoding="utf-8")
+    rules_txt = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "13 Skills" in readme_txt and "13 skills" in readme_txt
+    assert "`update-plugin`" in readme_txt
+    assert "13 skills" in manifest_txt
+    assert any("/update-plugin" in p for p in json.loads(manifest_txt)["suggestedPrompts"])
+    assert "update-plugin" in rules_txt

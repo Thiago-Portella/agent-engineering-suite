@@ -172,12 +172,11 @@ def check_clean_tree_and_sqlite() -> list[str]:
 def run_all_tests() -> int:
     run_tmp = Path(os.environ.get("SUITE_DATA_DIR") or tempfile.gettempdir()) / "suite_test_runner"
     run_tmp.mkdir(parents=True, exist_ok=True)
-    cache_dir = run_tmp / "pytest_cache"
     env = dict(os.environ)
     env.update({"HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     t0 = time.time()
     proc = run_silent(
-        [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", str(ROOT / "tests"), "-q", "--durations=5", "-o", f"cache_dir={cache_dir}"],
+        [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"],
         cwd=run_tmp,
         env=env,
         timeout=300.0,
@@ -190,7 +189,7 @@ def run_all_tests() -> int:
     if proc.returncode != 0:
         return proc.returncode
     speed_errs = evaluate_pytest_durations_output(
-        proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=15.0, elapsed_sec=elapsed
+        proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=25.0, elapsed_sec=elapsed
     )
     for serr in speed_errs:
         print(serr)

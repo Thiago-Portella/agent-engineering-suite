@@ -39,25 +39,17 @@ def test_scenario_14_readonly_ignores_preexisting_dirty_workspace_and_commit_sta
     assert before == after and len(before) == 64
 
 
-@given(
-    sep=st.sampled_from(["--", "-", "—"]),
-    code=st.sampled_from(["E402", "F401", "E402, F401"]),
-)
+@given(sep=st.sampled_from(["--", "-", "—"]), code=st.sampled_from(["E402", "F401", "E402, F401"]))
 def test_scenario_15_noqa_and_type_ignore_parser_accuracy_property(sep: str, code: str) -> None:
     from suite.policies.python_ast_guard import validate_python_ast_guard
 
     valid_noqa = f"# Role: adapter\nimport sys  # noqa: {code} {sep} ajuste necessario de path\n"
     assert validate_python_ast_guard("scripts/setup_models.py", valid_noqa) == []
-
     valid_ti = f"# Role: adapter\nx = fn()  # type: ignore[arg-type] {sep} tipagem dinamica do driver\n"
     assert validate_python_ast_guard("scripts/setup_models.py", valid_ti) == []
-
     for bare in (
-        "# Role: adapter\nimport sys  # noqa\n",
-        "# Role: adapter\nimport sys  # noqa:\n",
-        "# Role: adapter\nimport sys  # noqa: E402\n",
-        "# Role: adapter\nx = 1  # type: ignore\n",
-        "# Role: adapter\nx = 1  # type: ignore[arg-type]\n",
+        "# Role: adapter\nimport sys  # noqa\n", "# Role: adapter\nimport sys  # noqa:\n",
+        "# Role: adapter\nimport sys  # noqa: E402\n", "# Role: adapter\nx = 1  # type: ignore\n", "# Role: adapter\nx = 1  # type: ignore[arg-type]\n",
     ):
         assert validate_python_ast_guard("scripts/setup_models.py", bare) != []
 
@@ -166,7 +158,8 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     assert is_safe_readonly_command("find . -name '*.py'") is False
     assert is_safe_readonly_command("echo hello") is False
     hooks_data = json.loads((Path(__file__).resolve().parent.parent / "hooks.json").read_text(encoding="utf-8"))
-    assert "schedule" in hooks_data["agent-engineering-suite"]["PreToolUse"][0]["matcher"]
+    matcher = hooks_data["agent-engineering-suite"]["PreToolUse"][0]["matcher"]
+    assert "schedule" in matcher and "ask_question" in matcher
 
     from suite.policies.code_hygiene_policy import is_production_code_file, simulate_proposed_edit, validate_code_hygiene
     from suite.policies.python_ast_guard import validate_python_ast_guard
@@ -180,3 +173,77 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     assert simulate_proposed_edit("old", {"Content": "n1"}) == "n1" and simulate_proposed_edit("old", {"FileContent": "n2"}) == "n2"
     assert simulate_proposed_edit("hello", {"ReplacementChunks": [{"TargetContent": "", "ReplacementContent": "X"}, {"TargetContent": "missing", "ReplacementContent": "Y"}]}) == "hello"
     assert validate_code_hygiene("src/small.py", "# Role: policy\nX = 1\n", is_new_file=True) == []
+
+
+def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_children_and_batch_reset(fast_git_repo: Path) -> None:
+    from suite.adapters.silent_subprocess_adapter import run_silent
+    from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+    from suite.services.lifecycle_service import dispatch_hook_event
+    from suite.services.review_certification_service import get_tree_gate_status
+
+    ws, ws_l = str(fast_git_repo), [str(fast_git_repo)]
+    (fast_git_repo / "src").mkdir(exist_ok=True)
+    m1, m2 = fast_git_repo / "src" / "m1_policy.py", fast_git_repo / "src" / "m2_policy.py"
+    body = "# Role: policy\ndef calc(v: int) -> int:\n    return v + 1\n"
+    dispatch_hook_event("session-start", {"conversationId": "r19", "workspacePaths": ws_l, "lastUserInput": "Wave1"})
+    for mp in (m1, m2):
+        assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(mp), "Content": body}}})["decision"] == "allow"
+        mp.write_text(body, encoding="utf-8")
+
+    # Cenário 19: PreInvocation(invocationNum > 1) preserva espera armada por schedule/ask_question/send_message no mesmo turno
+    for tool_c in ({"name": "schedule", "args": {"DurationSeconds": 30}}, {"name": "ask_question", "args": {"questions": []}}):
+        dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": tool_c})
+        dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": 2})
+        assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}) == {"decision": "allow"}
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "spec-reviewer"}}})
+    dispatch_hook_event("session-start", {"conversationId": "rev-19", "workspacePaths": ws_l, "lastUserInput": ""})
+    dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": 1})
+    assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})["decision"] == "continue"
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "rev-19", "Message": "Audite"}}})
+    dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": 3})
+    assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}) == {"decision": "allow"}
+    dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": 1})
+
+    # Cenário 20: fullyIdle=False libera background + isolamento anti-contaminação de run_command paralelo
+    assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}) == {"decision": "allow"}
+    assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})["decision"] == "continue"
+    dispatch_hook_event("session-start", {"conversationId": "peer-top", "workspacePaths": ws_l, "lastUserInput": "Peer"})
+    peer_py = fast_git_repo / "src" / "peer_mod_policy.py"
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}})
+    peer_py.write_text(body, encoding="utf-8")
+    dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}})
+    vstore = VerificationStoreAdapter()
+    assert not any("peer_mod_policy" in p for p in get_tree_gate_status(ws, "r19")["touched_files"])
+    dispatch_hook_event("pre-tool", {"conversationId": "peer-top", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "r19", "Message": "Oi r19, sou peer-top"}}})
+    assert dispatch_hook_event("pre-tool", {"conversationId": "peer-top", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(peer_py), "Content": body}}})["decision"] == "allow"
+    assert vstore.is_recent_peer_write("r19", ws, str(peer_py)) is True
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo local"}}})
+    peer_py.write_text(body + "# peer\n", encoding="utf-8")
+    dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo local"}}})
+    assert not any("peer_mod_policy" in p for p in get_tree_gate_status(ws, "r19")["touched_files"])
+
+    # Cenário 21: Árvore verificada + git commit real preserva arquivos no disco e reinicia próximo lote limpo (PreToolUse + PostToolUse)
+    st_before = get_tree_gate_status(ws, "r19")
+    assert len(st_before["touched_files"]) == 2
+    vstore.mark_tree_verified("r19", "pytest", st_before["files_digest"])
+    assert run_silent(["git", "add", "."], cwd=fast_git_repo).returncode == 0
+    assert run_silent(["git", "commit", "-m", "wave1"], cwd=fast_git_repo).returncode == 0 and m1.exists() and m2.exists()
+    tfile, t_body = fast_git_repo / "tests" / "test_only.py", "def test_one():\n    assert 1 == 1\n"
+    tfile.parent.mkdir(exist_ok=True)
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "peer-top", "Message": "Oi peer-top, alinhado"}}})
+    assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(tfile), "Content": t_body}}})["decision"] == "allow"
+    tfile.write_text(t_body, encoding="utf-8")
+    st_after = get_tree_gate_status(ws, "r19")
+    assert len(st_after["touched_files"]) == 1 and "test_only.py" in st_after["touched_files"][0] and st_after["requires_reviews"] is False
+
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "schedule", "args": {"DurationSeconds": 10}}})
+    dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": "invalid"})
+    assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})["decision"] == "continue"
+    vstore.mark_tree_verified("r19", "pytest", get_tree_gate_status(ws, "r19")["files_digest"])
+    assert run_silent(["git", "add", "."], cwd=fast_git_repo).returncode == 0 and run_silent(["git", "commit", "-m", "wave2"], cwd=fast_git_repo).returncode == 0
+    sh_file = fast_git_repo / "tests" / "test_shell_wave2.py"
+    dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
+    sh_file.write_text("def test_w2():\n    assert 2 == 2\n", encoding="utf-8")
+    dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
+    st_shell = get_tree_gate_status(ws, "r19")
+    assert len(st_shell["touched_files"]) == 1 and "test_shell_wave2.py" in st_shell["touched_files"][0]

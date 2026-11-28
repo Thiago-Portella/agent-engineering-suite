@@ -1,12 +1,13 @@
 # Role: service
 """Serviço Zero-Bug Gates de ciclo de vida (PreToolUse read-only/AST, PostToolUse zero-falso-verde e Stop escalonado)."""
 
+import math
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
-from suite.adapters.verification_state_adapter import read_target_file_snapshot
+from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.agent_gate_policy import (
     is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews,
@@ -18,15 +19,18 @@ from suite.services.review_certification_service import (
     collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
 )
 
-EDIT_TOOLS = frozenset(
-    {"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"}
-)
-ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm"})
+EDIT_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
+ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm", "ask_question"})
 FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm", "schedule"})
 
 
 def on_pre_invocation_gate(payload: dict[str, Any]) -> None:
-    """Desarma espera reativa anterior quando o agente retoma execução em novo turno."""
+    """Desarma espera reativa apenas na abertura real de um novo turno (invocationNum <= 1)."""
+    raw_inv = payload.get("invocationNum", 1)
+    is_num = (isinstance(raw_inv, int) and not isinstance(raw_inv, bool)) or (isinstance(raw_inv, float) and math.isfinite(raw_inv))
+    inv_num = int(raw_inv) if is_num or (isinstance(raw_inv, str) and raw_inv.strip().isdigit()) else 1
+    if inv_num > 1:
+        return
     conv_id = str(payload.get("conversationId") or "default")
     vstore = VerificationStoreAdapter()
     root_id, _ = vstore.resolve_tree_identity(conv_id)
@@ -34,22 +38,14 @@ def on_pre_invocation_gate(payload: dict[str, Any]) -> None:
         vstore.set_async_wait(conv_id, armed=False)
 
 
-def check_file_gates(
-    file_path: str,
-    content: str | None = None,
-    is_new_file: bool | None = None,
-) -> dict[str, Any]:
+def check_file_gates(file_path: str, content: str | None = None, is_new_file: bool | None = None) -> dict[str, Any]:
     """Valida sob demanda um arquivo de código contra Gate U7 e AST Guards."""
     exists, disk_text = read_target_file_snapshot(file_path)
     effective_text = disk_text if content is None else content
     new_flag = (not exists) if is_new_file is None else is_new_file
     syntax_summary = summarize_polyglot_syntax(file_path, effective_text)
     violations = validate_code_hygiene(
-        file_path,
-        effective_text,
-        is_new_file=new_flag,
-        existing_content=disk_text if exists else "",
-        syntax_summary=syntax_summary,
+        file_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "", syntax_summary=syntax_summary
     )
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations}
 
@@ -88,6 +84,10 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     if tool_name == "run_command":
+        cmd_line = str(args.get("CommandLine") or args.get("command") or "")
+        if is_safe_readonly_command(cmd_line) or is_full_verification_command(cmd_line):
+            vstore.save_pre_command_snapshot(conv_id, [])
+            return {"decision": "allow"}
         tstate = vstore.get_tree_state(root_id)
         entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
         vstore.save_pre_command_snapshot(conv_id, [("__armed__", "1"), *entries])
@@ -115,12 +115,13 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
         syntax_summary=syntax_summary,
     )
     if violations:
-        return {
-            "decision": "deny",
-            "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations),
-        }
+        return {"decision": "deny", "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations)}
 
-    vstore.mark_tree_dirty(conv_id, file_path, is_new_file=is_new, repo_root=repo_root)
+    tstate = vstore.get_tree_state(root_id)
+    git_dirty: set[str] | None = None
+    if not tstate["dirty_code"] and tstate["touched_files"] and repo_root:
+        git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)}
+    vstore.mark_tree_dirty(conv_id, file_path, is_new_file=is_new, repo_root=repo_root, git_dirty_paths=git_dirty)
     return {"decision": "allow"}
 
 
@@ -147,11 +148,13 @@ def process_post_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
     shell_changed_code = False
     post_violations: list[str] = []
     if has_armed_snap:
+        git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)} if (not tstate["dirty_code"] and tstate["touched_files"] and repo_root) else None
         for fpath, fhash in post_entries:
-            if pre_map.get(fpath) != fhash:
+            if pre_map.get(fpath) != fhash and not vstore.is_recent_peer_write(root_id, repo_root, fpath):
                 shell_changed_code = True
                 is_new_sh = fpath not in pre_map
-                vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root)
+                vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root, git_dirty_paths=git_dirty)
+                git_dirty = None
                 _, sh_txt = read_target_file_snapshot(fpath)
                 sh_syn = summarize_polyglot_syntax(fpath, sh_txt)
                 post_violations.extend(validate_code_hygiene(fpath, sh_txt, is_new_file=is_new_sh, syntax_summary=sh_syn))
@@ -197,6 +200,9 @@ def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "continue", "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations)}
 
     if conv_id != root_id:
+        return {"decision": "allow"}
+
+    if payload.get("fullyIdle") is False:
         return {"decision": "allow"}
 
     if vstore.consume_async_wait(conv_id):

@@ -8,7 +8,6 @@ tools:
     - manage_subagents
     - define_subagent
     - run_workflow
-    - swarm
     - ask_question
     - schedule
     - manage_task
@@ -27,7 +26,7 @@ inheritMcp: false
 
 ## 1. Fronteira Determinística de Ferramentas
 - Use **`read_file`** apenas para leituras pontuais de alto valor: skills (`SKILL.md`), specs (`specs/`, `docs/ARCHITECTURE.md`), contexto MVI (`.agents/context/`, `.oac.json`) e planos em `.tmp/tasks/`.
-- **Atenção ao subagente `self`:** como `self` herda seu schema restrito, **não** use `self` para escrita ou shell. Delegue a `coder`, `test-engineer`, `run_workflow` ou `swarm`.
+- **Atenção ao subagente `self`:** como `self` herda seu schema restrito, **não** use `self` para escrita ou shell. Delegue a `coder`, `test-engineer` ou `run_workflow`.
 
 ## 2. Matriz de Delegação e Contratos de Handoff
 - **Contexto MVI:** `context-scout` (descoberta somente-leitura) e `context-manager` (criação/atualização de `.agents/context/`).

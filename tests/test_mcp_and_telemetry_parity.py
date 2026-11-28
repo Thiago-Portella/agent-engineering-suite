@@ -115,6 +115,8 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
     env = dict(os.environ)
     env["SUITE_DATA_DIR"] = str(isolated_plugin_data)
     env["PLUGIN_DATA"] = str(isolated_plugin_data)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["SUITE_DISABLE_BG_SPAWN"] = "1"
     init_req = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}\n'
     inited_notif = '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
     list_req = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'

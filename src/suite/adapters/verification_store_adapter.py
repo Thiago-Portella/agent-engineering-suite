@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -59,11 +60,8 @@ class VerificationStoreAdapter:
             ).fetchall()
         vmap = {
             r["reviewer_role"]: {
-                "reviewer_conv_id": r["reviewer_conv_id"],
-                "verdict": r["verdict"],
-                "files_digest": r["files_digest"],
-                "summary": r["summary"],
-                "recorded_at": r["recorded_at"],
+                "reviewer_conv_id": r["reviewer_conv_id"], "verdict": r["verdict"],
+                "files_digest": r["files_digest"], "summary": r["summary"], "recorded_at": r["recorded_at"],
             }
             for r in verdicts
         }
@@ -122,17 +120,35 @@ class VerificationStoreAdapter:
         r_root, _ = self.resolve_tree_identity(recipient_conv_id)
         return s_root == r_root and recipient_conv_id != s_root
 
+    def is_recent_peer_write(self, root_id: str, repo_root: str, file_path: str, ttl_sec: float = 120.0) -> bool:
+        """Retorna True se outro chat de topo ativo registrou escrita neste arquivo nos últimos ttl_sec."""
+        if not file_path:
+            return False
+        target_nc = os.path.normcase(str(Path(file_path).resolve(strict=False)))
+        cutoff = time.time() - ttl_sec
+        with closing(self.store.connect()) as conn:
+            rows = conn.execute(
+                "SELECT f.repo_root, f.rel_path FROM agent_touched_files f JOIN agent_sessions s ON s.conversation_id = f.conversation_id "
+                "WHERE f.touched_at >= ? AND COALESCE(NULLIF(s.root_session_id, ''), s.conversation_id) != ?",
+                (cutoff, root_id or "default"),
+            ).fetchall()
+        base_fallback = Path(repo_root) if repo_root else None
+        for r in rows:
+            base = Path(r["repo_root"]) if r["repo_root"] else base_fallback
+            if base is not None and os.path.normcase(str((base / r["rel_path"]).resolve(strict=False))) == target_nc:
+                return True
+        return False
+
     def mark_tree_dirty(
-        self, conv_id: str, file_path: str, is_new_file: bool = False, repo_root: str = ""
+        self, conv_id: str, file_path: str, is_new_file: bool = False, repo_root: str = "", git_dirty_paths: set[str] | None = None
     ) -> str:
-        """Marca a árvore como suja em transação BEGIN IMMEDIATE única (zero lost update entre subagentes)."""
+        """Marca a árvore como suja em transação BEGIN IMMEDIATE única (reiniciando lote pós-commit quando limpo)."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         norm_path = str(Path(file_path).resolve(strict=False))
         now = time.time()
         with self._immediate_tx() as conn:
             row = conn.execute(
-                "SELECT new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, "
-                "last_verified_ts, last_verified_cmd, last_verified_digest "
+                "SELECT dirty_code, new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, last_verified_ts, last_verified_cmd, last_verified_digest "
                 "FROM verification_trees WHERE root_session_id = ?",
                 (root_id,),
             ).fetchone()
@@ -143,18 +159,23 @@ class VerificationStoreAdapter:
             ver_cmd = row["last_verified_cmd"] if row else ""
             ver_dig = row["last_verified_digest"] if row else ""
 
+            if row is not None and not bool(row["dirty_code"]) and touched and git_dirty_paths is not None:
+                touched_nc = {os.path.normcase(str(Path(p).resolve(strict=False))) for p in touched}
+                dirty_nc = {os.path.normcase(str(Path(p).resolve(strict=False))) for p in git_dirty_paths}
+                if not (touched_nc & dirty_nc):
+                    touched, new_prod = [], []
+                    conn.execute("DELETE FROM review_verdicts WHERE root_session_id = ?", (root_id,))
+
             if norm_path not in touched:
                 touched.append(norm_path)
             if is_new_file and is_production_code_file(norm_path) and norm_path not in new_prod:
                 new_prod.append(norm_path)
 
             conn.execute(
-                "INSERT INTO verification_trees (root_session_id, repo_root, dirty_code, new_prod_files_json, "
-                "touched_files_json, pre_cmd_snapshot_json, last_edit_ts, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
+                "INSERT INTO verification_trees (root_session_id, repo_root, dirty_code, new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, last_edit_ts, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
                 "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET "
                 "repo_root = CASE WHEN excluded.repo_root != '' THEN excluded.repo_root ELSE verification_trees.repo_root END, "
-                "dirty_code = 1, async_wait_ts = 0.0, new_prod_files_json = excluded.new_prod_files_json, "
-                "touched_files_json = excluded.touched_files_json, last_edit_ts = excluded.last_edit_ts",
+                "dirty_code = 1, async_wait_ts = 0.0, new_prod_files_json = excluded.new_prod_files_json, touched_files_json = excluded.touched_files_json, last_edit_ts = excluded.last_edit_ts",
                 (root_id, repo_root, json.dumps(new_prod[-80:], ensure_ascii=False), json.dumps(touched[-120:], ensure_ascii=False), pre_snap, now, ver_ts, ver_cmd, ver_dig),
             )
         return root_id
@@ -201,11 +222,8 @@ class VerificationStoreAdapter:
         """Valida anti-spoofing, exige conversas revisoras distintas por papel e persiste selo criptográfico."""
         root_id, actual_role = self.resolve_tree_identity(conv_id)
         spoof_err = validate_review_verdict_submission(
-            conv_id=conv_id,
-            root_session_id=root_id,
-            actual_session_role=actual_role,
-            claimed_reviewer_role=claimed_role,
-            verdict=verdict,
+            conv_id=conv_id, root_session_id=root_id, actual_session_role=actual_role,
+            claimed_reviewer_role=claimed_role, verdict=verdict,
         )
         if spoof_err:
             return {"ok": False, "error": spoof_err}
@@ -214,18 +232,11 @@ class VerificationStoreAdapter:
         now = time.time()
         with self._immediate_tx() as conn:
             other = conn.execute(
-                "SELECT reviewer_role FROM review_verdicts "
-                "WHERE root_session_id = ? AND reviewer_conv_id = ? AND reviewer_role != ?",
+                "SELECT reviewer_role FROM review_verdicts WHERE root_session_id = ? AND reviewer_conv_id = ? AND reviewer_role != ?",
                 (root_id, conv_id, norm_role),
             ).fetchone()
             if other is not None:
-                return {
-                    "ok": False,
-                    "error": (
-                        f"Anti-Spoofing: a conversa '{conv_id}' já assinou como '{other['reviewer_role']}' "
-                        "e não pode acumular dois papéis de revisão independente."
-                    ),
-                }
+                return {"ok": False, "error": f"Anti-Spoofing: conversa '{conv_id}' já assinou como '{other['reviewer_role']}'."}
             conn.execute(
                 "INSERT OR REPLACE INTO review_verdicts (root_session_id, reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (root_id, norm_role, conv_id, norm_verdict, files_digest, summary[:500], now),
