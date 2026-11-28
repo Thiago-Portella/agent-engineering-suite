@@ -1,0 +1,5 @@
+* text=auto
+bin/run-hook text eol=lf
+bin/suite-cli text eol=lf
+bin/run-mcp text eol=lf
+bin/*.cmd text eol=crlf
