@@ -1,0 +1,34 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Virtual environments & build artifacts
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+
+# Local runtime state (must live in PLUGIN_DATA, never in repo)
+state/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+.tmp/
+.verification_session_state.json
+.sandbox_session_state.json
+
+# Secrets & OS files
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

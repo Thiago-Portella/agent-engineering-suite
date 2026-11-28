@@ -1,0 +1,197 @@
+# Role: adapter
+"""Testes 1-para-1 dos Cenários 1 e 3: launchers reais, árvore Git limpa, presença, colisão e subagentes."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+from suite.adapters import presence_graph_adapter, presence_store_adapter, repo_root_adapter
+from suite.services.lifecycle_service import dispatch_hook_event
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def test_scenario_1_real_hook_launcher_keeps_plugin_root_git_clean(tmp_path: Path) -> None:
+    assert repo_root_adapter is not None
+    assert presence_store_adapter is not None
+    assert presence_graph_adapter is not None
+
+    pdata = tmp_path / "ext_pdata"
+    ws = tmp_path / "demo_ws"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
+
+    launcher = ROOT_DIR / ("bin/run-hook.cmd" if os.name == "nt" else "bin/run-hook")
+    env = dict(os.environ)
+    env["SUITE_DATA_DIR"] = str(pdata)
+    env["PLUGIN_DATA"] = str(pdata)
+    env["SUITE_DISABLE_BG_SPAWN"] = "1"
+
+    payload = json.dumps({"conversationId": "real-hook-1", "workspacePaths": [str(ws)], "lastUserInput": "Init"})
+    proc = subprocess.run(
+        [str(launcher), "session-start"],
+        input=payload,
+        text=True,
+        capture_output=True,
+        cwd=str(ROOT_DIR),
+        env=env,
+        check=True,
+    )
+    assert json.loads(proc.stdout.strip()) == {}
+    assert (pdata / "presence_mesh.db").is_file()
+    assert not (ROOT_DIR / "presence_mesh.db").exists()
+
+
+def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path: Path) -> None:
+    from suite.policies.update_schedule_policy import compute_requirements_digest
+
+    pdata = tmp_path / "venv_pdata"
+    venv_dir = pdata / ".venv"
+    subprocess.run(["python" if os.name != "nt" else os.sys.executable, "-m", "venv", str(venv_dir)], check=True)
+    venv_py = venv_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    assert venv_py.is_file()
+
+    cli_launcher = ROOT_DIR / ("bin/suite-cli.cmd" if os.name == "nt" else "bin/suite-cli")
+    env = dict(os.environ)
+    env["SUITE_DATA_DIR"] = str(pdata)
+    env["PLUGIN_DATA"] = str(pdata)
+    env["SUITE_DISABLE_BG_SPAWN"] = "1"
+
+    # 1) SHA-256 divergente -> deve ignorar a .venv defasada e usar o Python do sistema
+    (venv_dir / ".ready_sha256").write_text("deadbeef0000", encoding="utf-8")
+    mismatch_proc = subprocess.run([str(cli_launcher), "status"], cwd=str(ROOT_DIR), env=env, capture_output=True, text=True, check=True)
+    mismatch_data = json.loads(mismatch_proc.stdout)
+    assert Path(mismatch_data["active_python"]).resolve() != venv_py.resolve()
+
+    # 2) SHA-256 idêntico ao requirements.txt -> deve selecionar exatamente o Python da .venv
+    req_sha = compute_requirements_digest((ROOT_DIR / "requirements.txt").read_text(encoding="utf-8"))
+    (venv_dir / ".ready_sha256").write_text(req_sha, encoding="utf-8")
+    match_proc = subprocess.run([str(cli_launcher), "status"], cwd=str(ROOT_DIR), env=env, capture_output=True, text=True, check=True)
+    match_data = json.loads(match_proc.stdout)
+    assert os.path.normcase(str(Path(match_data["active_python"]))) == os.path.normcase(str(venv_py))
+
+
+def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(tmp_path: Path) -> None:
+    ws = tmp_path / "collab_repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
+
+    # Chat A inicia e edita order_policy.py
+    assert dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Order"}) == {}
+    edit_a = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-A",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "order_policy.py"), "Content": "# Role: policy\ndef a() -> int:\n    return 1\n"},
+            },
+        },
+    )
+    assert edit_a["decision"] == "allow"
+
+    # Chat A lança subagente -> subagente herda árvore do pai e não sofre bloqueio contra Chat A
+    dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {}}},
+    )
+    assert dispatch_hook_event("session-start", {"conversationId": "sub-A1", "workspacePaths": [str(ws)], "lastUserInput": ""}) == {}
+    sub_edit = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "sub-A1",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "order_policy.py"), "Content": "# Role: policy\ndef a() -> int:\n    return 2\n"},
+            },
+        },
+    )
+    assert sub_edit["decision"] == "allow"
+
+    # Chat B entra sem alinhar -> bloqueado no 1º edit
+    start_b = dispatch_hook_event("session-start", {"conversationId": "chat-B", "workspacePaths": [str(ws)], "lastUserInput": "Tax"})
+    assert "injectSteps" in start_b
+    deny_unaligned = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "tax_policy.py"), "Content": "# Role: policy\ndef t() -> int:\n    return 1\n"},
+            },
+        },
+    )
+    assert deny_unaligned["decision"] == "deny"
+
+    # Chat A tenta encerrar (Stop) após Chat B ter entrado -> Stop pede aviso a Chat B primeiro
+    dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
+    )
+    stop_a_blocked = dispatch_hook_event(
+        "stop", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"}
+    )
+    assert stop_a_blocked["decision"] == "continue"
+    assert "chat-B" in stop_a_blocked["reason"]
+
+    # Chat B alinha apenas tax_policy.py -> tax_policy.py liberado, mas order_policy.py (de Chat A) exige alinhamento do arquivo
+    dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {"name": "send_message", "args": {"Recipient": "chat-A", "Message": "Vou criar tax_policy.py"}},
+        },
+    )
+    allow_tax = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "tax_policy.py"), "Content": "# Role: policy\ndef t() -> int:\n    return 1\n"},
+            },
+        },
+    )
+    assert allow_tax["decision"] == "allow"
+
+    collision = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "order_policy.py"), "Content": "# Role: policy\ndef a() -> int:\n    return 3\n"},
+            },
+        },
+    )
+    assert collision["decision"] == "deny"
+    assert "COLISÃO DE ARQUIVO" in collision["reason"]
+
+    # Após alinhar citando order_policy.py, edição conjunta é liberada
+    dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {"name": "send_message", "args": {"Recipient": "chat-A", "Message": "Posso ajustar order_policy.py?"}},
+        },
+    )
+    collision_resolved = dispatch_hook_event(
+        "pre-tool",
+        {
+            "conversationId": "chat-B",
+            "workspacePaths": [str(ws)],
+            "toolCall": {
+                "name": "write_file",
+                "args": {"Path": str(ws / "src" / "order_policy.py"), "Content": "# Role: policy\ndef a() -> int:\n    return 3\n"},
+            },
+        },
+    )
+    assert collision_resolved["decision"] == "allow"

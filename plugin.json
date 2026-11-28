@@ -1,0 +1,21 @@
+{
+  "name": "agent-engineering-suite",
+  "displayName": "Agent Engineering Suite (Closed-Loop, MVI, Presence & Telemetry)",
+  "version": "1.0.0",
+  "description": "Suíte generalista unificada de engenharia assistida por agentes: metodologia em Loop Fechado, contexto modular MVI, 10 agentes especialistas, 12 skills, coordenação multi-agente, gates multi-stack, servidor MCP + CLI e auto-update silencioso via Git.",
+  "author": {
+    "name": "Thiago Portella",
+    "url": "https://github.com/Thiago-Portella"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Thiago-Portella/agent-engineering-suite.git"
+  },
+  "homepage": "https://github.com/Thiago-Portella/agent-engineering-suite",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Verifique o status da suíte e os agentes ativos neste repositório usando suite_status e presence_status",
+    "Configure a biblioteca de contexto modular MVI (.agents/context) deste projeto usando context-setup",
+    "/grill-me Quero projetar uma nova funcionalidade seguindo os 5 movimentos do closed-loop-engineering"
+  ]
+}

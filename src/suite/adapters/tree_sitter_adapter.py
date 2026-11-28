@@ -1,0 +1,89 @@
+# Role: adapter
+"""Adaptador AST real via tree-sitter-language-pack extraindo erros, catch vazio, imports e skips."""
+
+import importlib.util
+from pathlib import Path
+from typing import Any
+
+from suite.adapters.plugin_data_paths import append_diagnostic_log
+
+SUFFIX_TO_TS_LANG = {
+    ".ts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".rs": "rust",
+    ".go": "go",
+    ".cs": "csharp",
+}
+
+
+def is_tree_sitter_available() -> bool:
+    """Verifica disponibilidade do pacote tree-sitter-language-pack via importlib."""
+    return importlib.util.find_spec("tree_sitter_language_pack") is not None
+
+
+def _node_text(source_bytes: bytes, node: Any) -> str:
+    return source_bytes[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
+
+
+def summarize_polyglot_syntax(file_path: str, content: str) -> dict[str, Any] | None:
+    """Extrai fatos sintáticos reais (erros, catch vazio, imports e skips) da AST tree-sitter."""
+    suffix = Path(file_path).suffix.lower()
+    lang_name = SUFFIX_TO_TS_LANG.get(suffix)
+    if not lang_name or not is_tree_sitter_available():
+        return None
+    try:
+        from tree_sitter_language_pack import get_parser
+
+        parser = get_parser(lang_name)
+        src_bytes = content.encode("utf-8")
+        tree = parser.parse(src_bytes)
+    except Exception as exc:
+        append_diagnostic_log("tree_sitter", f"Falha ao analisar {file_path}: {exc}")
+        return None
+
+    root = tree.root_node
+    has_error = bool(root.has_error)
+    error_line = 1
+    has_empty_catch = False
+    imports: list[str] = []
+    skipped_tests: list[str] = []
+
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        ntype = node.type
+        if ntype == "ERROR" and error_line == 1:
+            error_line = node.start_point[0] + 1
+        if ntype in {"catch_clause", "catch_declaration"}:
+            for child in node.children:
+                if "block" in child.type or child.type == "statement_block":
+                    named = [c for c in child.named_children if "comment" not in c.type]
+                    if len(named) == 0:
+                        has_empty_catch = True
+        if ntype in {"import_statement", "use_declaration", "import_spec", "using_directive"}:
+            txt = _node_text(src_bytes, node).strip()
+            for quote in ("'", '"'):
+                if quote in txt:
+                    segs = txt.split(quote)
+                    if len(segs) >= 2:
+                        imports.append(segs[1])
+            if txt.startswith("use "):
+                imports.append(txt[4:].rstrip(";").strip())
+            elif txt.startswith("using "):
+                imports.append(txt[6:].rstrip(";").strip())
+        if ntype in {"call_expression", "attribute_item", "attribute_list"}:
+            txt = _node_text(src_bytes, node).strip()
+            if any(tok in txt for tok in ("it.skip(", "test.skip(", "describe.skip(", "xit(", "xtest(", "t.Skip", "#[ignore", "Skip =")):
+                skipped_tests.append(txt[:40])
+        stack.extend(node.children)
+
+    return {
+        "language": lang_name,
+        "has_syntax_error": has_error,
+        "error_line": error_line,
+        "has_empty_catch": has_empty_catch,
+        "imports": imports,
+        "skipped_tests": skipped_tests,
+    }

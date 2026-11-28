@@ -1,0 +1,157 @@
+# Role: adapter
+"""Testes determinísticos da Onda 3 compactados <= 250 linhas preservando 100% das asserções."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from hypothesis import given
+from hypothesis import strategies as st
+
+
+def test_concrete_usage_example_suite_status() -> None:
+    from suite.services import runtime_env_service as suite_runtime
+
+    status = suite_runtime.get_suite_status()
+    assert status["plugin_name"] == "agent-engineering-suite"
+    assert "plugin_data_dir" in status
+
+
+@given(stem=st.sampled_from(["utils", "helpers", "common", "shared", "misc"]))
+def test_code_hygiene_rejects_forbidden_module_stems_property(stem: str) -> None:
+    from suite.policies.code_hygiene_policy import validate_code_hygiene
+
+    code = "# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n"
+    errs = validate_code_hygiene(f"src/app/{stem}.py", code, is_new_file=True)
+    assert any("proibido" in e.lower() for e in errs)
+
+
+def test_scenario_4_pre_tool_gate_catches_python_and_polyglot_violations() -> None:
+    from suite.policies.code_hygiene_policy import validate_code_hygiene
+
+    bad_py = "# Role: policy\nimport os\ndef f() -> str:\n    return os.getcwd()\n"
+    py_errs = validate_code_hygiene("src/core/calc_policy.py", bad_py, is_new_file=True)
+    assert any("os" in e for e in py_errs)
+
+    bad_ts_test = "import { it, expect } from 'vitest';\nit.skip('should work', () => { expect(1).toBe(1); });\n"
+    ts_errs = validate_code_hygiene("tests/order.test.ts", bad_ts_test, is_new_file=True)
+    assert any("skip" in e.lower() for e in ts_errs)
+
+    bad_ts_prod = "// Role: policy\nimport fs from 'node:fs';\nexport function parse(x: string): number { try { return Number(x); } catch (err) {} }\n"
+    ts_prod_errs = validate_code_hygiene("src/domain/price_policy.ts", bad_ts_prod, is_new_file=True)
+    assert len(ts_prod_errs) >= 2
+
+
+def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_subsets(tmp_path: Path) -> None:
+    from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
+    from suite.services.lifecycle_service import dispatch_hook_event
+
+    assert is_full_verification_command("python tools/dev.py check") is True
+    assert is_full_verification_command("pytest") is True
+    assert is_full_verification_command("pytest -k login") is False
+    assert is_full_verification_command("npm test") is True
+    assert is_full_verification_command("npm test -- -t subset") is False
+    assert is_full_verification_command("cargo test") is True
+    assert is_full_verification_command("cargo test specific_case") is False
+    assert is_full_verification_command("go test ./...") is True
+    assert is_full_verification_command("dotnet test") is True
+    assert suggest_verification_command("rust", has_dev_py=False) == "cargo test"
+
+    rust_ws = tmp_path / "rust_proj"
+    (rust_ws / "src").mkdir(parents=True)
+    (rust_ws / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
+    rs_file = rust_ws / "src" / "pricing_policy.rs"
+    content = "// Role: policy\npub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+
+    res_edit = dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "write_file", "args": {"Path": str(rs_file), "Content": content, "Overwrite": True}}},
+    )
+    assert res_edit["decision"] == "allow"
+    rs_file.write_text(content, encoding="utf-8")
+
+    stop_before = dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})
+    assert stop_before["decision"] == "continue"
+    assert "cargo test" in stop_before["reason"]
+
+    dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test single_fn"}}})
+    stop_partial = dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})
+    assert stop_partial["decision"] == "continue"
+
+    dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
+    stop_after = dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})
+    assert stop_after["decision"] == "allow"
+
+
+def test_scenario_1_and_3_presence_mesh_blocks_unaligned_peer_and_keeps_repo_clean(tmp_path: Path) -> None:
+    from suite.services.lifecycle_service import dispatch_hook_event
+
+    ws = tmp_path / "shared_repo"
+    ws.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(ws), check=True, capture_output=True)
+
+    start_a = dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Refatorar"})
+    assert start_a == {}
+
+    start_b = dispatch_hook_event("session-start", {"conversationId": "chat-B", "workspacePaths": [str(ws)], "lastUserInput": "Endpoint"})
+    assert "injectSteps" in start_b
+    assert "chat-A" in json.dumps(start_b)
+
+    blocked = dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "chat-B", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(ws / "src" / "profile_policy.py"), "Content": "# Role: policy\ndef ok() -> bool:\n    return True\n"}}},
+    )
+    assert blocked["decision"] == "deny"
+    assert "PRESENCE-MESH" in blocked["reason"]
+
+    hs = dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "chat-B", "workspacePaths": [str(ws)], "toolCall": {"name": "send_message", "args": {"Recipient": "chat-A", "Message": "Olá! Sou chat-B, vou criar profile_policy.py"}}},
+    )
+    assert hs["decision"] == "allow"
+
+    allowed = dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": "chat-B", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(ws / "src" / "profile_policy.py"), "Content": "# Role: policy\ndef ok() -> bool:\n    return True\n"}}},
+    )
+    assert allowed["decision"] == "allow"
+
+
+def test_scenario_6_parity_between_cli_and_mcp_and_generalized_telemetry(tmp_path: Path) -> None:
+    from suite.controllers.mcp_server import handle_jsonrpc_request
+    from suite.controllers.suite_cli import main as cli_main
+
+    proj = tmp_path / "web_app"
+    (proj / "logs").mkdir(parents=True)
+    (proj / "package.json").write_text('{"name":"app","dependencies":{"react":"19.0.0"}}', encoding="utf-8")
+    (proj / "logs" / "sess_01.jsonl").write_text(json.dumps({"category": "USER_BUG_MARKER", "summary": "Botão travou", "timestamp_ms": 12345}) + "\n", encoding="utf-8")
+
+    init_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+    assert init_resp["result"]["serverInfo"]["name"] == "agent-engineering-suite"
+
+    tools_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
+    assert {"suite_status", "presence_status", "check_code_gates", "run_mutation_check", "telemetry_scan", "telemetry_migrate_jsonl", "telemetry_verify"}.issubset(tool_names)
+
+    scan_mcp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "telemetry_scan", "arguments": {"project_dir": str(proj)}}})
+    scan_payload = json.loads(scan_mcp["result"]["content"][0]["text"])
+    assert scan_payload["detected_profile"]["id"] == "WEB_APP"
+    assert scan_payload["legacy_jsonl_count"] == 1
+
+    rc = cli_main(["telemetry", "migrate-jsonl", str(proj)])
+    assert rc == 0
+    assert (proj / "logs" / "telemetry.db").is_file()
+
+
+def test_mutation_check_kills_mutants_on_sample_module(tmp_path: Path) -> None:
+    from suite.services.verification_service import run_incremental_mutation_check
+
+    mod = tmp_path / "discount_policy.py"
+    tst = tmp_path / "test_discount_policy.py"
+    mod.write_text("# Role: policy\ndef apply_discount(total: int) -> bool:\n    return total >= 100\n", encoding="utf-8")
+    tst.write_text("from discount_policy import apply_discount\ndef test_bounds() -> None:\n    assert apply_discount(99) is False\n    assert apply_discount(100) is True\n    assert apply_discount(101) is True\n", encoding="utf-8")
+    res = run_incremental_mutation_check(target_file=str(mod), test_command=f'"{sys.executable}" -m pytest "{tst.name}" -q', max_mutants=5)
+    assert res["success"] is True
+    assert res["killed"] >= 1
+    assert res["survived"] == []

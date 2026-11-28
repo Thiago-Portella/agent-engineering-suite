@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "agent-engineering-suite": {
+      "command": "git",
+      "args": [
+        "-c",
+        "alias.suitemcp=!./bin/run-mcp",
+        "suitemcp"
+      ]
+    }
+  }
+}

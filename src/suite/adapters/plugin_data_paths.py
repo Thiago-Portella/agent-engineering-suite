@@ -1,0 +1,109 @@
+# Role: adapter
+"""Resolução de PLUGIN_ROOT e PLUGIN_DATA garantindo zero escrita dentro do clone Git."""
+
+import os
+import sys
+import time
+from pathlib import Path
+
+_SRC_DIR = Path(__file__).resolve().parents[2]
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from suite import PLUGIN_NAME
+
+
+def resolve_plugin_root() -> Path:
+    """Resolve o diretório raiz do plugin."""
+    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
+    return Path(__file__).resolve().parents[3]
+
+
+def _is_inside_or_equal(candidate: Path, parent: Path) -> bool:
+    cand_norm = os.path.normcase(str(candidate.resolve(strict=False)))
+    parent_norm = os.path.normcase(str(parent.resolve(strict=False))).rstrip("\\/")
+    return cand_norm == parent_norm or cand_norm.startswith(parent_norm + os.sep)
+
+
+def resolve_plugin_data_dir() -> Path:
+    """Resolve o diretório persistente externo para bancos, logs, estados e .venv."""
+    root = resolve_plugin_root()
+    for key in ("SUITE_DATA_DIR", "PLUGIN_DATA"):
+        raw = os.environ.get(key, "").strip()
+        if raw:
+            cand = Path(raw).expanduser().resolve(strict=False)
+            if not _is_inside_or_equal(cand, root):
+                cand.mkdir(parents=True, exist_ok=True)
+                return cand
+    fallback = (Path.home() / ".gemini" / "plugin-data" / PLUGIN_NAME).resolve()
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def presence_db_path(data_dir: Path | None = None) -> Path:
+    """Caminho do banco SQLite WAL da malha de presença (rejeita overrides dentro do clone)."""
+    root = resolve_plugin_root()
+    override = os.environ.get("PRESENCE_MESH_DB", "").strip()
+    if override:
+        cand = Path(override).expanduser().resolve(strict=False)
+        if not _is_inside_or_equal(cand, root):
+            return cand
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "presence_mesh.db"
+
+
+def verification_state_path(data_dir: Path | None = None) -> Path:
+    """Caminho do arquivo JSON de estado de verificação de código."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "verification_state.json"
+
+
+def updater_state_path(data_dir: Path | None = None) -> Path:
+    """Caminho do arquivo JSON de controle da janela de 24h do auto-updater."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "updater_state.json"
+
+
+def updater_log_path(data_dir: Path | None = None) -> Path:
+    """Caminho do arquivo de log silencioso do auto-updater e diagnósticos."""
+    base = data_dir or resolve_plugin_data_dir()
+    log_dir = base / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    return log_dir / "updater.log"
+
+
+def append_diagnostic_log(component: str, message: str, data_dir: Path | None = None) -> None:
+    """Registra falhas operacionais em $PLUGIN_DATA/logs/updater.log sem poluir stdout."""
+    log_file = updater_log_path(data_dir)
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write(f"[{ts}] [{component}] {message}\n")
+
+
+def atomic_write_json_text(target: Path, json_text: str) -> None:
+    """Grava texto JSON de forma atômica no mesmo diretório usando arquivo temporário + os.replace."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    tmp.write_text(json_text, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def managed_venv_dir(data_dir: Path | None = None) -> Path:
+    """Caminho do ambiente virtual gerenciado fora da árvore Git."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / ".venv"
+
+
+def managed_venv_python(data_dir: Path | None = None) -> Path:
+    """Caminho esperado do executável Python dentro da .venv gerenciada."""
+    vdir = managed_venv_dir(data_dir)
+    return vdir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+if __name__ == "__main__":
+    from suite.policies.update_schedule_policy import compute_requirements_digest
+
+    req = resolve_plugin_root() / "requirements.txt"
+    print(compute_requirements_digest(req.read_text(encoding="utf-8")) if req.is_file() else "")

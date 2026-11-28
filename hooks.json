@@ -1,0 +1,38 @@
+{
+  "agent-engineering-suite": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "git -c alias.suitehook=!./bin/run-hook suitehook session-start",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "git -c alias.suitehook=!./bin/run-hook suitehook pre-invocation",
+        "timeout": 15
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|create_file|replace_file_content|multi_replace_file_content|run_command|send_message|invoke_subagent|run_workflow|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "git -c alias.suitehook=!./bin/run-hook suitehook pre-tool",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "git -c alias.suitehook=!./bin/run-hook suitehook stop",
+        "timeout": 20
+      }
+    ]
+  }
+}

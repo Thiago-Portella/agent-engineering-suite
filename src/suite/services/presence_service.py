@@ -1,0 +1,223 @@
+# Role: service
+"""Serviço de coordenação multi-agente, árvores de topo e prevenção de colisão."""
+
+import hashlib
+import json
+import time
+from typing import Any
+
+from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.repo_root_adapter import (
+    is_artifact_path,
+    normalize_rel_path,
+    resolve_repo_root,
+)
+from suite.policies.path_identity_policy import extract_task_summary
+
+WRITE_TOOLS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "write_to_file",
+        "create_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+SPAWN_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm"})
+
+
+class PresenceCoordService:
+    """Orquestra presença, descoberta de chats de topo e prevenção de colisão."""
+
+    def __init__(self, store: PresenceStoreAdapter | None = None) -> None:
+        self.store = store or PresenceStoreAdapter()
+        self.graph = PresenceGraphAdapter(self.store)
+
+    def _ctx(self, payload: dict[str, Any]) -> tuple[str, str, str, str, str]:
+        conv_id = str(payload.get("conversationId") or "").strip()
+        ws_paths = payload.get("workspacePaths") or []
+        repo_root, ws_path = resolve_repo_root(ws_paths)
+        model_name = str(payload.get("modelName") or "").strip()
+        task = extract_task_summary(str(payload.get("lastUserInput") or ""))
+        return conv_id, repo_root, ws_path, model_name, task
+
+    def _is_blocking_peer(self, peer: dict[str, Any], my_ws: str) -> bool:
+        return bool(peer["is_live_active"] and peer["workspace_path"] == my_ws)
+
+    def _format_peer_alert(
+        self, my_id: str, repo_root: str, my_ws: str, peers: list[dict[str, Any]]
+    ) -> str:
+        lines = [
+            "[PRESENCE-MESH] MÚLTIPLOS CHATS DE TOPO NO MESMO REPOSITÓRIO",
+            f"Seu ID nesta conversa: {my_id}",
+            f"Repositório canônico: {repo_root}",
+            "Chats pares encontrados:",
+        ]
+        pending_ids: list[str] = []
+        for p in peers:
+            same_ws = p["workspace_path"] == my_ws
+            aligned = p["handshake_sent_at"] is not None
+            if self._is_blocking_peer(p, my_ws):
+                badge = "ALINHADO" if aligned else "PENDENTE — OBRIGATÓRIO CONTATAR"
+                if not aligned:
+                    pending_ids.append(p["conversation_id"])
+            elif not same_ws:
+                badge = "AVISO — OUTRO WORKTREE"
+            else:
+                badge = "IDLE — ARQUIVOS RECENTES"
+            files = ", ".join(p["touched_files"][:8]) or "(nenhum ainda)"
+            task_txt = p["current_task"] or "(não informada)"
+            lines.append(
+                f"- ID: {p['conversation_id']} | Status: {p['status']} ({badge})\n"
+                f"  Workspace: {p['workspace_path']}\n"
+                f"  Tarefa: {task_txt}\n"
+                f"  Arquivos tocados: {files}"
+            )
+        if pending_ids:
+            first_id = pending_ids[0]
+            lines.append(
+                "AÇÃO OBRIGATÓRIA ANTES DE EDITAR CÓDIGO NO MESMO WORKSPACE: use "
+                f'send_message(Recipient="{first_id}", Message="Olá! Meu ID é {my_id}; '
+                'informe sua tarefa e arquivos que pretende editar") para alinhar o escopo.'
+            )
+        return "\n".join(lines)
+
+    def _peers_digest(self, peers: list[dict[str, Any]]) -> str:
+        compact = [
+            (
+                p["conversation_id"],
+                p["status"],
+                p["workspace_path"],
+                p["current_task"],
+                p["touched_files"],
+                p["handshake_sent_at"] is not None,
+            )
+            for p in peers
+        ]
+        raw = json.dumps(compact, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def on_session_or_invocation(self, payload: dict[str, Any], event_type: str) -> dict[str, Any]:
+        conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)
+        if not conv_id or not (payload.get("workspacePaths") or []):
+            return {}
+        now_ts = time.time()
+        root_id = self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+        if root_id != conv_id:
+            return {}
+
+        peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
+        if not peers:
+            return {}
+
+        digest = self._peers_digest(peers)
+        prev_hash = self.store.get_notified_hash(conv_id)
+        has_blocking_pending = any(
+            self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None for p in peers
+        )
+        if event_type == "session-start" or digest != prev_hash or has_blocking_pending:
+            self.store.update_notified_hash(conv_id, digest)
+            alert = self._format_peer_alert(conv_id, repo_root, ws_path, peers)
+            return {"injectSteps": [{"systemMessage": {"systemMessage": alert}}]}
+        return {}
+
+    def on_pre_tool_use(self, payload: dict[str, Any]) -> dict[str, Any]:
+        conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)
+        if not conv_id:
+            return {"decision": "allow"}
+        now_ts = time.time()
+        self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+
+        tool_call = payload.get("toolCall") or {}
+        tool_name = str(tool_call.get("name") or "").lower()
+        args = tool_call.get("args") or {}
+
+        if tool_name == "send_message":
+            recipient = str(args.get("Recipient") or args.get("recipient") or "").strip()
+            msg_text = str(args.get("Message") or args.get("message") or "").strip()
+            if recipient:
+                self.graph.record_handshake(conv_id, recipient, repo_root, msg_text, now_ts)
+            return {"decision": "allow"}
+
+        if tool_name in SPAWN_TOOLS:
+            self.graph.record_subagent_spawn(conv_id, repo_root, now_ts)
+            return {"decision": "allow"}
+
+        if tool_name not in WRITE_TOOLS:
+            return {"decision": "allow"}
+
+        target_path = str(
+            args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or ""
+        )
+        if not target_path or is_artifact_path(target_path, str(payload.get("artifactDirectoryPath") or "")):
+            return {"decision": "allow"}
+
+        peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
+        pending = [p for p in peers if self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None]
+        if pending:
+            ids_str = ", ".join(p["conversation_id"] for p in pending)
+            first = pending[0]
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[PRESENCE-MESH] BLOQUEIO DE COORDENAÇÃO: Há chat(s) de topo ativo(s) no "
+                    f"mesmo diretório ({ids_str}) sem alinhamento prévio.\n"
+                    f"Tarefa do par {first['conversation_id']}: {first['current_task'] or '(não informada)'}.\n"
+                    f'Chame send_message(Recipient="{first["conversation_id"]}", '
+                    f'Message="Olá! Meu ID é {conv_id}. Estou trabalhando em: {task or target_path}. '
+                    f'Quero editar {target_path}.") antes de modificar arquivos.'
+                ),
+            }
+
+        rel_path = normalize_rel_path(target_path, ws_path, repo_root)
+        owners = self.graph.get_file_owners(repo_root, ws_path, rel_path, conv_id, now_ts)
+        uncoordinated = [o for o in owners if not o["aligned_for_file"]]
+        if uncoordinated:
+            owner = uncoordinated[0]
+            return {
+                "decision": "deny",
+                "reason": (
+                    f"[PRESENCE-MESH] COLISÃO DE ARQUIVO DETECTADA em '{rel_path}'!\n"
+                    f"O chat {owner['conversation_id']} já modificou este arquivo neste diretório.\n"
+                    f'Envie send_message(Recipient="{owner["conversation_id"]}", '
+                    f'Message="Meu ID é {conv_id}; preciso editar também {rel_path}, podemos combinar?") '
+                    "antes de continuar."
+                ),
+            }
+
+        self.graph.record_touched_file(conv_id, repo_root, rel_path, now_ts)
+        return {"decision": "allow"}
+
+    def on_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
+        conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)
+        if not conv_id:
+            return {"decision": "allow"}
+        now_ts = time.time()
+        root_id = self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+        reason = str(payload.get("terminationReason") or "").upper()
+        if reason == "NO_TOOL_CALL" and root_id == conv_id and self.graph.has_tree_touched_files(conv_id, repo_root):
+            peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
+            pending = [p for p in peers if self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None]
+            if pending:
+                first = pending[0]
+                return {
+                    "decision": "continue",
+                    "reason": (
+                        f"[PRESENCE-MESH] O chat {first['conversation_id']} entrou no mesmo "
+                        "diretório durante o seu turno. Envie send_message informando seu ID e "
+                        "os arquivos concluídos antes de encerrar."
+                    ),
+                }
+        self.store.mark_session_status(conv_id, "IDLE", now_ts)
+        return {"decision": "allow"}
+
+    def get_workspace_status(self, workspace: str = ".", conv_id: str = "") -> dict[str, Any]:
+        repo_root, ws_canon = resolve_repo_root([workspace])
+        peers = self.graph.list_active_peers(conv_id, repo_root, time.time())
+        return {"repo_root": repo_root, "workspace": ws_canon, "active_agents": peers}
+
+    def clear_stale_sessions(self, ttl_sec: float = 1200.0) -> dict[str, int]:
+        removed = self.store.clear_stale(time.time(), ttl_sec=ttl_sec)
+        return {"removed": removed}

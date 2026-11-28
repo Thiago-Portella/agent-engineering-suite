@@ -1,0 +1,21 @@
+#!/bin/sh
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+export PLUGIN_ROOT
+DATA_DIR="${SUITE_DATA_DIR:-${PLUGIN_DATA:-$HOME/.gemini/plugin-data/agent-engineering-suite}}"
+SYS_PY=""
+if command -v python3 >/dev/null 2>&1 && python3 -c "import sys" >/dev/null 2>&1; then
+  SYS_PY="python3"
+elif command -v python >/dev/null 2>&1 && python -c "import sys" >/dev/null 2>&1; then
+  SYS_PY="python"
+elif [ "${OS:-}" = "Windows_NT" ] && command -v cmd.exe >/dev/null 2>&1; then
+  exec cmd.exe //c "$PLUGIN_ROOT\\bin\\run-mcp.cmd" "$@"
+fi
+if [ -x "$DATA_DIR/.venv/bin/python" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ] && [ -n "$SYS_PY" ]; then
+  REQ_SHA=$("$SYS_PY" -B "$PLUGIN_ROOT/src/suite/adapters/plugin_data_paths.py" 2>/dev/null)
+  READY_SHA=$(cat "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null | tr -d ' \r\n')
+  if [ -n "$REQ_SHA" ] && [ "$REQ_SHA" = "$READY_SHA" ]; then
+    exec "$DATA_DIR/.venv/bin/python" -B "$PLUGIN_ROOT/src/suite/controllers/mcp_server.py" "$@"
+  fi
+fi
+exec "$SYS_PY" -B "$PLUGIN_ROOT/src/suite/controllers/mcp_server.py" "$@"

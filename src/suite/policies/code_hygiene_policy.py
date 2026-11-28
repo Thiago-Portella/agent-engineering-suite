@@ -1,0 +1,120 @@
+# Role: policy
+"""
+Política pura universal Gate U7: cabeçalho Role: nas primeiras 5 linhas,
+proibição de utils/helpers, teto de 250 linhas, higiene de comentários e AST Guards.
+"""
+
+import re
+from typing import Any
+
+from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.policies.polyglot_ast_guard import validate_polyglot_guard
+from suite.policies.python_ast_guard import validate_python_ast_guard
+
+VALID_ROLES = frozenset({"entity", "value", "policy", "port", "adapter", "service", "controller"})
+CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".cpp", ".h"})
+FORBIDDEN_MODULE_STEMS = frozenset({"utils", "util", "helpers", "helper", "common", "shared", "misc"})
+EXEMPT_PATH_PARTS = frozenset(
+    {"tests", "test", "__tests__", "scratch", "tools", "node_modules", ".git", "__pycache__", "migrations"}
+)
+ROLE_PATTERN = re.compile(r"^\s*(?://|#|--|/\*+|\*+)\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
+CHANGELOG_COMMENT_PATTERN = re.compile(
+    r"(?://|#)\s*.*?\b(?:"
+    r"antes\s+era|mudou\s+no\s+(?:pr|milestone|commit)|"
+    r"removido\s+por\s+causa|adicionado\s+para\s+corrigir|"
+    r"changelog\s*:|changed\s+in\s+pr|previously\s+was"
+    r")\b",
+    re.IGNORECASE,
+)
+MAX_NEW_FILE_LINES = 250
+
+
+def is_production_code_file(file_path: str) -> bool:
+    """Retorna True se o caminho representa código de produção sujeito ao Gate U7."""
+    stem, suffix, parts = extract_stem_and_suffix(file_path)
+    if not parts or suffix not in CODE_EXTENSIONS:
+        return False
+    lower_parts = {p.lower() for p in parts}
+    if lower_parts & EXEMPT_PATH_PARTS:
+        return False
+    stem_l = stem.lower()
+    if stem_l.startswith("test_") or stem_l.endswith("_test") or stem_l.endswith(".test") or stem_l.endswith(".spec"):
+        return False
+    return stem_l not in {"__init__", "conftest", "setup", "mod", "lib", "index"}
+
+
+def simulate_proposed_edit(existing_text: str, tool_input: dict[str, Any]) -> str:
+    """Calcula de forma pura o texto resultante antes da gravação (incluindo ReplacementChunks)."""
+    if "Content" in tool_input or "FileContent" in tool_input:
+        return str(tool_input.get("Content") or tool_input.get("FileContent") or "")
+    chunks = tool_input.get("ReplacementChunks")
+    if isinstance(chunks, list) and chunks:
+        updated = existing_text
+        for chunk in chunks:
+            if isinstance(chunk, dict):
+                tgt = str(chunk.get("TargetContent") or chunk.get("Target") or "")
+                rep = str(chunk.get("ReplacementContent") or chunk.get("Replacement") or "")
+                if tgt and tgt in updated:
+                    updated = updated.replace(tgt, rep)
+        return updated
+    target = str(tool_input.get("Target") or tool_input.get("TargetContent") or "")
+    replacement = str(tool_input.get("Replacement") or tool_input.get("ReplacementContent") or "")
+    if target and target in existing_text:
+        return existing_text.replace(target, replacement)
+    return existing_text
+
+
+def validate_code_hygiene(
+    file_path: str,
+    content: str,
+    is_new_file: bool = True,
+    existing_content: str = "",
+    syntax_summary: dict[str, Any] | None = None,
+) -> list[str]:
+    """Valida Gate U7 + AST Python + AST Poliglota sem realizar nenhum I/O."""
+    violations: list[str] = []
+    violations.extend(validate_python_ast_guard(file_path, content, existing_content=existing_content))
+    violations.extend(validate_polyglot_guard(file_path, content, syntax_summary=syntax_summary))
+
+    if not is_production_code_file(file_path):
+        return violations
+
+    stem, _, parts = extract_stem_and_suffix(file_path)
+    file_name = parts[-1] if parts else file_path
+
+    if stem.lower() in FORBIDDEN_MODULE_STEMS:
+        violations.append(
+            f"Nome de módulo proibido ('{file_name}'). Gavetas semânticas "
+            "(utils, helpers, common, shared, misc) são proibidas."
+        )
+
+    lines = content.splitlines()
+    if is_new_file and len(lines) > MAX_NEW_FILE_LINES:
+        violations.append(
+            f"Arquivo novo '{file_name}' possui {len(lines)} linhas, excedendo o teto de {MAX_NEW_FILE_LINES}."
+        )
+
+    found_role = None
+    for line in lines[:5]:
+        match = ROLE_PATTERN.search(line)
+        if match:
+            found_role = match.group(1).lower()
+            break
+
+    if found_role is None:
+        violations.append(
+            f"Arquivo '{file_name}' não declara '// Role: <papel>' ou '# Role: <papel>' nas primeiras 5 linhas."
+        )
+    elif found_role not in VALID_ROLES:
+        violations.append(
+            f"Papel inválido ('{found_role}') em '{file_name}'. Use: {', '.join(sorted(VALID_ROLES))}."
+        )
+
+    for idx, line in enumerate(lines, start=1):
+        if CHANGELOG_COMMENT_PATTERN.search(line):
+            violations.append(
+                f"Violação de higiene de comentários na linha {idx} de '{file_name}': proibido histórico de diff/PR."
+            )
+            break
+
+    return violations
