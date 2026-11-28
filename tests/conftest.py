@@ -40,20 +40,24 @@ if str(SRC_DIR) not in sys.path:
 
 @pytest.fixture(scope="session")
 def template_git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Inicializa um único repositório Git modelo por sessão para clonagem em ~1ms."""
+    """Inicializa um único repositório Git modelo com commit base por sessão para clonagem em ~1ms."""
     base = tmp_path_factory.mktemp("git_template_repo")
     subprocess.run(["git", "init", "-b", "main"], cwd=str(base), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(base), check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(base), check=True, capture_output=True)
+    (base / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=str(base), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(base), check=True, capture_output=True)
     return base
 
 
 @pytest.fixture
 def fast_git_repo(tmp_path: Path, template_git_repo: Path) -> Path:
-    """Clona apenas o diretório .git em milissegundos evitando subprocessos repetidos."""
+    """Clona apenas o diretório .git e arquivo base em milissegundos evitando subprocessos repetidos."""
     repo = tmp_path / "repo_ws"
     repo.mkdir(parents=True, exist_ok=True)
     shutil.copytree(template_git_repo / ".git", repo / ".git")
+    shutil.copy2(template_git_repo / "README.md", repo / "README.md")
     return repo
 
 

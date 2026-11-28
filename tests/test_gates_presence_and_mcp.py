@@ -158,8 +158,13 @@ def test_mutation_check_kills_mutants_on_sample_module(tmp_path: Path) -> None:
     mod = tmp_path / "discount_policy.py"
     tst = tmp_path / "test_discount_policy.py"
     mod.write_text("# Role: policy\ndef apply_discount(total: int) -> bool:\n    return total >= 100\n", encoding="utf-8")
-    tst.write_text("from discount_policy import apply_discount\ndef test_bounds() -> None:\n    assert apply_discount(99) is False\n    assert apply_discount(100) is True\n    assert apply_discount(101) is True\n", encoding="utf-8")
-    res = run_incremental_mutation_check(target_file=str(mod), test_command=f'"{sys.executable}" -m pytest "{tst.name}" -q', max_mutants=5)
+    tst.write_text(
+        "import unittest\nfrom discount_policy import apply_discount\n"
+        "class T(unittest.TestCase):\n    def test_bounds(self) -> None:\n"
+        "        assert apply_discount(99) is False\n        assert apply_discount(100) is True\n        assert apply_discount(101) is True\n",
+        encoding="utf-8",
+    )
+    res = run_incremental_mutation_check(target_file=str(mod), test_command=f'"{sys.executable}" -m unittest "{tst.name}"', max_mutants=5)
     assert res["success"] is True
     assert res["killed"] >= 1
     assert res["survived"] == []

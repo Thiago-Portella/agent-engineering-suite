@@ -1,4 +1,4 @@
-# Behaviour Spec 0003: Orçamento de Velocidade e Execução Sub-8s
+# Behaviour Spec 0003: Orçamento de Velocidade e Execução Sub-15s
 
 ## Exemplos Concretos de Uso
 
@@ -21,7 +21,7 @@ python tools/dev.py check
 - **Quando (When):** `evaluate_pytest_durations_output` avalia a saída e o tempo decorrido.
 - **Então (Then):** O gate retorna erro `[SPEED BUDGET FAIL]` listando o teste ofensivo ou o estouro do orçamento total; quando todos os testes estão abaixo dos tetos, retorna lista vazia (`[]`).
 
-### Cenário 14: Suíte Completa Abaixo de 8s e Roundtrip Stdio MCP Sem Corrida
+### Cenário 14: Suíte Completa Dentro de `<= 15.0s` e Roundtrip Stdio MCP Sem Corrida
 - **Dado (Given):** A suíte completa do `agent-engineering-suite` após otimização de fixtures `scope="session"` (`fast_git_repo`), injeção de runner no auto-reparo de `.venv`, cópia binária leve para teste de launcher `.venv` e handshake passo a passo no pipe stdio do MCP SDK v2.
 - **Quando (When):** `tools/dev.py check` é executado.
-- **Então (Then):** Todos os testes passam com `exit 0` (incluindo `test_real_mcp_launcher_stdio_roundtrip`) mantendo contagem de asserções `>=` anterior e duração total da suíte `< 8s`.
+- **Então (Then):** Todos os testes passam com `exit 0` (incluindo `test_real_mcp_launcher_stdio_roundtrip`) mantendo contagem de asserções `>=` anterior e duração total da suíte `<= 15.0s`.

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ def is_windowsapps_stub_path(raw_path: str | Path) -> bool:
     return "\\microsoft\\windowsapps\\" in norm or norm.endswith("\\windowsapps\\python.exe") or norm.endswith("\\windowsapps\\python3.exe")
 
 
+@lru_cache(maxsize=4)
 def resolve_real_python_executable(prefer_windowless: bool = False) -> str:
     """Resolve um executável Python válido ignorando atalhos WindowsApps."""
     candidates: list[Path] = []

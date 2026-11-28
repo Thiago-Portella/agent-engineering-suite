@@ -14,7 +14,7 @@ Embora a suíte da versão `1.1.0` garanta rigor alto contra falsos-verdes, o ci
 - **Decided:** Implementar a política pura `src/suite/policies/test_speed_policy.py` (`# Role: policy`, zero I/O) auditada automaticamente por `tools/dev.py check`:
   1. `audit_test_speed_antipatterns`: bloqueia chamadas diretas a `"-m", "venv"`, `"pip", "install"` ou `time.sleep(>= 0.5)` dentro de funções `def test_...`;
   2. `evaluate_pytest_durations_output`: valida `--durations=5` exigindo que nenhum teste individual exceda `4.0s` e a suíte completa não exceda `15.0s`.
-- **Decided:** Otimizar a suíte atual preservando 100% das asserções (`Red-Green Lock`) e corrigir a corrida `EOF` em `test_real_mcp_launcher_stdio_roundtrip`, reduzindo `tools/dev.py check` de ~35s para `< 8s`.
+- **Decided:** Otimizar a suíte atual preservando 100% das asserções (`Red-Green Lock`) e corrigir a corrida `EOF` em `test_real_mcp_launcher_stdio_roundtrip`, reduzindo `tools/dev.py check` de ~35s para `<= 15.0s` (orçamento físico inclusive sob wrappers Windows).
 
 ## 3. Alternativas Rejeitadas (`Rejected`)
 - **Rejected:** Reduzir ou pular testes de integração para ganhar velocidade — violaria o rigor anti-reward-hacking; a economia vem exclusivamente de isolamento `in-process`, injeção de runner e templates `scope="session"`.

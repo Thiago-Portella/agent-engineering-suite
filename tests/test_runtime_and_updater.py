@@ -53,9 +53,6 @@ def test_scenario_2_git_auto_updater_skips_when_under_24h_and_logs_offline_clean
     from suite.adapters.git_auto_updater_adapter import run_auto_update_sync
 
     repo_dir = fast_git_repo
-    (repo_dir / "README.md").write_text("hello\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
 
     data_dir = tmp_path / "pdata"
     state_file = data_dir / "updater_state.json"

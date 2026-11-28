@@ -6,6 +6,17 @@ if [ -n "${SUITE_DATA_DIR:-}" ]; then DATA_DIR="$SUITE_DATA_DIR"
 elif [ -n "${PLUGIN_DATA:-}" ]; then DATA_DIR="$PLUGIN_DATA"
 elif [ -d "$HOME/.gemini/antigravity/plugin_data" ]; then DATA_DIR="$HOME/.gemini/antigravity/plugin_data/agent-engineering-suite"
 else DATA_DIR="$HOME/.gemini/plugin-data/agent-engineering-suite"; fi
+REQ_SHA=$(tr -d ' \r\n' < "$PLUGIN_ROOT/requirements.sha256" 2>/dev/null || echo "")
+if [ -n "$REQ_SHA" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ]; then
+  READY_SHA=$(tr -d ' \r\n' < "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null || echo "")
+  if [ "$REQ_SHA" = "$READY_SHA" ]; then
+    for vpy in "$DATA_DIR/.venv/bin/python" "$DATA_DIR/.venv/Scripts/python.exe"; do
+      if [ -x "$vpy" ]; then
+        exec "$vpy" -B "$PLUGIN_ROOT/src/suite/controllers/hook_dispatcher.py" "$@"
+      fi
+    done
+  fi
+fi
 SYS_PY=""
 for cand in python3 python /c/Python314/python.exe /c/Python313/python.exe /c/Python312/python.exe /c/Python311/python.exe; do
   resolved=$(command -v "$cand" 2>/dev/null || echo "$cand")
@@ -15,15 +26,6 @@ for cand in python3 python /c/Python314/python.exe /c/Python313/python.exe /c/Py
   if [ -x "$resolved" ] && "$resolved" -c "import sys" >/dev/null 2>&1; then
     SYS_PY="$resolved"
     break
-  fi
-done
-for vpy in "$DATA_DIR/.venv/bin/python" "$DATA_DIR/.venv/Scripts/python.exe"; do
-  if [ -x "$vpy" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ] && [ -n "$SYS_PY" ]; then
-    REQ_SHA=$("$SYS_PY" -B "$PLUGIN_ROOT/src/suite/adapters/plugin_data_paths.py" 2>/dev/null | tr -d ' \r\n')
-    READY_SHA=$(cat "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null | tr -d ' \r\n')
-    if [ -n "$REQ_SHA" ] && [ "$REQ_SHA" = "$READY_SHA" ]; then
-      exec "$vpy" -B "$PLUGIN_ROOT/src/suite/controllers/hook_dispatcher.py" "$@"
-    fi
   fi
 done
 exec "$SYS_PY" -B "$PLUGIN_ROOT/src/suite/controllers/hook_dispatcher.py" "$@"

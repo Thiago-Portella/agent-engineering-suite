@@ -28,6 +28,7 @@ from suite.policies.test_speed_policy import (
     audit_test_speed_antipatterns,
     evaluate_pytest_durations_output,
 )
+from suite.policies.update_schedule_policy import compute_requirements_digest
 
 VALID_ROLES = {"entity", "value", "policy", "port", "adapter", "service", "controller"}
 FORBIDDEN_STEMS = {"utils", "util", "helpers", "helper", "common", "shared", "misc"}
@@ -139,6 +140,10 @@ def check_manual_and_rigor() -> list[str]:
     test_map = {f.as_posix(): f.read_text(encoding="utf-8") for f in (ROOT / "tests").glob("*.py")}
     errors.extend(audit_test_suite_rigor(test_map, prod_map))
     errors.extend(audit_test_speed_antipatterns(test_map))
+    req_sha_file = ROOT / "requirements.sha256"
+    expected_sha = compute_requirements_digest((ROOT / "requirements.txt").read_text(encoding="utf-8"))
+    if not req_sha_file.is_file() or req_sha_file.read_text(encoding="utf-8").strip() != expected_sha:
+        errors.append("requirements.sha256 ausente ou dessincronizado com requirements.txt.")
     return errors
 
 

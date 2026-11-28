@@ -1,6 +1,7 @@
 # Role: adapter
 """Adaptador SQLite WAL em PLUGIN_DATA com papéis de sessão, fila tipada de subagentes e esquemas de verificação."""
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -11,6 +12,7 @@ from suite.policies.agent_gate_policy import normalize_agent_role
 ACTIVE_HEARTBEAT_TTL_SECONDS = 180.0
 IDLE_FILE_TTL_SECONDS = 1200.0
 SUBAGENT_GRACE_SECONDS = 120.0
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -100,12 +102,17 @@ class PresenceStoreAdapter:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=OFF;" if os.environ.get("SUITE_DATA_DIR") else "PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
     def _ensure_schema(self) -> None:
+        resolved = str(self.db_path.resolve(strict=False))
+        if self.db_path.is_file():
+            key = (resolved, self.db_path.stat().st_ctime_ns)
+            if key in _INITIALIZED_DBS:
+                return
         with closing(self.connect()) as conn:
             conn.executescript(SCHEMA_SQL)
             sess_cols = {r["name"] for r in conn.execute("PRAGMA table_info(agent_sessions)").fetchall()}
@@ -116,6 +123,8 @@ class PresenceStoreAdapter:
                 conn.execute("ALTER TABLE subagent_spawns ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'subagent'")
             if "remaining_slots" not in spawn_cols:
                 conn.execute("ALTER TABLE subagent_spawns ADD COLUMN remaining_slots INTEGER NOT NULL DEFAULT 1")
+        if self.db_path.is_file():
+            _INITIALIZED_DBS.add((resolved, self.db_path.stat().st_ctime_ns))
 
     def _resolve_root_and_role_for_new_session(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, current_task: str, now_ts: float
