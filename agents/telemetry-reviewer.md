@@ -14,9 +14,6 @@ tools:
     - invoke_subagent
     - manage_subagents
     - ask_question
-    - call_mcp_tool
-    - list_resources
-    - read_resource
 mainAgent: false
 subagent: true
 commandExecutionPolicy: auto

@@ -18,8 +18,8 @@ from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 
 
-def collect_candidate_code_files(tree_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
-    """Reúne de forma ordenada e sem duplicatas os arquivos de código tocados ou modificados no workspace."""
+def collect_candidate_code_files(tree_state: dict[str, Any], _workspace_paths: list[str] | None = None) -> list[str]:
+    """Reúne de forma estrita apenas os arquivos de código efetivamente tocados pela árvore da sessão."""
     seen: set[str] = set()
     candidates: list[str] = []
     for raw_path in tree_state.get("touched_files") or []:
@@ -28,6 +28,13 @@ def collect_candidate_code_files(tree_state: dict[str, Any], workspace_paths: li
         if suffix in CODE_EXTENSIONS and exists and raw_path not in seen:
             seen.add(raw_path)
             candidates.append(raw_path)
+    return candidates
+
+
+def collect_shell_watch_files(tree_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
+    """Combina touched_files e alterações locais do workspace apenas para diff pré/pós de run_command."""
+    candidates = collect_candidate_code_files(tree_state)
+    seen = set(candidates)
     for ws in workspace_paths:
         for p in inspect_git_modified_code_files(ws):
             key = str(p)
@@ -35,6 +42,22 @@ def collect_candidate_code_files(tree_state: dict[str, Any], workspace_paths: li
                 seen.add(key)
                 candidates.append(key)
     return candidates
+
+
+def group_disk_violations(candidate_files: list[str], new_prod_set: set[str], validator: Any) -> list[str]:
+    """Agrupa violações de disco por arquivo sem ocultar um arquivo atrás de outro."""
+    grouped: list[str] = []
+    for fpath in candidate_files:
+        _, text = read_target_file_snapshot(fpath)
+        _, _, parts = extract_stem_and_suffix(fpath)
+        fname = parts[-1] if parts else fpath
+        errs = validator(fpath, text, is_new_file=(fpath in new_prod_set))
+        if errs:
+            for err in errs[:3]:
+                grouped.append(f"{fname}: {err}")
+            if len(errs) > 3:
+                grouped.append(f"{fname}: (+{len(errs) - 3} violação(ões) adicional(is))")
+    return grouped[:18]
 
 
 def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:

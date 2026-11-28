@@ -72,9 +72,6 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         "search_web",
         "search_marketplace",
         "list_plugin_accounts",
-        "call_mcp_tool",
-        "list_resources",
-        "read_resource",
     }
     readonly_agents = {"spec-reviewer", "security-reviewer", "context-scout"}
     mcp_enabled_agents = {"spec-reviewer", "security-reviewer", "telemetry-reviewer"}
@@ -96,7 +93,7 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
             assert "run_command" in declared_tools, f"{ag_path.name} precisa de run_command (protegido pelo hook read-only)"
         if ag_path.stem in mcp_enabled_agents:
             assert "inheritMcp: true" in frontmatter
-            assert {"call_mcp_tool", "list_resources", "read_resource"}.issubset(set(declared_tools))
+            assert not ({"call_mcp_tool", "list_resources", "read_resource"} & set(declared_tools))
         if ag_path.stem == "orchestrator":
             assert "swarm" in declared_tools
 

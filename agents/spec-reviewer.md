@@ -5,9 +5,6 @@ tools:
     - send_message
     - read_file
     - run_command
-    - call_mcp_tool
-    - list_resources
-    - read_resource
 mainAgent: false
 subagent: true
 commandExecutionPolicy: auto

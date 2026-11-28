@@ -24,7 +24,15 @@ SAFE_READONLY_MCP_TOOLS = frozenset(
 )
 
 QUOTED_STRING_RE = re.compile(r"""(?:'[^']*'|"[^"]*")""")
+TOKEN_SPLIT_RE = re.compile(r"""[^\s"']+|"[^"]*"|'[^']*'""")
 BACKTICK_OR_SUBSHELL_RE = re.compile(r"(?:`|\$\()")
+FORBIDDEN_UNQUOTED_TOKEN_RE = re.compile(
+    r"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)|--(?:pre|pre-glob|config-env)|"
+    r"rm|del|erase|rmdir|mv|cp|tee|curl|wget|invoke-webrequest|"
+    r"remove-item|set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|clear-content|set-item)$"
+    r"|fsmonitor",
+    re.IGNORECASE,
+)
 
 SHELL_CHAIN_OR_INLINE_RE = re.compile(
     r"(?:"
@@ -55,7 +63,6 @@ SAFE_READONLY_PREFIXES = (
     "git rev-parse",
     "rg ",
     "grep ",
-    "find ",
     "ls",
     "dir",
     "get-childitem",
@@ -93,6 +100,23 @@ def is_safe_readonly_mcp_tool(tool_name: str) -> bool:
     return clean in SAFE_READONLY_MCP_TOOLS
 
 
+def _has_forbidden_unquoted_token(tokens: list[str], allow_summary_arg: bool) -> bool:
+    skip_next = False
+    for tok in tokens:
+        if skip_next:
+            skip_next = False
+            continue
+        low_tok = tok.lower()
+        if allow_summary_arg and low_tok == "--summary":
+            skip_next = True
+            continue
+        if FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok):
+            return True
+        if low_tok.startswith("-c") and not low_tok.startswith("--color") and not low_tok.startswith("-color"):
+            return True
+    return False
+
+
 def is_safe_readonly_command(cmd_line: str) -> bool:
     """Valida de forma pura se um comando único sem encadeamento é seguro para agentes somente-leitura."""
     norm = " ".join((cmd_line or "").strip().split())
@@ -103,21 +127,26 @@ def is_safe_readonly_command(cmd_line: str) -> bool:
     unquoted = QUOTED_STRING_RE.sub('""', norm)
     if SHELL_CHAIN_OR_INLINE_RE.search(unquoted):
         return False
-    low = unquoted.lower().lstrip("\"'& ")
+    dequoted_tokens = [tok for tok in (re.sub(r"""^['"]|['"]$""", "", t) for t in TOKEN_SPLIT_RE.findall(norm)) if tok]
+    clean_low = " ".join(dequoted_tokens).lower().lstrip("& ")
 
     for marker in ("suite-cli.cmd ", "suite-cli ", "suite_cli.py "):
-        if marker in low:
-            tail = low.split(marker, 1)[1].strip().lstrip("\"' ")
-            return any(tail == sub or tail.startswith(sub + " ") for sub in SAFE_SUITE_CLI_SUBCOMMANDS)
+        if marker in clean_low:
+            tail = clean_low.split(marker, 1)[1].strip()
+            valid_sub = any(tail == sub or tail.startswith(sub + " ") for sub in SAFE_SUITE_CLI_SUBCOMMANDS)
+            return valid_sub and not _has_forbidden_unquoted_token(dequoted_tokens, allow_summary_arg=tail.startswith("review-verdict"))
+
+    if _has_forbidden_unquoted_token(dequoted_tokens, allow_summary_arg=False):
+        return False
 
     for dev_marker in ("tools/dev.py ", "tools\\dev.py "):
-        if dev_marker in low:
-            tail = low.split(dev_marker, 1)[1].strip().lstrip("\"' ")
+        if dev_marker in clean_low:
+            tail = clean_low.split(dev_marker, 1)[1].strip()
             return tail in {"check", "doctor"}
 
-    if any(low == pref.strip() or low.startswith(pref) for pref in SAFE_READONLY_PREFIXES):
+    if any(clean_low == pref.strip() or clean_low.startswith(pref) for pref in SAFE_READONLY_PREFIXES):
         return True
-    if re.search(r"^(?:\S*python[0-9.]*(?:\.exe)?|py(?:\.exe)?)\s+(?:-b\s+)?-m\s+pytest\b", low):
+    if re.search(r"^(?:\S*python[0-9.]*(?:\.exe)?|py(?:\.exe)?)\s+(?:-b\s+)?-m\s+pytest\b", clean_low):
         return True
     return False
 

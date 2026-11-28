@@ -9,32 +9,29 @@ from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.agent_gate_policy import (
-    is_readonly_agent_role,
-    is_safe_readonly_command,
-    is_safe_readonly_mcp_tool,
-    missing_or_stale_reviews,
-    requires_independent_reviews,
+    is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews,
 )
-from suite.policies.code_hygiene_policy import (
-    CODE_EXTENSIONS,
-    is_production_code_file,
-    simulate_proposed_edit,
-    validate_code_hygiene,
-)
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.path_identity_policy import extract_stem_and_suffix
-from suite.policies.stack_command_policy import (
-    is_full_verification_command,
-    suggest_verification_command,
-)
+from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
 from suite.services.review_certification_service import (
-    collect_candidate_code_files,
-    run_incremental_mutation_check,
+    collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
 )
 
 EDIT_TOOLS = frozenset(
     {"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"}
 )
-FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm"})
+ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm"})
+FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm", "schedule"})
+
+
+def on_pre_invocation_gate(payload: dict[str, Any]) -> None:
+    """Desarma espera reativa anterior quando o agente retoma execução em novo turno."""
+    conv_id = str(payload.get("conversationId") or "default")
+    vstore = VerificationStoreAdapter()
+    root_id, _ = vstore.resolve_tree_identity(conv_id)
+    if conv_id == root_id:
+        vstore.set_async_wait(conv_id, armed=False)
 
 
 def check_file_gates(
@@ -63,7 +60,7 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
     repo_root, _ = resolve_repo_root(workspaces)
     vstore = VerificationStoreAdapter()
-    _, agent_role = vstore.resolve_tree_identity(conv_id)
+    root_id, agent_role = vstore.resolve_tree_identity(conv_id)
 
     tool_call = payload.get("toolCall") or {}
     tool_name = str(tool_call.get("name") or "").lower()
@@ -71,29 +68,28 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
 
     if is_readonly_agent_role(agent_role):
         if tool_name in FORBIDDEN_READONLY_TOOLS:
-            return {
-                "decision": "deny",
-                "reason": f"SANDBOX SOMENTE-LEITURA: agente '{agent_role}' é proibido de chamar '{tool_name}'.",
-            }
-        if tool_name == "run_command":
-            cmd_ro = str(args.get("CommandLine") or args.get("command") or "")
-            if not is_safe_readonly_command(cmd_ro):
-                return {
-                    "decision": "deny",
-                    "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'.",
-                }
+            return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: agente '{agent_role}' é proibido de chamar '{tool_name}'."}
+        if tool_name == "run_command" and not is_safe_readonly_command(str(args.get("CommandLine") or args.get("command") or "")):
+            return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'."}
         if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
             mcp_tname = str(args.get("ToolName") or args.get("name") or tool_name.rsplit("_", 1)[-1])
             if not is_safe_readonly_mcp_tool(mcp_tname):
-                return {
-                    "decision": "deny",
-                    "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP mutável '{mcp_tname}' bloqueada para '{agent_role}'.",
-                }
+                return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP mutável '{mcp_tname}' bloqueada para '{agent_role}'."}
+
+    if tool_name in ASYNC_WAIT_TOOLS:
+        if conv_id == root_id:
+            vstore.set_async_wait(conv_id, armed=True)
+        return {"decision": "allow"}
+
+    if tool_name == "send_message":
+        rec = str(args.get("Recipient") or args.get("recipient") or "").strip()
+        if conv_id == root_id and vstore.is_recipient_in_same_tree(conv_id, rec):
+            vstore.set_async_wait(conv_id, armed=True)
+        return {"decision": "allow"}
 
     if tool_name == "run_command":
-        root_id, _ = vstore.resolve_tree_identity(conv_id)
         tstate = vstore.get_tree_state(root_id)
-        entries, _ = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(tstate, workspaces))
+        entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
         vstore.save_pre_command_snapshot(conv_id, [("__armed__", "1"), *entries])
         return {"decision": "allow"}
 
@@ -108,7 +104,7 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     file_exists, existing_text = read_target_file_snapshot(file_path)
-    is_new = (not file_exists) or bool(args.get("Overwrite", False))
+    is_new = not file_exists
     proposed_content = simulate_proposed_edit(existing_text, args)
     syntax_summary = summarize_polyglot_syntax(file_path, proposed_content)
     violations = validate_code_hygiene(
@@ -124,7 +120,7 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
             "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations),
         }
 
-    vstore.mark_tree_dirty(conv_id, file_path, is_new_file=(not file_exists), repo_root=repo_root)
+    vstore.mark_tree_dirty(conv_id, file_path, is_new_file=is_new, repo_root=repo_root)
     return {"decision": "allow"}
 
 
@@ -147,7 +143,7 @@ def process_post_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
     pre_map = {k: v for k, v in raw_snap if k != "__armed__"}
     if has_armed_snap:
         vstore.save_pre_command_snapshot(conv_id, [])
-    post_entries, post_digest = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(tstate, workspaces))
+    post_entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
     shell_changed_code = False
     post_violations: list[str] = []
     if has_armed_snap:
@@ -163,7 +159,9 @@ def process_post_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
     cmd_line = str(args.get("CommandLine") or args.get("command") or "")
     has_error = bool(str(payload.get("error") or "").strip())
     if not has_error and not shell_changed_code and not post_violations and is_full_verification_command(cmd_line):
-        vstore.mark_tree_verified(conv_id, cmd_line, post_digest)
+        refreshed = vstore.get_tree_state(root_id)
+        _, verified_digest = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(refreshed))
+        vstore.mark_tree_verified(conv_id, cmd_line, verified_digest)
     if post_violations:
         append_diagnostic_log("post_tool_gate", "Violações em escrita via shell: " + " | ".join(post_violations[:5]))
     return {}
@@ -182,50 +180,41 @@ def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
         return {"decision": "allow"}
 
     tstate = vstore.get_tree_state(root_id)
-    candidate_files = collect_candidate_code_files(tstate, workspaces)
-    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files)
+    candidate_files = collect_candidate_code_files(tstate)
+    dirty_code = bool(tstate.get("dirty_code", False))
+    if not candidate_files and not dirty_code:
+        return {"decision": "allow"}
 
     new_prod_set = set(tstate.get("new_prod_files") or [])
-    disk_violations: list[str] = []
-    for fpath in candidate_files:
-        _, text = read_target_file_snapshot(fpath)
-        syn = summarize_polyglot_syntax(fpath, text)
-        _, _, parts = extract_stem_and_suffix(fpath)
-        fname = parts[-1] if parts else fpath
-        for err in validate_code_hygiene(fpath, text, is_new_file=(fpath in new_prod_set), existing_content="", syntax_summary=syn):
-            disk_violations.append(f"{fname}: {err}")
-
+    disk_violations = group_disk_violations(
+        candidate_files,
+        new_prod_set,
+        lambda fp, txt, is_new_file: validate_code_hygiene(
+            fp, txt, is_new_file=is_new_file, existing_content="", syntax_summary=summarize_polyglot_syntax(fp, txt)
+        ),
+    )
     if disk_violations:
-        return {
-            "decision": "continue",
-            "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations[:8]),
-        }
+        return {"decision": "continue", "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations)}
+
+    if conv_id != root_id:
+        return {"decision": "allow"}
+
+    if vstore.consume_async_wait(conv_id):
+        return {"decision": "allow"}
 
     touched = list(tstate.get("touched_files") or [])
     new_prod = list(tstate.get("new_prod_files") or [])
-    dirty_code = bool(tstate.get("dirty_code", False))
+    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files)
     digest_changed = bool(touched) and (tstate.get("last_verified_digest") != current_digest)
-    unverified_git = (
-        bool(candidate_files)
-        and any(is_production_code_file(p) for p in candidate_files)
-        and tstate.get("last_verified_ts", 0.0) == 0.0
-    )
-
-    if dirty_code or digest_changed or unverified_git:
+    if dirty_code or digest_changed:
         stack_id, dev_py = detect_workspace_stack(workspaces, touched or candidate_files)
-        suggested = suggest_verification_command(
-            stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py"
-        )
+        suggested = suggest_verification_command(stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py")
         return {
             "decision": "continue",
-            "reason": (
-                f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\n"
-                "Código alterado aguarda suíte completa com exit 0 (ou certificação via verify_full_suite / suite-cli verify):\n"
-                f"  {suggested}"
-            ),
+            "reason": f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\nCódigo alterado aguarda suíte completa com exit 0 (ou verify_full_suite / suite-cli verify):\n  {suggested}",
         }
 
-    if conv_id == root_id and requires_independent_reviews(touched, new_prod):
+    if requires_independent_reviews(touched, new_prod):
         missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest)
         if missing:
             return {

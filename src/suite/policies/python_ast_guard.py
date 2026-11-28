@@ -6,7 +6,9 @@ pureza de Role nas primeiras 5 linhas e Judge Lock.
 """
 
 import ast
+import io
 import re
+import tokenize
 
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 
@@ -31,7 +33,10 @@ FORBIDDEN_IO_IMPORTS_IN_PURE_ROLES = frozenset(
 )
 PURE_ROLES = frozenset({"policy", "value"})
 ROLE_HEADER_RE = re.compile(r"^\s*(?://|#|--)\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
-SUPPRESSION_COMMENT_RE = re.compile(r"#\s*(type:\s*ignore|noqa(?:\s*:|\b))(.*)$", re.IGNORECASE)
+SUPPRESSION_COMMENT_RE = re.compile(r"#\s*(type\s*:\s*ignore|noqa)\b(.*)$", re.IGNORECASE)
+NOQA_CODE_TAIL_RE = re.compile(r"^\s*:\s*([A-Z]+[0-9]+(?:\s*,\s*[A-Z]+[0-9]+)*)(.*)$")
+TYPE_IGNORE_CODE_TAIL_RE = re.compile(r"^\s*\[([a-zA-Z0-9_,\s-]+)\](.*)$")
+JUSTIFICATION_RE = re.compile(r"(?:--|—|(?<!\S)-\s+|\bporque\b|\breason\s*:)", re.IGNORECASE)
 JUDGE_REQUIRED_TOKENS = ("check_roles", "check_line_limits", "check_forbidden_filenames", "run_all_tests")
 
 
@@ -163,14 +168,35 @@ def _check_production_ast(tree: ast.AST, content: str) -> list[str]:
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
                 violations.append(f"Linha {node.lineno}: módulo '{role}' proibido de chamar 'open()'.")
 
-    for idx, line in enumerate(content.splitlines(), start=1):
-        match = SUPPRESSION_COMMENT_RE.search(line)
-        if match:
-            directive, tail = match.group(1), match.group(2).strip()
-            if "[" not in tail and ":" not in tail:
-                violations.append(f"Linha {idx}: supressão '# {directive}' sem código específico.")
-            elif "--" not in tail and "porque" not in tail.lower() and "reason:" not in tail.lower():
-                violations.append(f"Linha {idx}: supressão '# {directive}' exige justificativa ('-- motivo').")
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(content).readline))
+    except tokenize.TokenError:
+        tokens = []
+    for tok in tokens:
+        if tok.type != tokenize.COMMENT:
+            continue
+        match = SUPPRESSION_COMMENT_RE.search(tok.string)
+        if not match:
+            continue
+        idx = tok.start[0]
+        directive = match.group(1).lower()
+        tail = match.group(2)
+        prefix_tag = match.group(1)
+        if "noqa" in directive:
+            code_match = NOQA_CODE_TAIL_RE.match(tail)
+            if not code_match:
+                violations.append(f"Linha {idx}: supressão '{prefix_tag}' sem código específico.")
+                continue
+            rest = code_match.group(2).strip()
+        else:
+            code_match = TYPE_IGNORE_CODE_TAIL_RE.match(tail)
+            if not code_match:
+                violations.append(f"Linha {idx}: supressão '{prefix_tag}' sem código específico ([code]).")
+                continue
+            rest = code_match.group(2).strip()
+        j_match = JUSTIFICATION_RE.search(rest)
+        if not j_match or len(rest[j_match.end():].strip()) < 3:
+            violations.append(f"Linha {idx}: supressão '{prefix_tag}' exige justificativa ('-- motivo' ou '- motivo').")
     return violations
 
 

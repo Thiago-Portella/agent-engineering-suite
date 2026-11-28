@@ -55,13 +55,15 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
         except OSError as exc:
             append_diagnostic_log("verification", f"Falha em git status ({root}): {exc}")
 
-    # Fallback ultrarrápido (~0.2ms) para diretórios temporários sem Git
+    # Fallback ultrarrápido com teto seguro para diretórios temporários sem Git
     fallback: list[Path] = []
     for sub in root.rglob("*"):
         if any(p in sub.parts for p in (".git", "node_modules", "__pycache__", ".venv", "venv")):
             continue
         if sub.is_file() and sub.suffix.lower() in CODE_EXTENSIONS:
             fallback.append(sub.resolve())
+            if len(fallback) >= 1500:
+                break
     return fallback
 
 

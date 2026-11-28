@@ -7,6 +7,7 @@ from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
 from suite.services.verification_service import (
     evaluate_stop_gate,
+    on_pre_invocation_gate,
     process_post_tool_gate,
     process_pre_tool_gate,
 )
@@ -22,6 +23,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         return presence.on_session_or_invocation(payload, "session-start")
 
     if ev == "pre-invocation":
+        on_pre_invocation_gate(payload)
         return presence.on_session_or_invocation(payload, "pre-invocation")
 
     if ev == "pre-tool":

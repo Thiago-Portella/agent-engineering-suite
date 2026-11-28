@@ -62,34 +62,22 @@ def fast_git_repo(tmp_path: Path, template_git_repo: Path) -> Path:
 
 
 @pytest.fixture(scope="session")
-def prepared_remote_pair(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+def prepared_remote_pair(tmp_path_factory: pytest.TempPathFactory, template_git_repo: Path) -> tuple[Path, Path]:
     """Prepara uma única vez na sessão (origin.git com v2, clone_no_v1) para fast-forward instantâneo."""
     base = tmp_path_factory.mktemp("git_remote_pair")
     bare = base / "origin.git"
     subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
     author_wc = base / "author_wc"
-    subprocess.run(["git", "init", "-b", "main", str(author_wc)], check=True, capture_output=True)
+    shutil.copytree(template_git_repo, author_wc)
     subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(author_wc), check=True, capture_output=True)
-    (author_wc / "v.txt").write_text("v1\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=str(author_wc), check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-c", "user.name=Author", "-c", "user.email=a@example.com", "commit", "-m", "v1"],
-        cwd=str(author_wc),
-        check=True,
-        capture_output=True,
-    )
     subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(author_wc), check=True, capture_output=True)
 
     user_clone_tpl = base / "user_clone_v1"
     shutil.copytree(author_wc, user_clone_tpl)
 
     (author_wc / "v.txt").write_text("v2\n", encoding="utf-8")
-    subprocess.run(
-        ["git", "-c", "user.name=Author", "-c", "user.email=a@example.com", "commit", "-am", "v2"],
-        cwd=str(author_wc),
-        check=True,
-        capture_output=True,
-    )
+    subprocess.run(["git", "add", "v.txt"], cwd=str(author_wc), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=str(author_wc), check=True, capture_output=True)
     subprocess.run(["git", "push"], cwd=str(author_wc), check=True, capture_output=True)
     return bare, user_clone_tpl
 

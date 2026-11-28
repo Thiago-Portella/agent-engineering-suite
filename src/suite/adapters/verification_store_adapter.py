@@ -69,31 +69,58 @@ class VerificationStoreAdapter:
         }
         if row is None:
             return {
-                "root_session_id": root_id,
-                "repo_root": "",
-                "dirty_code": False,
-                "new_prod_files": [],
-                "touched_files": [],
-                "pre_cmd_snapshot": [],
-                "last_edit_ts": 0.0,
-                "last_verified_ts": 0.0,
-                "last_verified_cmd": "",
-                "last_verified_digest": "",
-                "verdicts": vmap,
+                "root_session_id": root_id, "repo_root": "", "dirty_code": False,
+                "new_prod_files": [], "touched_files": [], "pre_cmd_snapshot": [],
+                "last_edit_ts": 0.0, "last_verified_ts": 0.0, "last_verified_cmd": "",
+                "last_verified_digest": "", "async_wait_ts": 0.0, "verdicts": vmap,
             }
         return {
-            "root_session_id": root_id,
-            "repo_root": row["repo_root"],
-            "dirty_code": bool(row["dirty_code"]),
+            "root_session_id": root_id, "repo_root": row["repo_root"], "dirty_code": bool(row["dirty_code"]),
             "new_prod_files": json.loads(row["new_prod_files_json"] or "[]"),
             "touched_files": json.loads(row["touched_files_json"] or "[]"),
             "pre_cmd_snapshot": json.loads(row["pre_cmd_snapshot_json"] or "[]"),
-            "last_edit_ts": float(row["last_edit_ts"] or 0.0),
-            "last_verified_ts": float(row["last_verified_ts"] or 0.0),
-            "last_verified_cmd": row["last_verified_cmd"],
-            "last_verified_digest": row["last_verified_digest"],
-            "verdicts": vmap,
+            "last_edit_ts": float(row["last_edit_ts"] or 0.0), "last_verified_ts": float(row["last_verified_ts"] or 0.0),
+            "last_verified_cmd": row["last_verified_cmd"], "last_verified_digest": row["last_verified_digest"],
+            "async_wait_ts": float(row["async_wait_ts"] or 0.0), "verdicts": vmap,
         }
+
+    def set_async_wait(self, conv_id: str, armed: bool = True) -> None:
+        """Arma ou desarma a janela de espera assíncrona reativa da árvore."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        ts_val = time.time() if armed else 0.0
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO verification_trees (root_session_id, async_wait_ts) VALUES (?, ?) "
+                "ON CONFLICT(root_session_id) DO UPDATE SET async_wait_ts = excluded.async_wait_ts",
+                (root_id, ts_val),
+            )
+
+    def consume_async_wait(self, conv_id: str, ttl_sec: float = 120.0) -> bool:
+        """Retorna True e consome a pausa reativa caso tenha sido armada neste turno dentro do TTL."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        now = time.time()
+        with self._immediate_tx() as conn:
+            row = conn.execute(
+                "SELECT async_wait_ts FROM verification_trees WHERE root_session_id = ?", (root_id,)
+            ).fetchone()
+            armed_ts = float(row["async_wait_ts"] or 0.0) if row else 0.0
+            if armed_ts <= 0.0 or (now - armed_ts) > ttl_sec:
+                return False
+            conn.execute("UPDATE verification_trees SET async_wait_ts = 0.0 WHERE root_session_id = ?", (root_id,))
+            return True
+
+    def is_child_tree_member_active(self, conv_id: str) -> bool:
+        """Verifica se conv_id pertence ao mesmo grupo e é filho de root_session_id."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        return bool(root_id) and conv_id != root_id
+
+    def is_recipient_in_same_tree(self, sender_conv_id: str, recipient_conv_id: str) -> bool:
+        """Retorna True quando recipient pertence à mesma árvore (ex.: coordenador enviando para subagente)."""
+        if not recipient_conv_id:
+            return False
+        s_root, _ = self.resolve_tree_identity(sender_conv_id)
+        r_root, _ = self.resolve_tree_identity(recipient_conv_id)
+        return s_root == r_root and recipient_conv_id != s_root
 
     def mark_tree_dirty(
         self, conv_id: str, file_path: str, is_new_file: bool = False, repo_root: str = ""
@@ -122,30 +149,13 @@ class VerificationStoreAdapter:
                 new_prod.append(norm_path)
 
             conn.execute(
-                """
-                INSERT INTO verification_trees (
-                    root_session_id, repo_root, dirty_code, new_prod_files_json,
-                    touched_files_json, pre_cmd_snapshot_json, last_edit_ts,
-                    last_verified_ts, last_verified_cmd, last_verified_digest
-                ) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(root_session_id) DO UPDATE SET
-                    repo_root = CASE WHEN excluded.repo_root != '' THEN excluded.repo_root ELSE verification_trees.repo_root END,
-                    dirty_code = 1,
-                    new_prod_files_json = excluded.new_prod_files_json,
-                    touched_files_json = excluded.touched_files_json,
-                    last_edit_ts = excluded.last_edit_ts
-                """,
-                (
-                    root_id,
-                    repo_root,
-                    json.dumps(new_prod[-80:], ensure_ascii=False),
-                    json.dumps(touched[-120:], ensure_ascii=False),
-                    pre_snap,
-                    now,
-                    ver_ts,
-                    ver_cmd,
-                    ver_dig,
-                ),
+                "INSERT INTO verification_trees (root_session_id, repo_root, dirty_code, new_prod_files_json, "
+                "touched_files_json, pre_cmd_snapshot_json, last_edit_ts, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
+                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET "
+                "repo_root = CASE WHEN excluded.repo_root != '' THEN excluded.repo_root ELSE verification_trees.repo_root END, "
+                "dirty_code = 1, async_wait_ts = 0.0, new_prod_files_json = excluded.new_prod_files_json, "
+                "touched_files_json = excluded.touched_files_json, last_edit_ts = excluded.last_edit_ts",
+                (root_id, repo_root, json.dumps(new_prod[-80:], ensure_ascii=False), json.dumps(touched[-120:], ensure_ascii=False), pre_snap, now, ver_ts, ver_cmd, ver_dig),
             )
         return root_id
 
@@ -154,11 +164,8 @@ class VerificationStoreAdapter:
         root_id, _ = self.resolve_tree_identity(conv_id)
         with self._immediate_tx() as conn:
             conn.execute(
-                """
-                INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json)
-                VALUES (?, ?)
-                ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json
-                """,
+                "INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json) VALUES (?, ?) "
+                "ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json",
                 (root_id, json.dumps(entries, ensure_ascii=False)),
             )
 
@@ -168,16 +175,9 @@ class VerificationStoreAdapter:
         now = time.time()
         with self._immediate_tx() as conn:
             conn.execute(
-                """
-                INSERT INTO verification_trees (
-                    root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest
-                ) VALUES (?, 0, ?, ?, ?)
-                ON CONFLICT(root_session_id) DO UPDATE SET
-                    dirty_code = 0,
-                    last_verified_ts = excluded.last_verified_ts,
-                    last_verified_cmd = excluded.last_verified_cmd,
-                    last_verified_digest = excluded.last_verified_digest
-                """,
+                "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
+                "VALUES (?, 0, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
+                "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest",
                 (root_id, now, command[:300], files_digest),
             )
 
@@ -227,17 +227,8 @@ class VerificationStoreAdapter:
                     ),
                 }
             conn.execute(
-                """
-                INSERT OR REPLACE INTO review_verdicts (
-                    root_session_id, reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
+                "INSERT OR REPLACE INTO review_verdicts (root_session_id, reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (root_id, norm_role, conv_id, norm_verdict, files_digest, summary[:500], now),
             )
-        return {
-            "ok": True,
-            "root_session_id": root_id,
-            "reviewer_role": norm_role,
-            "verdict": norm_verdict,
-            "files_digest": files_digest,
-        }
+            conn.execute("UPDATE verification_trees SET async_wait_ts = 0.0 WHERE root_session_id = ?", (root_id,))
+        return {"ok": True, "root_session_id": root_id, "reviewer_role": norm_role, "verdict": norm_verdict, "files_digest": files_digest}

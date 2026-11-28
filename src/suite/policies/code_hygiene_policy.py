@@ -93,6 +93,12 @@ def validate_code_hygiene(
         violations.append(
             f"Arquivo novo '{file_name}' possui {len(lines)} linhas, excedendo o teto de {MAX_NEW_FILE_LINES}."
         )
+    elif not is_new_file and existing_content:
+        old_line_count = len(existing_content.splitlines())
+        if len(lines) > MAX_NEW_FILE_LINES and len(lines) > old_line_count:
+            violations.append(
+                f"Arquivo '{file_name}' excedeu o limite de {MAX_NEW_FILE_LINES} linhas ({old_line_count} -> {len(lines)})."
+            )
 
     found_role = None
     for line in lines[:5]:

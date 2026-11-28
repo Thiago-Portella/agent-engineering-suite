@@ -174,10 +174,10 @@ def run_all_tests() -> int:
     run_tmp.mkdir(parents=True, exist_ok=True)
     cache_dir = run_tmp / "pytest_cache"
     env = dict(os.environ)
-    env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(run_tmp / "hypothesis_storage")
+    env.update({"HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     t0 = time.time()
     proc = run_silent(
-        [sys.executable, "-B", "-m", "pytest", str(ROOT / "tests"), "-q", "--durations=5", "-o", f"cache_dir={cache_dir}"],
+        [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", str(ROOT / "tests"), "-q", "--durations=5", "-o", f"cache_dir={cache_dir}"],
         cwd=run_tmp,
         env=env,
         timeout=300.0,

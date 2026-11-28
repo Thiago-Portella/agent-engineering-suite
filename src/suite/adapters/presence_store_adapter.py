@@ -75,7 +75,8 @@ CREATE TABLE IF NOT EXISTS verification_trees (
     last_edit_ts REAL NOT NULL DEFAULT 0.0,
     last_verified_ts REAL NOT NULL DEFAULT 0.0,
     last_verified_cmd TEXT NOT NULL DEFAULT '',
-    last_verified_digest TEXT NOT NULL DEFAULT ''
+    last_verified_digest TEXT NOT NULL DEFAULT '',
+    async_wait_ts REAL NOT NULL DEFAULT 0.0
 );
 CREATE TABLE IF NOT EXISTS review_verdicts (
     root_session_id TEXT NOT NULL,
@@ -123,6 +124,9 @@ class PresenceStoreAdapter:
                 conn.execute("ALTER TABLE subagent_spawns ADD COLUMN agent_role TEXT NOT NULL DEFAULT 'subagent'")
             if "remaining_slots" not in spawn_cols:
                 conn.execute("ALTER TABLE subagent_spawns ADD COLUMN remaining_slots INTEGER NOT NULL DEFAULT 1")
+            ver_cols = {r["name"] for r in conn.execute("PRAGMA table_info(verification_trees)").fetchall()}
+            if "async_wait_ts" not in ver_cols:
+                conn.execute("ALTER TABLE verification_trees ADD COLUMN async_wait_ts REAL NOT NULL DEFAULT 0.0")
         if self.db_path.is_file():
             _INITIALIZED_DBS.add((resolved, self.db_path.stat().st_ctime_ns))
 
