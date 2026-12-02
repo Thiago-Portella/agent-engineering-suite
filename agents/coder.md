@@ -1,6 +1,6 @@
 ---
 name: coder
-description: Subagente executor de implementação focada: codifica uma subtarefa atômica por vez seguindo os padrões de .agents/context/ e todos os invariantes do closed-loop-engineering (Role:, <= 250 linhas, higiene de comentários).
+description: "Executor de implementação focada por subtarefa atômica seguindo padrões MVI e closed-loop-engineering. Use quando: implementar ou corrigir código de produção e testes rápidos da subtarefa. NÃO use para: certificação completa da suíte (use test-engineer), atualizar docs/ARCHITECTURE.md ou README (use doc-writer) ou revisão independente (use spec-reviewer/security-reviewer)."
 tools:
     - send_message
     - read_file
@@ -28,5 +28,5 @@ inheritMcp: false
    - Mantenha módulos `policy` e `value` 100% puros (zero I/O);
    - Em adaptadores que chamam processos pesados (`venv`, `pip`, `git`, CLI externa), aceite parâmetro opcional de injeção de `runner` (default real `run_silent`) para permitir testes determinísticos em milissegundos sem criar ambientes virtuais por teste;
    - Respeite todas as decisões `**Decided**`, escreva comentários apenas sobre o *porquê* presente e nunca use `except`/`catch` vazio;
-   - Atualize `docs/ARCHITECTURE.md` sempre que criar ou remover módulos de produção.
-3. **Validação Estática e Handoff Estruturado:** Valide seus arquivos com `suite-cli check-gates --file-path <arquivo>` e execute a suíte de testes sem filtros parciais antes de retornar o resumo JSON (`status`, `created_files`, `modified_files`, `verification_command`, `exit_code`).
+   - Não edite `docs/ARCHITECTURE.md` diretamente: apenas sinalize explicitamente no handoff quaisquer módulos de produção criados, movidos ou removidos para que o `doc-writer` atualize `docs/ARCHITECTURE.md` e a documentação viva.
+3. **Validação Estática, Testes Rápidos e Handoff Estruturado:** Valide seus arquivos com `suite-cli check-gates --file-path <arquivo>` e rode apenas testes rápidos focados da sua subtarefa para feedback imediato, deixando a certificação completa (`suite-cli verify`) sob responsabilidade exclusiva do `test-engineer`. Retorne resumo JSON (`status`, `created_files`, `modified_files`, `module_changes_for_doc_writer`, `verification_command`, `exit_code`).

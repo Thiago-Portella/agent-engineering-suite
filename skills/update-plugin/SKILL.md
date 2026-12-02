@@ -13,6 +13,7 @@ Executa sob demanda a atualização imediata e segura do `agent-engineering-suit
 ## Fluxo Operacional Obrigatório
 
 1. **Acionar Atualização Forçada (`force=true`):**
+   - **Sob o `orchestrator` (sem `run_command`/MCP direto):** Delegue a execução de `suite-cli update --now` (e a verificação opcional de `suite-cli status`) ao subagente `coder` ou `test-engineer` via `invoke_subagent`, repassando o comando multiplataforma abaixo.
    - **Via MCP (preferencial quando `call_mcp_tool` estiver disponível):**
      Invoque `call_mcp_tool` no servidor MCP da suíte (`agent-engineering-suite` ou `agent-engineering-suite_agent-engineering-suite`, conforme listado nas ferramentas MCP da sessão) chamando `suite_update` com `{"force": true}`.
    - **Via CLI Espelho (fallback universal ou quando sem MCP direto):**

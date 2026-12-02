@@ -24,6 +24,7 @@ from suite.services.runtime_env_service import (
     get_suite_status,
     run_manual_or_scheduled_update,
 )
+from suite.services.task_workspace_service import tasks_complete, tasks_ready, tasks_status, tmp_clean
 from suite.services.telemetry_service import (
     telemetry_migrate,
     telemetry_register_plugin,
@@ -94,6 +95,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--display-name", required=True)
     p_reg.add_argument("--server", required=True)
     p_reg.add_argument("--description", default="")
+
+    p_tasks = sub.add_parser("tasks", help="Gerenciamento de tarefas estruturadas em .tmp/tasks/")
+    tasks_sub = p_tasks.add_subparsers(dest="tasks_cmd", required=True)
+    p_tstat = tasks_sub.add_parser("status")
+    p_tstat.add_argument("--workspace", default=".")
+    p_tstat.add_argument("--feature", required=True)
+    p_trdy = tasks_sub.add_parser("ready")
+    p_trdy.add_argument("--workspace", default=".")
+    p_trdy.add_argument("--feature", required=True)
+    p_trdy.add_argument("--max-parallel", type=int, default=4)
+    p_tcmp = tasks_sub.add_parser("complete")
+    p_tcmp.add_argument("--workspace", default=".")
+    p_tcmp.add_argument("--feature", required=True)
+    p_tcmp.add_argument("--subtask", required=True)
+    p_tcmp.add_argument("--summary", default="")
+    p_tcmp.add_argument("--agent-id", default=None)
+
+    p_tmp = sub.add_parser("tmp", help="Limpeza segura de artefatos temporários em .tmp/")
+    tmp_sub = p_tmp.add_subparsers(dest="tmp_cmd", required=True)
+    p_tclean = tmp_sub.add_parser("clean")
+    p_tclean.add_argument("--workspace", default=".")
+    p_tclean.add_argument("--external-days", type=int, default=7)
+    p_tclean.add_argument("--task-days", type=int, default=30)
+    p_tclean.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -138,6 +163,27 @@ def main(argv: list[str] | None = None) -> int:
         res = run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants)
         _emit(res)
         return 0 if res.get("success") else 1
+    if args.cmd == "tasks":
+        try:
+            if args.tasks_cmd == "status":
+                res = tasks_status(args.workspace, args.feature)
+            elif args.tasks_cmd == "ready":
+                res = tasks_ready(args.workspace, args.feature, max_parallel=args.max_parallel)
+            else:
+                res = tasks_complete(args.workspace, args.feature, args.subtask, args.summary, agent_id=args.agent_id)
+        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "tmp":
+        try:
+            res = tmp_clean(args.workspace, external_days=args.external_days, task_days=args.task_days, dry_run=args.dry_run)
+        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit(res)
+        return 0 if res.get("ok") else 1
     if args.tel_cmd == "scan":
         res = telemetry_scan(args.project_dir)
         _emit(res)

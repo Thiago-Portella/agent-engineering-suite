@@ -1,14 +1,18 @@
 ---
 name: context-setup
-description: Inicializa ou atualiza a biblioteca de contexto modular MVI do projeto em .agents/context/ (com navigation.md e .oac.json), extraindo padrões reais do repositório atual.
+description: Inicializa (init), colhe aprendizados (harvest) ou compacta (compress) a biblioteca de contexto modular MVI em .agents/context/ (navigation.md, decisions-log.md, living-notes.md e .oac.json) abaixo de 200 linhas.
 ---
 
-# Context Setup
+# Context Setup (`init` | `harvest` | `compress`)
 
-Organiza a estrutura de contexto modular MVI (`.agents/context/`) do projeto ativo delegando ao subagente `context-manager`.
+Mantém a biblioteca de contexto modular MVI (`.agents/context/`) enxuta e atualizada delegando ao subagente `context-manager`.
+
+## Os 3 Modos Operacionais
+1. **`init` (Setup Inicial):** Verifica se `.oac.json` ou `.agents/context/navigation.md` existem (confirmando sobrescrita) e extrai padrões reais do repositório (Recomendado) ou esqueleto mínimo.
+2. **`harvest` (Colheita Pós-Entrega):** Extrai decisões arquiteturais e armadilhas concretas de entregas concluídas para `.agents/context/decisions-log.md` e `.agents/context/living-notes.md`.
+3. **`compress` (Compactação MVI):** Identifica arquivos próximos de `200` linhas e os reescreve de forma densa preservando invariantes e decisões `**Decided**`.
 
 ## Fluxo Operacional
-1. **Diagnosticar:** Verifique se `.oac.json` ou `.agents/context/navigation.md` já existem (confirmando antes qualquer sobrescrita).
-2. **Confirmar Modo:** Pergunte se o usuário prefere **Extração automática do repositório (Recomendado)** ou **Esqueleto mínimo**.
-3. **Delegar ao `context-manager`:** Chame `invoke_subagent(TypeName="context-manager", Role="Context Manager", Prompt=...)` passando o caminho do workspace e o modo escolhido.
-4. **Validar:** Confirme `.oac.json` válido, links existentes em `navigation.md` e todos os documentos com `< 200` linhas.
+1. **Escolher Modo:** Determine `init`, `harvest` ou `compress` conforme o pedido (ou confirme via `ask_question` se ambíguo).
+2. **Delegar ao `context-manager`:** Invoque `invoke_subagent(TypeName="context-manager", Role="Context Manager", Prompt=...)` passando workspace, modo e contexto da entrega (no modo `harvest`).
+3. **Validar Integridade MVI:** Confirme `.oac.json` válido, referências ativas em `navigation.md` (incluindo `decisions-log.md` e `living-notes.md` quando criados) e todos os documentos estritamente `< 200` linhas.

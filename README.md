@@ -2,8 +2,9 @@
 
 Suíte generalista unificada e multiplataforma (Windows, Linux e macOS) para engenharia assistida por agentes no Antigravity, consolidando em um único pacote versionado:
 
-- **Engenharia em Loop Fechado:** Os 5 Movimentos antes do código, decisões congeladas (`**Decided**`), vocabulário estrito de papéis de módulo (`Role:`), limite de 250 linhas para arquivos novos, `docs/ARCHITECTURE.md` acessível e instrumento de voo único (`tools/dev.py check`).
-- **Contexto Modular MVI & Orquestração:** Descoberta e extração de padrões locais em `.agents/context/` (`< 200` linhas por documento) + 10 agentes especialistas e 13 skills com nomes limpos.
+- **Engenharia em Loop Fechado:** Os 5 Movimentos antes do código, decisões congeladas (`**Decided**`), vocabulário estrito de papéis de módulo (`Role:`), limite de 250 linhas para arquivos novos, `docs/ARCHITECTURE.md` acessível e instrumento de voo único (`tools/dev.py check`, incluindo validador automático de links Markdown).
+- **Contexto Modular MVI, Pesquisa Externa & Orquestração:** Extração, evolução (`harvest` para `decisions-log.md` e `living-notes.md`) e compactação (`compress` `< 200` linhas) via `context-manager`, pesquisa de documentação externa via `external-scout` (com suporte opcional a Context7 e fallback `search_web` em cache 7 dias), além de **11 agentes especialistas** (incluindo `doc-writer`) e **14 skills** (incluindo `parallel-execution` e `update-plugin`).
+- **Execução Paralela em Ondas & Gestão `.tmp/`:** Descoberta determinística de ondas prontas com disjunção estrita de arquivos via DAG `depends_on` (`tasks_status`, `tasks_ready`, `tasks_complete`) e limpeza segura de artefatos temporários (`tmp_clean`) protegendo tarefas `active`/`in_progress`.
 - **Coordenação Multi-Agente (`[PRESENCE-MESH]`):** Prevenção determinística de colisão de arquivos entre sessões paralelas de topo em SQLite WAL.
 - **Zero-Bug Gates Multi-Stack (Zero Falso-Verde):** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), validação pós-execução via `PostToolUse` sem válvula de escape, mutação AST incremental automática em políticas puras e acoplamento criptográfico SHA-256 exigindo revisão independente (`spec-reviewer` + `security-reviewer`) em mudanças não-triviais.
 - **Arquiteto de Telemetria MCP:** Radiografia automática, migração `.jsonl` -> SQLite WAL (5 tabelas + 4 índices) e revisão supervisionada por Duplo Gatilho.
@@ -35,13 +36,13 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 
 ## Componentes Incluídos
 
-### 10 Agents (`agents/`)
-`orchestrator`, `coder`, `test-engineer`, `context-scout`, `context-manager`, `external-scout`, `task-manager`, `security-reviewer`, `spec-reviewer`, `telemetry-reviewer`.
+### 11 Agents (`agents/`)
+`orchestrator`, `coder`, `test-engineer`, `doc-writer`, `context-scout`, `context-manager`, `external-scout`, `task-manager`, `security-reviewer`, `spec-reviewer`, `telemetry-reviewer`.
 
-### 13 Skills (`skills/`)
-`closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`.
+### 14 Skills (`skills/`)
+`closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `parallel-execution`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`.
 
-### Servidor MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
+### 16 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
 - `suite_status` / `bin/suite-cli status`
 - `suite_update` / `bin/suite-cli update --now`
 - `presence_status` / `bin/suite-cli presence status --workspace .`
@@ -50,7 +51,11 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 - `record_review_verdict` / `bin/suite-cli review-verdict --workspace . --conv-id <sub_id> --reviewer-role <spec-reviewer|security-reviewer> --verdict APPROVED --summary "..."`
 - `gate_status` / `bin/suite-cli gate-status --workspace . --conv-id <id>`
 - `run_mutation_check` / `bin/suite-cli mutation-check --target-file <arquivo> --test-command "<cmd>"`
-- `telemetry_scan`, `telemetry_migrate_jsonl`, `telemetry_verify`, `telemetry_register_plugin`
+- `telemetry_scan`, `telemetry_migrate_jsonl`, `telemetry_verify`, `telemetry_register_plugin` / `bin/suite-cli telemetry scan|migrate-jsonl|verify|register-plugin`
+- `tasks_status` / `bin/suite-cli tasks status --workspace . --feature <slug>`
+- `tasks_ready` / `bin/suite-cli tasks ready --workspace . --feature <slug> --max-parallel 4`
+- `tasks_complete` / `bin/suite-cli tasks complete --workspace . --feature <slug> --subtask <id> --summary "..."`
+- `tmp_clean` / `bin/suite-cli tmp clean --workspace . [--external-days 7] [--task-days 30] [--dry-run]`
 
 ---
 

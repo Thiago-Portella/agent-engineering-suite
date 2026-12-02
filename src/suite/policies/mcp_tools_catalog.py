@@ -113,4 +113,57 @@ TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
             "required": ["name", "display_name", "server_path"],
         },
     },
+    {
+        "name": "tasks_status",
+        "description": "Retorna progresso agregado e integridade do grafo DAG de subtarefas em .tmp/tasks/<feature>.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "feature": {"type": "string"},
+            },
+            "required": ["feature"],
+        },
+    },
+    {
+        "name": "tasks_ready",
+        "description": "Seleciona a próxima onda de subtarefas prontas com disjunção estrita de arquivos.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "feature": {"type": "string"},
+                "max_parallel": {"type": "integer", "default": 4},
+            },
+            "required": ["feature"],
+        },
+    },
+    {
+        "name": "tasks_complete",
+        "description": "Marca uma subtarefa como concluída atomicamente e atualiza o resumo da feature.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "feature": {"type": "string"},
+                "subtask_id": {"type": "string"},
+                "summary": {"type": "string", "default": ""},
+                "agent_id": {"type": "string"},
+            },
+            "required": ["feature", "subtask_id"],
+        },
+    },
+    {
+        "name": "tmp_clean",
+        "description": "Avalia e remove artefatos expirados em .tmp/, protegendo tarefas ativas ou em andamento.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "external_days": {"type": "integer", "default": 7},
+                "task_days": {"type": "integer", "default": 30},
+                "dry_run": {"type": "boolean", "default": False},
+            },
+        },
+    },
 )

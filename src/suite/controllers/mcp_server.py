@@ -24,6 +24,7 @@ from suite.services.review_certification_service import (
     verify_workspace_suite,
 )
 from suite.services.runtime_env_service import get_suite_status, run_manual_or_scheduled_update
+from suite.services.task_workspace_service import tasks_complete, tasks_ready, tasks_status, tmp_clean
 from suite.services.telemetry_service import (
     telemetry_migrate,
     telemetry_register_plugin,
@@ -65,6 +66,25 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return telemetry_verify(str(args.get("project_dir", ".")), str(args.get("server_rel", "mcp/telemetry_server/server.py")))
     if name == "telemetry_register_plugin":
         return telemetry_register_plugin(str(args["name"]), str(args["display_name"]), str(args["server_path"]), str(args.get("description", "")))
+    if name == "tasks_status":
+        return tasks_status(str(args.get("workspace", ".")), str(args["feature"]))
+    if name == "tasks_ready":
+        return tasks_ready(str(args.get("workspace", ".")), str(args["feature"]), max_parallel=int(args.get("max_parallel", 4)))
+    if name == "tasks_complete":
+        return tasks_complete(
+            str(args.get("workspace", ".")),
+            str(args["feature"]),
+            str(args["subtask_id"]),
+            str(args.get("summary", "")),
+            agent_id=args.get("agent_id"),
+        )
+    if name == "tmp_clean":
+        return tmp_clean(
+            str(args.get("workspace", ".")),
+            external_days=int(args.get("external_days", 7)),
+            task_days=int(args.get("task_days", 30)),
+            dry_run=bool(args.get("dry_run", False)),
+        )
     raise ValueError(f"Ferramenta desconhecida: {name}")
 
 
@@ -99,8 +119,17 @@ async def _serve_with_official_mcp_sdk() -> None:
         return types.ListToolsResult(tools=[types.Tool(name=t["name"], description=t["description"], inputSchema=t["inputSchema"]) for t in TOOLS_CATALOG])
 
     async def _on_call_tool(_ctx: Any, params: Any) -> types.CallToolResult:
-        payload = dispatch_mcp_tool(str(getattr(params, "name", "")), dict(getattr(params, "arguments", None) or {}))
-        return types.CallToolResult(content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))], isError=False)
+        try:
+            payload = dispatch_mcp_tool(str(getattr(params, "name", "")), dict(getattr(params, "arguments", None) or {}))
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))],
+                isError=False,
+            )
+        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))],
+                isError=True,
+            )
 
     sig_params = inspect.signature(Server.__init__).parameters
     if "on_list_tools" in sig_params:

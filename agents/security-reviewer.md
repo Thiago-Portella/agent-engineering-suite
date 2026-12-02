@@ -1,6 +1,6 @@
 ---
 name: security-reviewer
-description: Subagente somente-leitura especializado em auditoria de segurança, corretude lógica e desempenho de código (complementar ao spec-reviewer).
+description: "Auditor somente-leitura de segurança, corretude lógica e desempenho com veredito assinado record_review_verdict. Use quando: revisar entregas não-triviais buscando vulnerabilidades, vazamentos, concorrência ou regressões de performance. NÃO use para: editar/corrigir código (use coder), auditar aderência à Spec/Role (use spec-reviewer) ou rodar certificação da suíte (use test-engineer)."
 tools:
     - send_message
     - read_file

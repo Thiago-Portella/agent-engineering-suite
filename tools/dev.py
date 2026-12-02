@@ -24,18 +24,14 @@ from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.mutation_policy import audit_test_suite_rigor
 from suite.policies.python_ast_guard import validate_python_ast_guard
-from suite.policies.test_speed_policy import (
-    audit_test_speed_antipatterns,
-    evaluate_pytest_durations_output,
-)
+from suite.policies.test_speed_policy import audit_test_speed_antipatterns, evaluate_pytest_durations_output
 from suite.policies.update_schedule_policy import compute_requirements_digest
+from suite.services.task_workspace_service import audit_markdown_links
 
 VALID_ROLES = {"entity", "value", "policy", "port", "adapter", "service", "controller"}
 FORBIDDEN_STEMS = {"utils", "util", "helpers", "helper", "common", "shared", "misc"}
 ROLE_RE = re.compile(r"^\s*#\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
-PURE_IO_RE = re.compile(
-    r"^\s*(?:import|from)\s+(os|sys|subprocess|sqlite3|pathlib|shutil|tempfile|socket|urllib)\b"
-)
+PURE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(os|sys|subprocess|sqlite3|pathlib|shutil|tempfile|socket|urllib)\b")
 SERVICE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(sqlite3|subprocess|pathlib|shutil|tempfile)\b")
 CONTROLLER_ADAPTER_RE = re.compile(r"^\s*(?:import|from)\s+suite\.adapters\b")
 
@@ -144,6 +140,9 @@ def check_manual_and_rigor() -> list[str]:
     expected_sha = compute_requirements_digest((ROOT / "requirements.txt").read_text(encoding="utf-8"))
     if not req_sha_file.is_file() or req_sha_file.read_text(encoding="utf-8").strip() != expected_sha:
         errors.append("requirements.sha256 ausente ou dessincronizado com requirements.txt.")
+    link_report = audit_markdown_links(str(ROOT))
+    for item in link_report["broken_links"]:
+        errors.append(f"Link Markdown quebrado em {item['file']}:{item['line']} -> {item['target']}")
     return errors
 
 

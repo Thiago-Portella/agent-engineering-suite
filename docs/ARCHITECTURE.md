@@ -13,9 +13,9 @@ flowchart TD
 ### Descrição Textual da Arquitetura (Acessível para Leitor de Tela / NVDA)
 1. **Camada de Disparo Multiplataforma (`bin/`):** Scripts finos compatíveis com Windows (`cmd /c`) e Unix (`sh -c`) resolvem o interpretador Python preferencial em `$PLUGIN_DATA/.venv` (ou caem para o Python do sistema enquanto o ambiente virtual inicial é construído em segundo plano) e executam um único processo por evento.
 2. **Camada de Entrada (`src/suite/controllers/`):** Três pontos de entrada finos — `hook_dispatcher.py` para eventos de ciclo de vida do `hooks.json`, `suite_cli.py` para chamadas de linha de comando e subagentes sem MCP, e `mcp_server.py` para ferramentas MCP tipadas via `stdio`. Nenhum controlador contém regra de domínio.
-3. **Camada de Aplicação (`src/suite/services/`):** Orquestra os fluxos completos de ciclo de vida (`lifecycle_service.py`), coordenação multi-agente (`presence_service.py`), travas estáticas e de verificação final (`verification_service.py`), gerenciamento de `.venv` e auto-update (`runtime_env_service.py`) e arquitetura de telemetria (`telemetry_service.py`).
-4. **Núcleo de Políticas Puras (`src/suite/policies/`):** Módulos 100% determinísticos e livres de I/O (proibidos de importar `os`, `sys`, `pathlib`, `subprocess` ou `sqlite3`), cobrindo Gate U7, AST Python, AST poliglota, detecção de comandos de teste por linguagem, geração de mutantes AST, perfis de telemetria e agendamento de 24h.
-5. **Camada de Adaptadores (`src/suite/adapters/`):** Isola toda leitura, escrita e subprocessos silenciosos (`CREATE_NO_WINDOW` + `SW_HIDE`, zero janela visível) no sistema operacional, mantendo 100% dos dados mutáveis (`presence_mesh.db` com tabelas de presença, verificação e vereditos de revisão, `updater_state.json`, `logs/updater.log` e `.venv`) dentro de `$PLUGIN_DATA`, preservando a árvore Git do plugin limpa para `git pull --ff-only`.
+3. **Camada de Aplicação (`src/suite/services/`):** Orquestra os fluxos completos de ciclo de vida (`lifecycle_service.py`), coordenação multi-agente (`presence_service.py`), travas estáticas e de verificação final (`verification_service.py`), certificação de suíte e vereditos (`review_certification_service.py`), gerenciamento de `.venv` e auto-update (`runtime_env_service.py`), tarefas paralelas `.tmp/` e auditoria de links Markdown (`task_workspace_service.py`), além da arquitetura de telemetria (`telemetry_service.py`).
+4. **Núcleo de Políticas Puras (`src/suite/policies/`):** Módulos 100% determinísticos e livres de I/O (proibidos de importar `os`, `sys`, `pathlib`, `subprocess` ou `sqlite3`), cobrindo Gate U7, AST Python, AST poliglota, detecção de comandos de teste por linguagem, geração de mutantes AST, orçamento de velocidade de testes, gates de revisão, grafo DAG de tarefas paralelas, validação de links Markdown/orçamento de prompts, catálogo de 16 ferramentas MCP, perfis de telemetria e agendamento de 24h.
+5. **Camada de Adaptadores (`src/suite/adapters/`):** Isola toda leitura, escrita e subprocessos silenciosos (`CREATE_NO_WINDOW` + `SW_HIDE`, zero janela visível) no sistema operacional, mantendo 100% dos dados mutáveis (`presence_mesh.db` com tabelas de presença, verificação e vereditos de revisão, `updater_state.json`, `logs/updater.log` e `.venv`) dentro de `$PLUGIN_DATA`, preservando a árvore Git do plugin limpa para `git pull --ff-only`, e isolando o I/O seguro de `.tmp/` (anti-path-traversal) e coleta de arquivos Markdown no workspace.
 
 ---
 
@@ -33,7 +33,11 @@ flowchart TD
 | Política de Mutação AST | `src/suite/policies/mutation_policy.py` | `policy` | Zero I/O; injeta 1 mutante cirúrgico por vez e audita rigor da suíte |
 | Política de Velocidade de Testes | `src/suite/policies/test_speed_policy.py` | `policy` | Zero I/O; detecta anti-padrões lentos via AST e aplica orçamento de latência |
 | Política de Gates e Revisão de Agentes | `src/suite/policies/agent_gate_policy.py` | `policy` | Zero I/O; impacto escalonado, sandbox read-only de revisores e anti-spoofing |
-| Catálogo Declarativo de Ferramentas MCP | `src/suite/policies/mcp_tools_catalog.py` | `value` | Esquemas JSON imutáveis das 12 ferramentas do servidor MCP |
+| Política de Grafo de Tarefas Paralelas | `src/suite/policies/task_graph_policy.py` | `policy` | Zero I/O; validação DAG `depends_on`, detecção de ciclos, seleção `ready` disjunta e plano `.tmp/` |
+| Política de Esquema de Tarefas v2 | `src/suite/policies/task_schema_policy.py` | `policy` | Validação pura Schema v2 de subtarefas (`suggested_agent`, `agent_id` e objetos `{path, lines, reason}`) |
+| Política de Avaliação de Roteamento | `src/suite/policies/routing_eval_policy.py` | `policy` | Avaliador determinístico puro de conformidade de timeline de roteamento de subagentes |
+| Política de Links Markdown e Orçamento | `src/suite/policies/markdown_link_policy.py` | `policy` | Zero I/O; extração pura de links relativos Markdown, resolução POSIX e orçamento de prompts |
+| Catálogo Declarativo de Ferramentas MCP | `src/suite/policies/mcp_tools_catalog.py` | `value` | Esquemas JSON imutáveis das 16 ferramentas do servidor MCP |
 | Perfis Universais de Telemetria | `src/suite/policies/telemetry_profile_policy.py` | `policy` | Zero I/O; classifica projetos em 5 perfis generalistas e define tabelas canônicas |
 | Agendamento de Auto-Update e Hash | `src/suite/policies/update_schedule_policy.py` | `policy` | Zero I/O; janela estrita de 86.400s e digest SHA-256 de requisitos |
 | Pacote de adaptadores | `src/suite/adapters/__init__.py` | `value` | Namespace dos adaptadores de infraestrutura |
@@ -48,6 +52,7 @@ flowchart TD
 | Execução de Verificação e Mutação | `src/suite/adapters/verification_state_adapter.py` | `adapter` | Executa `verify_full_suite` na raiz do repo, `git status` e mutação AST segura |
 | Adaptador Opcional Tree-Sitter | `src/suite/adapters/tree_sitter_adapter.py` | `adapter` | Extrai nós sintáticos reais quando `tree-sitter-language-pack` está presente |
 | Adaptador SQLite de Telemetria | `src/suite/adapters/telemetry_sqlite_adapter.py` | `adapter` | Inspeciona projetos, migra `.jsonl` e valida servidores MCP |
+| Adaptador de Workspace `.tmp/` e Markdown | `src/suite/adapters/tmp_workspace_adapter.py` | `adapter` | I/O seguro de `.tmp/tasks/` anti-path-traversal, limpeza com `dry_run` e coleta de Markdown |
 | Pacote de serviços | `src/suite/services/__init__.py` | `value` | Namespace dos serviços de aplicação |
 | Serviço de Coordenação de Presença | `src/suite/services/presence_service.py` | `service` | Governa alertas de pares, handshakes e prevenção de colisão |
 | Serviço de Verificação Zero-Bug | `src/suite/services/verification_service.py` | `service` | Aplica gates no `PreToolUse`, `PostToolUse` e `Stop` escalonado |
@@ -55,8 +60,9 @@ flowchart TD
 | Serviço de Ambiente e Auto-Update | `src/suite/services/runtime_env_service.py` | `service` | Coordena `suite_status`, bootstrap de `.venv` e disparo 24h do updater |
 | Serviço Unificado de Ciclo de Vida | `src/suite/services/lifecycle_service.py` | `service` | Combina presença, gates e runtime em 1 chamada por evento de hook |
 | Serviço de Telemetria MCP | `src/suite/services/telemetry_service.py` | `service` | Orquestra `scan`, `migrate-jsonl`, `verify` e `register-plugin` |
+| Serviço de Tarefas Paralelas e `.tmp/` | `src/suite/services/task_workspace_service.py` | `service` | Orquestra `tasks_status`, `tasks_ready`, `tasks_complete`, `tmp_clean` e `audit_markdown_links` |
 | Pacote de controladores | `src/suite/controllers/__init__.py` | `value` | Namespace dos controladores de entrada |
 | Despachante Único de Hooks | `src/suite/controllers/hook_dispatcher.py` | `controller` | Traduz JSON `stdin`/`stdout` para `lifecycle_service` |
 | CLI Espelho Multiplataforma | `src/suite/controllers/suite_cli.py` | `controller` | Interface de linha de comando para subagentes e automação |
-| Servidor MCP Nativo da Suíte | `src/suite/controllers/mcp_server.py` | `controller` | Servidor MCP `stdio` resiliente com ferramentas tipadas |
-| Instrumento de Voo Único | `tools/dev.py` | `controller` | Executa `doctor` e `check` validando `Role:`, 250 linhas, arquitetura, sincronia de manual e `pytest` |
+| Servidor MCP Nativo da Suíte | `src/suite/controllers/mcp_server.py` | `controller` | Servidor MCP `stdio` resiliente com 16 ferramentas tipadas |
+| Instrumento de Voo Único | `tools/dev.py` | `controller` | Executa `doctor` e `check` validando `Role:`, 250 linhas, arquitetura, sincronia de manual, links Markdown e `pytest` |

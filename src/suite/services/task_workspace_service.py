@@ -1,0 +1,133 @@
+# Role: service
+"""Serviço de orquestração para tarefas .tmp/tasks/, limpeza .tmp/ e auditoria de links Markdown."""
+
+from typing import Any
+
+from suite.adapters.tmp_workspace_adapter import (
+    collect_markdown_workspace,
+    collect_tmp_entries,
+    complete_subtask_record,
+    read_feature_workspace,
+    remove_tmp_entries,
+)
+from suite.policies.markdown_link_policy import find_broken_markdown_links
+from suite.policies.task_graph_policy import evaluate_task_graph, plan_tmp_cleanup, select_ready_batch
+from suite.policies.task_schema_policy import validate_subtasks_schema_v2
+
+
+def tasks_status(workspace: str, feature: str) -> dict[str, Any]:
+    """Retorna progresso agregado e integridade do DAG de subtarefas de uma feature."""
+    task_doc, subtasks = read_feature_workspace(workspace, feature)
+    schema = validate_subtasks_schema_v2(subtasks)
+    report = evaluate_task_graph(subtasks)
+    has_graph_error = report["has_cycle"] or bool(report["missing_dependencies"])
+    has_schema_error = not schema["ok"]
+    payload: dict[str, Any] = {
+        "ok": not has_graph_error and not has_schema_error,
+        "feature": str(task_doc.get("feature", feature)),
+        "task_status": str(task_doc.get("status", "active")),
+        "schema_errors": schema["schema_errors"],
+        **report,
+    }
+    if has_schema_error:
+        payload["error"] = f"Schema v2 inválido em {len(schema['schema_errors'])} subtarefa(s)."
+    return payload
+
+
+def tasks_ready(workspace: str, feature: str, max_parallel: int = 4) -> dict[str, Any]:
+    """Calcula a próxima onda de subtarefas prontas com disjunção estrita de arquivos."""
+    task_doc, subtasks = read_feature_workspace(workspace, feature)
+    schema = validate_subtasks_schema_v2(subtasks)
+    if not schema["ok"]:
+        return {
+            "ok": False,
+            "feature": str(task_doc.get("feature", feature)),
+            "batch": [],
+            "deferred_conflicts": [],
+            "schema_errors": schema["schema_errors"],
+            "error": f"Schema v2 inválido em {len(schema['schema_errors'])} subtarefa(s).",
+        }
+    graph = evaluate_task_graph(schema["normalized_subtasks"])
+    if graph["has_cycle"] or graph["missing_dependencies"]:
+        return {
+            "ok": False,
+            "feature": str(task_doc.get("feature", feature)),
+            "batch": [],
+            "deferred_conflicts": [],
+            "has_cycle": graph["has_cycle"],
+            "cycle_nodes": graph["cycle_nodes"],
+            "missing_dependencies": graph["missing_dependencies"],
+            "error": "Grafo de subtarefas inválido (ciclo ou dependência ausente).",
+        }
+
+    selection = select_ready_batch(schema["normalized_subtasks"], max_parallel=max_parallel)
+    return {
+        "ok": True,
+        "feature": str(task_doc.get("feature", feature)),
+        "max_parallel": max_parallel,
+        "batch": selection["batch"],
+        "deferred_conflicts": selection["deferred_conflicts"],
+    }
+
+
+def tasks_complete(
+    workspace: str,
+    feature: str,
+    subtask_id: str,
+    summary: str,
+    agent_id: str | None = None,
+) -> dict[str, Any]:
+    """Marca uma subtarefa como concluída atomicamente e atualiza o resumo da feature."""
+    updated = complete_subtask_record(workspace, feature, subtask_id, summary, agent_id=agent_id)
+    return {
+        "ok": True,
+        **updated,
+    }
+
+
+def tmp_clean(
+    workspace: str,
+    external_days: int = 7,
+    task_days: int = 30,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Avalia e opcionalmente remove artefatos expirados em .tmp/, protegendo tarefas ativas."""
+    entries, now_ts = collect_tmp_entries(workspace)
+    plan = plan_tmp_cleanup(entries, now_ts=now_ts, external_days=external_days, task_days=task_days)
+    planned_paths = [item["path"] for item in plan["remove"]]
+
+    if dry_run:
+        removed_paths = planned_paths
+    else:
+        removed_paths = remove_tmp_entries(workspace, planned_paths)
+
+    return {
+        "ok": True,
+        "dry_run": bool(dry_run),
+        "external_days": external_days,
+        "task_days": task_days,
+        "removed": plan["remove"] if dry_run else [item for item in plan["remove"] if item["path"] in set(removed_paths)],
+        "kept": plan["keep"],
+        "removed_count": len(removed_paths),
+        "kept_count": len(plan["keep"]),
+    }
+
+
+def audit_markdown_links(workspace: str) -> dict[str, Any]:
+    """Audita links relativos Markdown no escopo do workspace e reporta destinos quebrados."""
+    doc_files, existing_paths = collect_markdown_workspace(workspace)
+    broken_links = find_broken_markdown_links(doc_files, existing_paths)
+    if broken_links:
+        details = "; ".join(
+            f"{item['file']}:{item['line']} -> {item['target']}" for item in broken_links
+        )
+        message = f"Encontrados {len(broken_links)} link(s) Markdown quebrado(s): {details}"
+    else:
+        message = f"Todos os links relativos válidos ({len(doc_files)} arquivo(s) Markdown auditado(s))."
+
+    return {
+        "ok": len(broken_links) == 0,
+        "checked_files": len(doc_files),
+        "broken_links": broken_links,
+        "message": message,
+    }

@@ -1,5 +1,5 @@
 # Role: adapter
-"""Testes de sincronia entre manual, catálogo de 10 agents / 13 skills e tools/dev.py."""
+"""Testes de sincronia entre manual, catálogo de 11 agents / 14 skills e tools/dev.py."""
 
 import json
 import os
@@ -12,6 +12,7 @@ EXPECTED_AGENTS = {
     "orchestrator",
     "coder",
     "test-engineer",
+    "doc-writer",
     "context-scout",
     "context-manager",
     "external-scout",
@@ -30,6 +31,7 @@ EXPECTED_SKILLS = {
     "context-setup",
     "external-research",
     "task-breakdown",
+    "parallel-execution",
     "test-generation",
     "code-execution",
     "debugger",
@@ -74,8 +76,9 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         "list_plugin_accounts",
     }
     readonly_agents = {"spec-reviewer", "security-reviewer", "context-scout"}
-    mcp_enabled_agents = {"spec-reviewer", "security-reviewer", "telemetry-reviewer"}
+    mcp_enabled_agents = {"spec-reviewer", "security-reviewer", "telemetry-reviewer", "external-scout"}
 
+    subagents_checked: set[str] = set()
     for ag_path in (ROOT / "agents").glob("*.md"):
         raw = ag_path.read_text(encoding="utf-8")
         frontmatter = raw.split("---", 2)[1]
@@ -86,6 +89,11 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         ]
         unknown = set(declared_tools) - valid_agy_tools
         assert not unknown, f"{ag_path.name} declara ferramentas inexistentes no runtime: {sorted(unknown)}"
+        if "subagent: true" in frontmatter:
+            subagents_checked.add(ag_path.stem)
+            assert "send_message" in declared_tools, (
+                f"Subagente {ag_path.name} deve declarar 'send_message' em tools:"
+            )
         if ag_path.stem in readonly_agents:
             assert not ({"write_file", "edit_file", "invoke_subagent", "define_subagent"} & set(declared_tools)), (
                 f"{ag_path.name} somente-leitura não pode ter ferramentas de escrita/spawn"
@@ -97,6 +105,8 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         if ag_path.stem == "orchestrator":
             assert "swarm" not in declared_tools
             assert "invoke_subagent" in declared_tools and "run_workflow" in declared_tools
+    assert len(subagents_checked) == 10
+    assert "doc-writer" in subagents_checked
 
     # Zero caminhos locais fixos ou prefixos legados oac- nos nomes
     for md_file in [*(ROOT / "agents").glob("*.md"), *(ROOT / "skills").rglob("*.md"), ROOT / "rules" / "AGENTS.md"]:
@@ -157,8 +167,13 @@ def test_update_plugin_skill_contract() -> None:
     readme_txt = (ROOT / "README.md").read_text(encoding="utf-8")
     manifest_txt = (ROOT / "plugin.json").read_text(encoding="utf-8")
     rules_txt = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
-    assert "13 Skills" in readme_txt and "13 skills" in readme_txt
+    assert "14 Skills" in readme_txt and "14 skills" in readme_txt
+    assert "11 Agents" in readme_txt and "11 agentes" in readme_txt
     assert "`update-plugin`" in readme_txt
-    assert "13 skills" in manifest_txt
+    assert "`doc-writer`" in readme_txt
+    assert "`parallel-execution`" in readme_txt
+    assert "14 skills" in manifest_txt and "11 agentes" in manifest_txt
     assert any("/update-plugin" in p for p in json.loads(manifest_txt)["suggestedPrompts"])
     assert "update-plugin" in rules_txt
+    assert "doc-writer" in rules_txt
+    assert "parallel-execution" in rules_txt

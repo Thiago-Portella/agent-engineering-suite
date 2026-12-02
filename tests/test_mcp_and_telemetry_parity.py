@@ -142,4 +142,26 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
 
     lines = [json.loads(ln) for ln in (line1, line2) if ln.strip().startswith("{")]
     assert len(lines) >= 2
-    assert any("tools" in m.get("result", {}) for m in lines)
+    tools_msg = next((m for m in lines if "tools" in m.get("result", {})), None)
+    assert tools_msg is not None
+    listed_names = {t["name"] for t in tools_msg["result"]["tools"]}
+    expected_mcp_tools = {
+        "suite_status",
+        "suite_update",
+        "presence_status",
+        "check_code_gates",
+        "verify_full_suite",
+        "record_review_verdict",
+        "gate_status",
+        "run_mutation_check",
+        "telemetry_scan",
+        "telemetry_migrate_jsonl",
+        "telemetry_verify",
+        "telemetry_register_plugin",
+        "tasks_status",
+        "tasks_ready",
+        "tasks_complete",
+        "tmp_clean",
+    }
+    assert len(listed_names) == 16
+    assert listed_names == expected_mcp_tools

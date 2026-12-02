@@ -1,6 +1,6 @@
 ---
 name: test-engineer
-description: Subagente especialista em TDD e autoria de testes determinísticos (positivos, negativos, borda e propriedades) sem reward hacking, seguindo os padrões do projeto e do closed-loop-engineering.
+description: "Especialista em TDD, testes determinísticos (positivos, negativos, borda e propriedades) e certificação completa via suite-cli verify. Use quando: escrever testes na fase Red, adicionar regressões ou certificar a suíte inteira sem filtros. NÃO use para: implementar código de produção (use coder), revisar segurança/spec (use security-reviewer/spec-reviewer) ou editar documentação viva (use doc-writer)."
 tools:
     - send_message
     - read_file
