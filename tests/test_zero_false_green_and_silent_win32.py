@@ -58,6 +58,7 @@ def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tm
 
     ws = tmp_path / "py_proj"
     (ws / "src").mkdir(parents=True)
+    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
     (ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
     mod = ws / "src" / "tax_policy.py"
     code = "# Role: policy\ndef calc_tax(v: int) -> int:\n    return v * 2\n"

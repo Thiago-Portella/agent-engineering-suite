@@ -19,7 +19,7 @@ def test_prompt_budget_across_all_agents_skills_and_rules() -> None:
     skill_files = sorted((ROOT / "skills").glob("*/SKILL.md"))
 
     assert len(agent_files) == 11
-    assert len(skill_files) == 14
+    assert len(skill_files) == 15
 
     for path in agent_files:
         prompt_files[path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8")
@@ -28,12 +28,7 @@ def test_prompt_budget_across_all_agents_skills_and_rules() -> None:
 
     report = audit_prompt_budget(
         prompt_files,
-        max_lines_map={
-            "agents": 80,
-            "agents/orchestrator.md": 120,
-            "skills": 120,
-            "rules": 85,
-        },
+        max_lines_map={"agents": 80, "agents/orchestrator.md": 120, "skills": 120, "rules": 85},
     )
     assert report["ok"] is True, f"Violações de orçamento de prompts: {report['violations']}"
     assert report["violations"] == []
@@ -49,42 +44,23 @@ def test_no_ghost_research_subagent_references_in_prompts() -> None:
         ROOT / "rules" / "AGENTS.md",
         *sorted((ROOT / "skills").glob("*/SKILL.md")),
     ]
-    assert len(checked_paths) == 26
-    offenders: list[str] = []
-    for path in checked_paths:
-        content = path.read_text(encoding="utf-8")
-        if "`research`" in content:
-            offenders.append(path.relative_to(ROOT).as_posix())
-    assert offenders == [], (
-        f"Referência ao subagente fantasma `research` encontrada em: {offenders}"
-    )
+    assert len(checked_paths) == 27
+    offenders = [p.relative_to(ROOT).as_posix() for p in checked_paths if "`research`" in p.read_text(encoding="utf-8")]
+    assert offenders == [], f"Referência ao subagente fantasma `research` encontrada em: {offenders}"
 
 
 def test_orchestrator_behavioral_contract() -> None:
     raw = _read("agents/orchestrator.md")
     frontmatter, body = raw.split("---", 2)[1:3]
-    declared_tools = {
-        ln.strip()[2:].strip()
-        for ln in frontmatter.splitlines()
-        if ln.strip().startswith("- ")
-    }
+    declared_tools = {ln.strip()[2:].strip() for ln in frontmatter.splitlines() if ln.strip().startswith("- ")}
     assert "inheritMcp: false" in frontmatter
     assert not ({"write_file", "edit_file", "run_command"} & declared_tools)
 
     for token in (
-        "5 Movimentos",
-        "task-manager",
-        "doc-writer",
-        "parallel-execution",
-        "record_review_verdict",
-        "security-reviewer",
-        "spec-reviewer",
-        "define_subagent",
-        "EnableMCPTools",
-        "context-scout",
-        "debugger",
-        "ERRADO:",
-        "CERTO:",
+        "5 Movimentos", "task-manager", "doc-writer", "parallel-execution",
+        "record_review_verdict", "security-reviewer", "spec-reviewer",
+        "define_subagent", "EnableMCPTools", "context-scout", "debugger",
+        "ERRADO:", "CERTO:", "Approach", "session", "smart-commit-worktrees",
     ):
         assert token in body, f"Contrato do orchestrator sem token obrigatório: {token}"
 
@@ -95,6 +71,8 @@ def test_orchestrator_behavioral_contract() -> None:
     assert ("update" in body_lower or "tmp clean" in body_lower) and ("coder" in body and "test-engineer" in body)
     assert "tmp clean" in body
     assert "`research`" not in body
+    assert ("context-manager" in body and "silencios" in body_lower) or ("mvi" in body_lower and "automátic" in body_lower)
+    assert "git push" in body_lower and ("pergunte" in body_lower or "confirma" in body_lower or "aprova" in body_lower)
 
 
 def test_subagent_boundaries_and_non_overlapping_responsibilities() -> None:
@@ -137,13 +115,7 @@ def test_doc_writer_behavioral_contract() -> None:
     raw = _read("agents/doc-writer.md")
     frontmatter, body = raw.split("---", 2)[1:3]
     assert "name: doc-writer" in frontmatter
-    for token in (
-        "Mermaid",
-        "lista numerada",
-        "Onde vive",
-        "**Decided**",
-        "link Markdown",
-    ):
+    for token in ("Mermaid", "lista numerada", "Onde vive", "**Decided**", "link Markdown"):
         assert token in body, f"Contrato do doc-writer sem token obrigatório: {token}"
 
 
@@ -154,6 +126,9 @@ def test_context_manager_and_setup_skill_contract() -> None:
         for token in ("init", "harvest", "compress", "decisions-log.md", "living-notes.md", "200"):
             assert token in content, f"{name} deve conter '{token}'"
         assert "< 200" in content or "200` linhas" in content or "200 linhas" in content
+    assert len(agent_txt.splitlines()) <= 80
+    for token in ("project-intelligence.md", "Codebase References", "<!-- Context:"):
+        assert token in agent_txt, f"context-manager.md deve conter '{token}'"
 
 
 def test_external_scout_and_research_skill_contract() -> None:
@@ -167,15 +142,7 @@ def test_external_scout_and_research_skill_contract() -> None:
 
 def test_parallel_execution_skill_contract() -> None:
     skill_txt = _read("skills/parallel-execution/SKILL.md")
-    for token in (
-        "tasks ready",
-        'Workspace="share"',
-        "disjuntos",
-        "Barreira de Sincronização",
-        "tasks complete",
-        "Certificação Unificada",
-        "suite-cli verify",
-    ):
+    for token in ("tasks ready", 'Workspace="share"', "disjuntos", "Barreira de Sincronização", "tasks complete", "Certificação Unificada", "suite-cli verify"):
         assert token in skill_txt, f"parallel-execution/SKILL.md deve conter '{token}'"
 
 
@@ -183,11 +150,7 @@ def test_reviewers_readonly_and_verdict_contract() -> None:
     for role_name in ("spec-reviewer", "security-reviewer"):
         raw = _read(f"agents/{role_name}.md")
         frontmatter, body = raw.split("---", 2)[1:3]
-        declared_tools = {
-            ln.strip()[2:].strip()
-            for ln in frontmatter.splitlines()
-            if ln.strip().startswith("- ")
-        }
+        declared_tools = {ln.strip()[2:].strip() for ln in frontmatter.splitlines() if ln.strip().startswith("- ")}
         assert not ({"write_file", "edit_file"} & declared_tools)
         assert "inheritMcp: true" in frontmatter
         assert "Somente-Leitura" in body or "somente-leitura" in body
@@ -230,8 +193,24 @@ def test_oac_v2_prompt_patterns_subagent_boundaries_and_templates() -> None:
     assert "Red Flags" in orch_raw
 
     scout_raw = _read("agents/context-scout.md")
+    assert len(scout_raw.splitlines()) <= 80
     assert "ExternalScout Recommendation" in scout_raw
+    assert "Pattern Matrix" in scout_raw
 
     tm_raw = _read("agents/task-manager.md")
     for token in ("Missing Information", "Suggested Prompt", "suggested_agent", "agent_id", "lines"):
         assert token in tm_raw, f"task-manager.md deve conter '{token}'"
+
+
+def test_smart_commit_worktrees_skill_contract() -> None:
+    skill_path = ROOT / "skills" / "smart-commit-worktrees" / "SKILL.md"
+    assert skill_path.is_file()
+    raw = skill_path.read_text(encoding="utf-8")
+    assert len(raw.splitlines()) <= 120
+    frontmatter, body = raw.split("---", 2)[1:3]
+    assert "name: smart-commit-worktrees" in frontmatter
+    assert "description:" in frontmatter
+    for token in ("Conventional Commit", "git worktree", "verify", "git push"):
+        assert token in body, f"smart-commit-worktrees/SKILL.md deve conter '{token}'"
+    body_lower = body.lower()
+    assert "automátic" in body_lower and ("confirma" in body_lower or "pergunte" in body_lower or "aprova" in body_lower)

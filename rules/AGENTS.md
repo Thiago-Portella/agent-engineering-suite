@@ -31,8 +31,8 @@ Em tarefas não-triviais (nova feature, mudança de contrato, arquitetura ou `>=
 
 | Necessidade | Subagente / Skill | Quando Acionar |
 | :--- | :--- | :--- |
-| **Contexto MVI e exploração sem MVI** | `context-scout` (`context-discovery`) | Descoberta MVI (`.oac.json` / `.agents/context/navigation.md`) e exploração read-only focada de código/causa raiz sem MVI |
-| **Manutenção MVI** | `context-manager` (`context-setup`) | `init` (extração inicial), `harvest` (`decisions-log.md`/`living-notes.md`) ou `compress` (`< 200` linhas) |
+| **Contexto MVI e exploração sem MVI** | `context-scout` (`context-discovery`) | Descoberta MVI (`.oac.json` / `.agents/context/navigation.md`), Pattern Matrix e exploração read-only focada de código/causa raiz sem MVI |
+| **Manutenção MVI** | `context-manager` (`context-setup`) | `init` (bootstrap silencioso), `harvest` (`project-intelligence.md`/`decisions-log.md`/`living-notes.md`) ou `compress` (`< 200` linhas) |
 | **Docs de APIs externas** | `external-scout` (`external-research`) | Antes de codar contra libs externas (Context7 MCP opcional → `search_web`, cache 7 dias em `.tmp/external-context/`) |
 | **Quebra em subtarefas e fila** | `task-manager` (`task-breakdown`) | Entregas `>= 4` arquivos com DAG em `.tmp/tasks/`, Lotes de Confiança (`2 → 1 → 1 → 3 → 4 → 9`) e `tasks ready`/`tasks complete` |
 | **Ondas paralelas** | Skill `parallel-execution` | Lotes `tasks ready` (via `task-manager`) com arquivos disjuntos, múltiplos `coder`s simultâneos e barreira por onda |
@@ -43,12 +43,13 @@ Em tarefas não-triviais (nova feature, mudança de contrato, arquitetura ou `>=
 | **Auditoria de Segurança** | `security-reviewer` (`security-review`) | Revisão read-only com `record_review_verdict` em mudanças não-triviais |
 | **Auditoria de Spec Limpa** | `spec-reviewer` | Revisão adversarial read-only com `record_review_verdict` em mudanças não-triviais |
 | **Telemetria MCP** | `telemetry-reviewer` (`mcp-telemetry-architect`) | Migração `.jsonl`/monolitos ou servidores MCP SQLite WAL (5 tabelas) |
+| **Commit pós-certificação & Worktrees** | Skill `smart-commit-worktrees` | Conventional Commit automático via `coder` após `verify` + `APPROVED`, confirmação humana só antes de `git push`, `git worktree` sob conflito |
 | **Atualizar suíte** | Skill `update-plugin` (`/update-plugin`) | Atualização sob demanda via Git + `$PLUGIN_DATA/.venv` (sob `orchestrator`, delegada a `coder` ou `test-engineer`) |
 
 ## 6. Protocolo de Coordenação Multi-Agente (`[PRESENCE-MESH]`)
 - Apenas sessões de topo independentes atuam como pares coordenados; subagentes herdam `root_session_id` e `agent_role` do pai.
 - Ao receber alerta `[PRESENCE-MESH]` com `PENDENTE — OBRIGATÓRIO CONTATAR` no mesmo workspace, envie `send_message` identificando seu ID, tarefa e arquivos antes da primeira escrita; se outro chat de topo editou recentemente o mesmo arquivo, alinhe citando o nome do arquivo antes de editá-lo.
 
-## 7. Ferramentas Utilitárias da Suíte (16 MCP Nativas + CLI Espelho)
-- **Via MCP (`agent-engineering-suite`):** `suite_status`, `suite_update`, `presence_status`, `check_code_gates`, `verify_full_suite`, `record_review_verdict`, `gate_status`, `run_mutation_check`, `tasks_status`, `tasks_ready`, `tasks_complete`, `tmp_clean`, `telemetry_scan`, `telemetry_migrate_jsonl`, `telemetry_verify`, `telemetry_register_plugin`.
-- **Via CLI Espelho (`bin/suite-cli` / `bin\suite-cli.cmd` para `inheritMcp: false` e terminal):** `status`, `update --now`, `presence status`, `check-gates`, `verify`, `review-verdict`, `gate-status`, `mutation-check`, `tasks status|ready|complete`, `tmp clean`, `telemetry scan|migrate-jsonl|verify|register-plugin`.
+## 7. Ferramentas Utilitárias da Suíte (18 MCP Nativas + CLI Espelho)
+- **Via MCP (`agent-engineering-suite`):** `suite_status`, `suite_update`, `presence_status`, `check_code_gates`, `verify_full_suite`, `record_review_verdict`, `gate_status`, `run_mutation_check`, `tasks_status`, `tasks_ready`, `tasks_complete`, `tmp_clean`, `workspace_doctor`, `session_bundle`, `telemetry_scan`, `telemetry_migrate_jsonl`, `telemetry_verify`, `telemetry_register_plugin`.
+- **Via CLI Espelho (`bin/suite-cli` / `bin\suite-cli.cmd` para `inheritMcp: false` e terminal):** `status`, `update --now`, `presence status`, `check-gates`, `verify`, `review-verdict`, `gate-status`, `mutation-check`, `tasks status|ready|complete`, `tmp clean`, `doctor`, `session init|update|close`, `telemetry scan|migrate-jsonl|verify|register-plugin`.

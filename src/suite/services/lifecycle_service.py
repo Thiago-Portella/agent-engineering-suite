@@ -11,6 +11,7 @@ from suite.services.verification_service import (
     process_post_tool_gate,
     process_pre_tool_gate,
 )
+from suite.services.workspace_doctor_service import build_session_start_workspace_hint
 
 
 def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -20,7 +21,12 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
 
     if ev == "session-start":
         on_session_start_background_maintenance()
-        return presence.on_session_or_invocation(payload, "session-start")
+        res = presence.on_session_or_invocation(payload, "session-start")
+        hint = build_session_start_workspace_hint(payload.get("workspacePaths") or [])
+        if hint:
+            existing_msg = str(res.get("systemMessage", ""))
+            res["systemMessage"] = f"{existing_msg}\n{hint}" if existing_msg else hint
+        return res
 
     if ev == "pre-invocation":
         on_pre_invocation_gate(payload)

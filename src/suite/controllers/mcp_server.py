@@ -32,6 +32,7 @@ from suite.services.telemetry_service import (
     telemetry_verify,
 )
 from suite.services.verification_service import check_file_gates
+from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
 def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -84,6 +85,22 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             external_days=int(args.get("external_days", 7)),
             task_days=int(args.get("task_days", 30)),
             dry_run=bool(args.get("dry_run", False)),
+            session_days=int(args.get("session_days", 7)),
+        )
+    if name == "workspace_doctor":
+        return workspace_doctor(str(args.get("workspace", ".")))
+    if name == "session_bundle":
+        return session_bundle(
+            str(args.get("workspace", ".")),
+            str(args["action"]),
+            str(args["session_id"]),
+            goal=str(args.get("goal", "")),
+            mode=str(args.get("mode", "light")),
+            phase=args.get("phase"),
+            files=args.get("files"),
+            note=args.get("note"),
+            status=args.get("status"),
+            summary=args.get("summary"),
         )
     raise ValueError(f"Ferramenta desconhecida: {name}")
 

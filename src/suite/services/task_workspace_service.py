@@ -10,7 +10,9 @@ from suite.adapters.tmp_workspace_adapter import (
     read_feature_workspace,
     remove_tmp_entries,
 )
+from suite.adapters.workspace_session_adapter import collect_session_entries
 from suite.policies.markdown_link_policy import find_broken_markdown_links
+from suite.policies.session_bundle_policy import plan_session_cleanup
 from suite.policies.task_graph_policy import evaluate_task_graph, plan_tmp_cleanup, select_ready_batch
 from suite.policies.task_schema_policy import validate_subtasks_schema_v2
 
@@ -90,26 +92,33 @@ def tmp_clean(
     external_days: int = 7,
     task_days: int = 30,
     dry_run: bool = False,
+    session_days: int = 7,
 ) -> dict[str, Any]:
-    """Avalia e opcionalmente remove artefatos expirados em .tmp/, protegendo tarefas ativas."""
+    """Avalia e opcionalmente remove artefatos expirados em .tmp/, protegendo tarefas e sessões ativas."""
     entries, now_ts = collect_tmp_entries(workspace)
     plan = plan_tmp_cleanup(entries, now_ts=now_ts, external_days=external_days, task_days=task_days)
-    planned_paths = [item["path"] for item in plan["remove"]]
+    session_entries, sess_now_ts = collect_session_entries(workspace)
+    sess_plan = plan_session_cleanup(session_entries, now_ts=sess_now_ts, session_days=session_days)
+    planned_remove = plan["remove"] + sess_plan["remove"]
+    planned_keep = plan["keep"] + sess_plan["keep"]
+    planned_paths = [item["path"] for item in planned_remove]
 
     if dry_run:
         removed_paths = planned_paths
     else:
         removed_paths = remove_tmp_entries(workspace, planned_paths)
 
+    removed_set = set(removed_paths)
     return {
         "ok": True,
         "dry_run": bool(dry_run),
         "external_days": external_days,
         "task_days": task_days,
-        "removed": plan["remove"] if dry_run else [item for item in plan["remove"] if item["path"] in set(removed_paths)],
-        "kept": plan["keep"],
+        "session_days": session_days,
+        "removed": planned_remove if dry_run else [item for item in planned_remove if item["path"] in removed_set],
+        "kept": planned_keep,
         "removed_count": len(removed_paths),
-        "kept_count": len(plan["keep"]),
+        "kept_count": len(planned_keep),
     }
 
 

@@ -155,15 +155,44 @@ TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tmp_clean",
-        "description": "Avalia e remove artefatos expirados em .tmp/, protegendo tarefas ativas ou em andamento.",
+        "description": "Avalia e remove artefatos expirados em .tmp/, protegendo tarefas e sessões ativas.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace": {"type": "string", "default": "."},
                 "external_days": {"type": "integer", "default": 7},
                 "task_days": {"type": "integer", "default": 30},
+                "session_days": {"type": "integer", "default": 7},
                 "dry_run": {"type": "boolean", "default": False},
             },
+        },
+    },
+    {
+        "name": "workspace_doctor",
+        "description": "Executa diagnóstico completo do workspace: contexto MVI, runtime/.venv, SQLite e higiene de .tmp/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace": {"type": "string", "default": "."}},
+        },
+    },
+    {
+        "name": "session_bundle",
+        "description": "Gerencia ciclo de vida (init, update, close) de session bundles em .tmp/sessions/<id>/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "action": {"type": "string", "enum": ["init", "update", "close"]},
+                "session_id": {"type": "string"},
+                "goal": {"type": "string", "default": ""},
+                "mode": {"type": "string", "enum": ["light", "full"], "default": "light"},
+                "phase": {"type": "string"},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "note": {"type": "string"},
+                "status": {"type": "string", "enum": ["completed", "aborted"]},
+                "summary": {"type": "string"},
+            },
+            "required": ["action", "session_id"],
         },
     },
 )

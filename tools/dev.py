@@ -1,17 +1,7 @@
 # Role: controller
-"""
-Instrumento de voo único do repositório agent-engineering-suite.
-Executa doctor e check (Role: nas 5 primeiras linhas, fronteiras arquiteturais,
-<= 250 linhas, paridade Spec/Arquitetura, rigor de testes e pytest com cache fora do repo).
-"""
+"""Instrumento de voo único do repositório agent-engineering-suite (doctor e check)."""
 
-import argparse
-import os
-import re
-import sqlite3
-import sys
-import tempfile
-import time
+import argparse, json, os, re, sqlite3, sys, tempfile, time
 from contextlib import closing
 from pathlib import Path
 
@@ -22,6 +12,9 @@ if str(SRC_DIR) not in sys.path:
 
 from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.silent_subprocess_adapter import run_silent
+from suite.adapters.workspace_session_adapter import collect_mvi_workspace
+from suite.policies.context_mvi_policy import audit_plugin_catalog_sync, validate_mvi_context
+from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.mutation_policy import audit_test_suite_rigor
 from suite.policies.python_ast_guard import validate_python_ast_guard
 from suite.policies.test_speed_policy import audit_test_speed_antipatterns, evaluate_pytest_durations_output
@@ -143,6 +136,15 @@ def check_manual_and_rigor() -> list[str]:
     link_report = audit_markdown_links(str(ROOT))
     for item in link_report["broken_links"]:
         errors.append(f"Link Markdown quebrado em {item['file']}:{item['line']} -> {item['target']}")
+    agents = {p.stem for p in (ROOT / "agents").glob("*.md")} if (ROOT / "agents").is_dir() else set()
+    skills = {p.name for p in (ROOT / "skills").iterdir() if p.is_dir()} if (ROOT / "skills").is_dir() else set()
+    orch_txt = (ROOT / "agents" / "orchestrator.md").read_text(encoding="utf-8") if (ROOT / "agents" / "orchestrator.md").is_file() else ""
+    manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8")) if (ROOT / "plugin.json").is_file() else {}
+    readme_txt = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
+    errors.extend(audit_plugin_catalog_sync(agents, skills, rtext, orch_txt, manifest, readme_txt, tool_count=len(TOOLS_CATALOG))["violations"])
+    mvi_present, mvi_files, existing_paths = collect_mvi_workspace(str(ROOT))
+    if mvi_present:
+        errors.extend(v["message"] for v in validate_mvi_context(mvi_files, existing_paths)["violations"])
     return errors
 
 
@@ -174,12 +176,8 @@ def run_all_tests() -> int:
     env = dict(os.environ)
     env.update({"HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
     t0 = time.time()
-    proc = run_silent(
-        [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"],
-        cwd=run_tmp,
-        env=env,
-        timeout=300.0,
-    )
+    cmd = [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"]
+    proc = run_silent(cmd, cwd=run_tmp, env=env, timeout=300.0)
     elapsed = time.time() - t0
     if proc.stdout:
         print(proc.stdout, end="")
@@ -187,9 +185,7 @@ def run_all_tests() -> int:
         print(proc.stderr, file=sys.stderr, end="")
     if proc.returncode != 0:
         return proc.returncode
-    speed_errs = evaluate_pytest_durations_output(
-        proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=25.0, elapsed_sec=elapsed
-    )
+    speed_errs = evaluate_pytest_durations_output(proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=25.0, elapsed_sec=elapsed)
     for serr in speed_errs:
         print(serr)
     return 1 if speed_errs else 0
@@ -216,13 +212,7 @@ def cmd_doctor() -> int:
 def cmd_check() -> int:
     if cmd_doctor() != 0:
         return 1
-    errors = (
-        check_roles()
-        + check_line_limits()
-        + check_forbidden_filenames()
-        + check_architecture_map()
-        + check_manual_and_rigor()
-    )
+    errors = check_roles() + check_line_limits() + check_forbidden_filenames() + check_architecture_map() + check_manual_and_rigor()
     if errors:
         for err in errors:
             print(f"[CHECK FAIL] {err}")

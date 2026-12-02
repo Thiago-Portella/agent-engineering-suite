@@ -32,6 +32,7 @@ from suite.services.telemetry_service import (
     telemetry_verify,
 )
 from suite.services.verification_service import check_file_gates
+from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
 def _emit(data: dict[str, Any]) -> None:
@@ -118,7 +119,28 @@ def _build_parser() -> argparse.ArgumentParser:
     p_tclean.add_argument("--workspace", default=".")
     p_tclean.add_argument("--external-days", type=int, default=7)
     p_tclean.add_argument("--task-days", type=int, default=30)
+    p_tclean.add_argument("--session-days", type=int, default=7)
     p_tclean.add_argument("--dry-run", action="store_true")
+
+    p_doc = sub.add_parser("doctor", help="Diagnóstico unificado do workspace (MVI, runtime, SQLite e .tmp/)")
+    p_doc.add_argument("--workspace", default=".")
+
+    p_sess = sub.add_parser("session", help="Gerenciamento de session bundles em .tmp/sessions/")
+    sess_sub = p_sess.add_subparsers(dest="sess_cmd", required=True)
+    for scmd in ("init", "update", "close"):
+        sp = sess_sub.add_parser(scmd)
+        sp.add_argument("--workspace", default=".")
+        sp.add_argument("--session-id", required=True)
+        if scmd == "init":
+            sp.add_argument("--goal", default="")
+            sp.add_argument("--mode", choices=["light", "full"], default="light")
+        elif scmd == "update":
+            sp.add_argument("--phase", default=None)
+            sp.add_argument("--files", nargs="*", default=None)
+            sp.add_argument("--note", default=None)
+        else:
+            sp.add_argument("--status", choices=["completed", "aborted"], default="completed")
+            sp.add_argument("--summary", default="")
     return parser
 
 
@@ -178,7 +200,28 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.get("ok") else 1
     if args.cmd == "tmp":
         try:
-            res = tmp_clean(args.workspace, external_days=args.external_days, task_days=args.task_days, dry_run=args.dry_run)
+            res = tmp_clean(args.workspace, external_days=args.external_days, task_days=args.task_days, dry_run=args.dry_run, session_days=args.session_days)
+        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "doctor":
+        try:
+            res = workspace_doctor(args.workspace)
+        except (ValueError, OSError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        _emit(res)
+        return 0 if res.get("ok") else 1
+    if args.cmd == "session":
+        try:
+            res = session_bundle(
+                args.workspace, args.sess_cmd, args.session_id, goal=getattr(args, "goal", ""),
+                mode=getattr(args, "mode", "light"), phase=getattr(args, "phase", None),
+                files=getattr(args, "files", None), note=getattr(args, "note", None),
+                status=getattr(args, "status", None), summary=getattr(args, "summary", None),
+            )
         except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
             _emit({"ok": False, "error": str(exc)})
             return 1

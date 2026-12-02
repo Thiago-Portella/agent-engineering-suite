@@ -97,7 +97,7 @@ def test_scenario_1_and_3_presence_mesh_blocks_unaligned_peer_and_keeps_repo_cle
     from suite.services.lifecycle_service import dispatch_hook_event
 
     ws = tmp_path / "ws_mesh"
-    ws.mkdir()
+    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
 
     start_a = dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Refatorar"})
     assert start_a == {}

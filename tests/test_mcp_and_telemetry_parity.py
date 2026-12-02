@@ -162,6 +162,8 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
         "tasks_ready",
         "tasks_complete",
         "tmp_clean",
+        "workspace_doctor",
+        "session_bundle",
     }
-    assert len(listed_names) == 16
+    assert len(listed_names) == 18
     assert listed_names == expected_mcp_tools

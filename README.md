@@ -3,8 +3,8 @@
 Suíte generalista unificada e multiplataforma (Windows, Linux e macOS) para engenharia assistida por agentes no Antigravity, consolidando em um único pacote versionado:
 
 - **Engenharia em Loop Fechado:** Os 5 Movimentos antes do código, decisões congeladas (`**Decided**`), vocabulário estrito de papéis de módulo (`Role:`), limite de 250 linhas para arquivos novos, `docs/ARCHITECTURE.md` acessível e instrumento de voo único (`tools/dev.py check`, incluindo validador automático de links Markdown).
-- **Contexto Modular MVI, Pesquisa Externa & Orquestração:** Extração, evolução (`harvest` para `decisions-log.md` e `living-notes.md`) e compactação (`compress` `< 200` linhas) via `context-manager`, pesquisa de documentação externa via `external-scout` (com suporte opcional a Context7 e fallback `search_web` em cache 7 dias), além de **11 agentes especialistas** (incluindo `doc-writer`) e **14 skills** (incluindo `parallel-execution` e `update-plugin`).
-- **Execução Paralela em Ondas & Gestão `.tmp/`:** Descoberta determinística de ondas prontas com disjunção estrita de arquivos via DAG `depends_on` (`tasks_status`, `tasks_ready`, `tasks_complete`) e limpeza segura de artefatos temporários (`tmp_clean`) protegendo tarefas `active`/`in_progress`.
+- **Contexto Modular MVI, Pesquisa Externa & Orquestração:** Bootstrap silencioso do núcleo *Project Intelligence* (`navigation.md`, `project-intelligence.md`, `decisions-log.md`, `living-notes.md`), evolução (`harvest`) e compactação (`compress` `< 200` linhas) via `context-manager`, modo *Pattern Matrix* no `context-scout`, pesquisa externa via `external-scout` (Context7 opcional + fallback `search_web` em cache 7 dias), além de **11 agentes especialistas** (incluindo `doc-writer`) e **15 skills** (incluindo `parallel-execution`, `update-plugin` e `smart-commit-worktrees`).
+- **Execução Paralela em Ondas, Trilha de Sessões & Diagnóstico:** Descoberta determinística de ondas prontas com disjunção estrita de arquivos via DAG `depends_on` (`tasks_status`, `tasks_ready`, `tasks_complete`), diagnóstico integrado do workspace (`workspace_doctor`), trilha auditável universal de sessões (`session_bundle` em `.tmp/sessions/`), limpeza segura de artefatos temporários (`tmp_clean`) protegendo tarefas e sessões `active` e fechamento com Conventional Commit pós-certificação (`smart-commit-worktrees`).
 - **Coordenação Multi-Agente (`[PRESENCE-MESH]`):** Prevenção determinística de colisão de arquivos entre sessões paralelas de topo em SQLite WAL.
 - **Zero-Bug Gates Multi-Stack (Zero Falso-Verde):** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), validação pós-execução via `PostToolUse` sem válvula de escape, mutação AST incremental automática em políticas puras e acoplamento criptográfico SHA-256 exigindo revisão independente (`spec-reviewer` + `security-reviewer`) em mudanças não-triviais.
 - **Arquiteto de Telemetria MCP:** Radiografia automática, migração `.jsonl` -> SQLite WAL (5 tabelas + 4 índices) e revisão supervisionada por Duplo Gatilho.
@@ -39,10 +39,10 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 ### 11 Agents (`agents/`)
 `orchestrator`, `coder`, `test-engineer`, `doc-writer`, `context-scout`, `context-manager`, `external-scout`, `task-manager`, `security-reviewer`, `spec-reviewer`, `telemetry-reviewer`.
 
-### 14 Skills (`skills/`)
-`closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `parallel-execution`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`.
+### 15 Skills (`skills/`)
+`closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `parallel-execution`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`, `smart-commit-worktrees`.
 
-### 16 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
+### 18 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
 - `suite_status` / `bin/suite-cli status`
 - `suite_update` / `bin/suite-cli update --now`
 - `presence_status` / `bin/suite-cli presence status --workspace .`
@@ -55,7 +55,9 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 - `tasks_status` / `bin/suite-cli tasks status --workspace . --feature <slug>`
 - `tasks_ready` / `bin/suite-cli tasks ready --workspace . --feature <slug> --max-parallel 4`
 - `tasks_complete` / `bin/suite-cli tasks complete --workspace . --feature <slug> --subtask <id> --summary "..."`
-- `tmp_clean` / `bin/suite-cli tmp clean --workspace . [--external-days 7] [--task-days 30] [--dry-run]`
+- `tmp_clean` / `bin/suite-cli tmp clean --workspace . [--external-days 7] [--task-days 30] [--session-days 7] [--dry-run]`
+- `workspace_doctor` / `bin/suite-cli doctor --workspace .`
+- `session_bundle` / `bin/suite-cli session init|update|close --workspace . --session-id <id>`
 
 ---
 

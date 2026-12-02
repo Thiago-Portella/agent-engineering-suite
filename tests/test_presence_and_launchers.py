@@ -21,6 +21,7 @@ def test_scenario_1_real_hook_launcher_keeps_plugin_root_git_clean(tmp_path: Pat
 
     pdata = tmp_path / "ext_pdata"
     ws = fast_git_repo
+    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
 
     launcher = ROOT_DIR / ("bin/run-hook.cmd" if os.name == "nt" else "bin/run-hook")
     env = dict(os.environ)
@@ -81,7 +82,7 @@ def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path:
 
 def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(tmp_path: Path) -> None:
     ws = tmp_path / "ws_peer"
-    ws.mkdir()
+    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
 
     # Chat A inicia e edita order_policy.py
     assert dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Order"}) == {}
