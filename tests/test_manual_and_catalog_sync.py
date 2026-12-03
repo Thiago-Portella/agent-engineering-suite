@@ -77,7 +77,7 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         "list_plugin_accounts",
     }
     readonly_agents = {"spec-reviewer", "security-reviewer", "context-scout"}
-    mcp_enabled_agents = {"spec-reviewer", "security-reviewer", "telemetry-reviewer", "external-scout"}
+    mcp_enabled_agents = {"orchestrator", "spec-reviewer", "security-reviewer", "telemetry-reviewer", "external-scout"}
 
     subagents_checked: set[str] = set()
     for ag_path in (ROOT / "agents").glob("*.md"):

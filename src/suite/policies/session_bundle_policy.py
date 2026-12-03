@@ -71,6 +71,7 @@ def build_session_manifest(
         "created_at": ts,
         "updated_at": ts,
         "files": [],
+        "subagents": [],
         "events": [{"at": ts, "type": "init", "phase": "init", "note": goal_text}],
         "summary": "",
     }
@@ -82,14 +83,16 @@ def apply_session_update(
     phase: str | None = None,
     files: list[str] | None = None,
     note: str | None = None,
+    subagents: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Atualiza fase, arquivos deduplicados e eventos sem mutar o manifesto original."""
+    """Atualiza fase, arquivos, subagentes deduplicados e eventos sem mutar o manifesto original."""
     current_status = str(manifest.get("status", "")).strip().lower()
     if current_status in CLOSED_SESSION_STATUSES:
         raise ValueError("Sessão já encerrada não pode ser atualizada.")
 
     updated: dict[str, Any] = dict(manifest)
     current_files = list(manifest.get("files", []))
+    current_subagents = list(manifest.get("subagents", []))
     events = [dict(item) if isinstance(item, dict) else item for item in manifest.get("events", [])]
 
     if files is not None:
@@ -97,6 +100,12 @@ def apply_session_update(
             safe_file = validate_artifact_path(raw_file)
             if safe_file not in current_files:
                 current_files.append(safe_file)
+
+    if subagents is not None:
+        for raw_sub in subagents:
+            clean_sub = str(raw_sub).strip()
+            if clean_sub and clean_sub not in current_subagents:
+                current_subagents.append(clean_sub)
 
     effective_phase = str(manifest.get("phase", "init"))
     if phase is not None and str(phase).strip():
@@ -110,6 +119,7 @@ def apply_session_update(
     events.append(event_entry)
 
     updated["files"] = current_files
+    updated["subagents"] = current_subagents
     updated["events"] = events
     updated["updated_at"] = ts
     return updated

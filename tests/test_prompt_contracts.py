@@ -53,8 +53,8 @@ def test_orchestrator_behavioral_contract() -> None:
     raw = _read("agents/orchestrator.md")
     frontmatter, body = raw.split("---", 2)[1:3]
     declared_tools = {ln.strip()[2:].strip() for ln in frontmatter.splitlines() if ln.strip().startswith("- ")}
-    assert "inheritMcp: false" in frontmatter
-    assert not ({"write_file", "edit_file", "run_command"} & declared_tools)
+    assert "inheritMcp: true" in frontmatter
+    assert not ({"write_file", "edit_file", "run_command", "call_mcp_tool"} & declared_tools)
 
     for token in (
         "5 Movimentos", "task-manager", "doc-writer", "parallel-execution",
@@ -73,6 +73,8 @@ def test_orchestrator_behavioral_contract() -> None:
     assert "`research`" not in body
     assert ("context-manager" in body and "silencios" in body_lower) or ("mvi" in body_lower and "automátic" in body_lower)
     assert "git push" in body_lower and ("pergunte" in body_lower or "confirma" in body_lower or "aprova" in body_lower)
+    assert "workspace_doctor" in body or "tasks_ready" in body
+    assert ".tmp/sessions/" in body and "hook" in body_lower
 
 
 def test_subagent_boundaries_and_non_overlapping_responsibilities() -> None:

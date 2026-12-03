@@ -116,6 +116,7 @@ def session_bundle(
     note: str | None = None,
     status: str | None = None,
     summary: str | None = None,
+    subagents: list[str] | None = None,
 ) -> dict[str, Any]:
     """Orquestra ciclo de vida (init, update, close) de session bundles em .tmp/sessions/<id>/."""
     cleaned_action = str(action).strip().lower()
@@ -136,6 +137,7 @@ def session_bundle(
             phase=phase,
             files=files,
             note=note,
+            subagents=subagents,
         )
     else:
         current = read_session_manifest(workspace, safe_id)
