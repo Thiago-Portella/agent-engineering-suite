@@ -1,6 +1,7 @@
 # Role: adapter
 """Adaptador SQLite WAL para flags efêmeros de sessão e detecção segura de workspace de projeto."""
 
+import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -91,11 +92,9 @@ class SessionRuntimeStateAdapter:
 
     def _ensure_schema(self) -> None:
         db_path = self.store.db_path
-        resolved = str(db_path.resolve(strict=False))
-        if db_path.is_file():
-            key = (resolved, db_path.stat().st_ctime_ns)
-            if key in _INITIALIZED_FLAG_DBS:
-                return
+        resolved = os.path.abspath(str(db_path))
+        if db_path.is_file() and (resolved, db_path.stat().st_ctime_ns) in _INITIALIZED_FLAG_DBS:
+            return
         with closing(self.store.connect()) as conn:
             conn.executescript(FLAGS_SCHEMA_SQL)
             existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(session_runtime_flags)").fetchall()}

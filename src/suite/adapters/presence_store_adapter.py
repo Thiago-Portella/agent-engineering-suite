@@ -14,7 +14,7 @@ from suite.policies.agent_gate_policy import normalize_agent_role
 ACTIVE_HEARTBEAT_TTL_SECONDS = 180.0
 IDLE_FILE_TTL_SECONDS = 1200.0
 SUBAGENT_GRACE_SECONDS = 120.0
-_INITIALIZED_DBS: set[tuple[str, int]] = set()
+_INITIALIZED_DBS: set[str | tuple[str, int]] = set()
 _GENERIC_ROLES = frozenset({"", "main", "subagent"})
 _CACHED_TEST_CONN: tuple[str, sqlite3.Connection] | None = None
 
@@ -59,13 +59,15 @@ class PresenceStoreAdapter:
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or presence_db_path()
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._ensure_schema()
+        self._db_key = os.path.abspath(str(self.db_path))
+        if self._db_key not in _INITIALIZED_DBS or not self.db_path.is_file():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._ensure_schema()
 
     def connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
         global _CACHED_TEST_CONN
         if os.environ.get("SUITE_DATA_DIR") and not init_wal:
-            key = str(self.db_path.resolve(strict=False))
+            key = self._db_key
             if _CACHED_TEST_CONN is not None and _CACHED_TEST_CONN[0] == key:
                 return _PooledConn(_CACHED_TEST_CONN[1])  # type: ignore[return-value] — proxy compatível com sqlite3.Connection
             _close_cached_test_conn()
@@ -86,7 +88,7 @@ class PresenceStoreAdapter:
         return conn
 
     def _ensure_schema(self) -> None:
-        resolved = str(self.db_path.resolve(strict=False))
+        resolved = self._db_key
         if self.db_path.is_file() and (resolved, self.db_path.stat().st_ctime_ns) in _INITIALIZED_DBS:
             return
         with closing(self.connect(init_wal=True)) as conn:
@@ -104,6 +106,7 @@ class PresenceStoreAdapter:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {spec}")
         if self.db_path.is_file():
             _INITIALIZED_DBS.add((resolved, self.db_path.stat().st_ctime_ns))
+            _INITIALIZED_DBS.add(resolved)
 
     def _find_root_from_spawn_or_tree(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float

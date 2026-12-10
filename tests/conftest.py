@@ -42,12 +42,12 @@ if str(SRC_DIR) not in sys.path:
 def template_git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Inicializa um único repositório Git modelo com commit base por sessão para clonagem em ~1ms."""
     base = tmp_path_factory.mktemp("git_template_repo")
-    subprocess.run(["git", "init", "-b", "main"], cwd=str(base), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=str(base), check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.name", "Tester"], cwd=str(base), check=True, capture_output=True)
+    subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(base), check=True, capture_output=True)
+    cfg = base / ".git" / "config"
+    cfg.write_text(cfg.read_text(encoding="utf-8") + "\n[user]\n\temail = t@example.com\n\tname = Tester\n", encoding="utf-8")
     (base / "README.md").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=str(base), check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "init"], cwd=str(base), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(base), check=True, capture_output=True)
     return base
 
 
@@ -66,19 +66,25 @@ def prepared_remote_pair(tmp_path_factory: pytest.TempPathFactory, template_git_
     """Prepara uma única vez na sessão (origin.git com v2, clone_no_v1) para fast-forward instantâneo."""
     base = tmp_path_factory.mktemp("git_remote_pair")
     bare = base / "origin.git"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
-    author_wc = base / "author_wc"
-    shutil.copytree(template_git_repo, author_wc)
-    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(author_wc), check=True, capture_output=True)
-    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(author_wc), check=True, capture_output=True)
+    shutil.copytree(template_git_repo / ".git", bare)
+    (bare / "config").write_text((bare / "config").read_text(encoding="utf-8").replace("bare = false", "bare = true"), encoding="utf-8")
 
     user_clone_tpl = base / "user_clone_v1"
-    shutil.copytree(author_wc, user_clone_tpl)
+    shutil.copytree(template_git_repo, user_clone_tpl)
+    cfg_path = user_clone_tpl / ".git" / "config"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8")
+        + f'\n[remote "origin"]\n\turl = {bare.as_posix()}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+        + '[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n',
+        encoding="utf-8",
+    )
 
+    author_wc = base / "author_wc"
+    shutil.copytree(user_clone_tpl, author_wc)
     (author_wc / "v.txt").write_text("v2\n", encoding="utf-8")
     subprocess.run(["git", "add", "v.txt"], cwd=str(author_wc), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "v2"], cwd=str(author_wc), check=True, capture_output=True)
-    subprocess.run(["git", "push"], cwd=str(author_wc), check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "main"], cwd=str(author_wc), check=True, capture_output=True)
     return bare, user_clone_tpl
 
 

@@ -199,45 +199,37 @@ def collect_session_entries(workspace: str) -> tuple[list[dict[str, Any]], float
     return entries, now_ts
 
 
+_INTEGRITY_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
 def check_presence_db_integrity() -> dict[str, Any]:
     """Executa PRAGMA integrity_check e foreign_key_check em presence_mesh.db sem falhar se ausente."""
     db_path = presence_db_path()
     if not db_path.is_file():
-        return {
-            "exists": False,
-            "ok": True,
-            "path": str(db_path),
-            "integrity": "not_initialized",
-            "foreign_key_errors": 0,
-            "error": "",
-        }
+        return {"exists": False, "ok": True, "path": str(db_path), "integrity": "not_initialized", "foreign_key_errors": 0, "error": ""}
+    st = db_path.stat()
+    wal = Path(f"{db_path}-wal")
+    wal_sig = wal.stat().st_mtime_ns if wal.is_file() else 0
+    cache_key = (str(db_path.resolve(strict=False)), st.st_mtime_ns ^ wal_sig, st.st_size)
+    if cache_key in _INTEGRITY_CACHE:
+        return dict(_INTEGRITY_CACHE[cache_key])
 
     conn: sqlite3.Connection | None = None
     try:
         ro_uri = f"{db_path.resolve().as_uri()}?mode=ro"
         conn = sqlite3.connect(ro_uri, uri=True, timeout=3.0)
-        integrity_rows = conn.execute("PRAGMA integrity_check;").fetchall()
-        integrity_values = [str(row[0]) for row in integrity_rows if row]
+        integrity_values = [str(row[0]) for row in conn.execute("PRAGMA integrity_check;").fetchall() if row]
         integrity_ok = len(integrity_values) == 1 and integrity_values[0].lower() == "ok"
-        fk_rows = conn.execute("PRAGMA foreign_key_check;").fetchall()
-        fk_errors = len(fk_rows)
-        return {
-            "exists": True,
-            "ok": integrity_ok and fk_errors == 0,
-            "path": str(db_path),
+        fk_errors = len(conn.execute("PRAGMA foreign_key_check;").fetchall())
+        res = {
+            "exists": True, "ok": integrity_ok and fk_errors == 0, "path": str(db_path),
             "integrity": integrity_values[0] if integrity_values else "empty",
-            "foreign_key_errors": fk_errors,
-            "error": "" if (integrity_ok and fk_errors == 0) else "integrity_or_foreign_key_failed",
+            "foreign_key_errors": fk_errors, "error": "" if (integrity_ok and fk_errors == 0) else "integrity_or_foreign_key_failed",
         }
+        _INTEGRITY_CACHE[cache_key] = res
+        return dict(res)
     except (sqlite3.Error, OSError) as exc:
-        return {
-            "exists": True,
-            "ok": False,
-            "path": str(db_path),
-            "integrity": f"error: {exc}",
-            "foreign_key_errors": -1,
-            "error": str(exc),
-        }
+        return {"exists": True, "ok": False, "path": str(db_path), "integrity": f"error: {exc}", "foreign_key_errors": -1, "error": str(exc)}
     finally:
         if conn is not None:
             conn.close()

@@ -52,6 +52,37 @@ def _git(cwd: Path, args: list[str], timeout: float = 20.0):
     return run_silent(["git", *args], cwd=cwd, env=env, timeout=timeout)
 
 
+def _read_short_head_fast(root: Path, data_dir: Path) -> str:
+    """Lê o SHA curto de HEAD diretamente de .git/HEAD sem spawn extra quando é ref solta."""
+    git_dir = root / ".git"
+    if not git_dir.is_dir():
+        return ""
+    try:
+        head_txt = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head_txt.startswith("ref: "):
+            ref_file = git_dir / head_txt[5:].strip()
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return sha[:7] if len(sha) >= 7 else ""
+        elif len(head_txt) >= 7:
+            return head_txt[:7]
+    except OSError as exc:
+        append_diagnostic_log("updater", f"Leitura rápida de HEAD indisponível: {exc}", data_dir)
+    return ""
+
+
+def _has_configured_remote_fast(root: Path, data_dir: Path) -> bool | None:
+    """Inspeciona .git/config rapidamente para detectar ausência de remote sem spawn extra."""
+    cfg = root / ".git" / "config"
+    if not cfg.is_file():
+        return None
+    try:
+        return '[remote "' in cfg.read_text(encoding="utf-8", errors="ignore")
+    except OSError as exc:
+        append_diagnostic_log("updater", f"Leitura rápida de .git/config indisponível: {exc}", data_dir)
+        return None
+
+
 def run_auto_update_sync(
     plugin_root: Path | None = None,
     data_dir: Path | None = None,
@@ -83,29 +114,24 @@ def run_auto_update_sync(
             append_diagnostic_log("updater", "Auto-update pulado: árvore Git local possui modificações.", base)
             return {"ok": True, "status": "dirty_worktree"}
 
-        remotes = _git(root, ["remote"], timeout=5.0)
-        if remotes.returncode != 0 or not remotes.stdout.strip():
+        has_remote = _has_configured_remote_fast(root, base)
+        if has_remote is False or (has_remote is None and not _git(root, ["remote"], timeout=5.0).stdout.strip()):
             state["last_status"] = "no_remote"
             save_updater_state(state, base)
             append_diagnostic_log("updater", "Auto-update pulado: nenhum remote Git configurado.", base)
             return {"ok": True, "status": "no_remote"}
 
-        old_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
-        fetch_res = _git(root, ["fetch", "--quiet", "--prune"], timeout=25.0)
-        if fetch_res.returncode != 0:
-            state["last_status"] = "fetch_failed"
-            save_updater_state(state, base)
-            append_diagnostic_log("updater", f"Falha silenciosa no git fetch: {fetch_res.stderr.strip()}", base)
-            return {"ok": False, "status": "fetch_failed"}
-
+        old_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
         pull_res = _git(root, ["pull", "--ff-only", "--quiet"], timeout=25.0)
         if pull_res.returncode != 0:
-            state["last_status"] = "pull_ff_failed"
+            err_low = pull_res.stderr.lower()
+            fail_st = "fetch_failed" if any(k in err_low for k in ("could not read", "unable to access", "not appear to be a git", "repository", "failed to connect")) else "pull_ff_failed"
+            state["last_status"] = fail_st
             save_updater_state(state, base)
-            append_diagnostic_log("updater", f"git pull --ff-only não aplicável: {pull_res.stderr.strip()}", base)
-            return {"ok": False, "status": "pull_ff_failed"}
+            append_diagnostic_log("updater", f"git pull --ff-only falhou ({fail_st}): {pull_res.stderr.strip()}", base)
+            return {"ok": False, "status": fail_st}
 
-        new_head = _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
+        new_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
         status = "updated" if old_head != new_head else "up_to_date"
         state.update({"last_status": status, "head": new_head})
         if status == "updated":

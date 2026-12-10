@@ -13,12 +13,22 @@ if str(_SRC_DIR) not in sys.path:
 from suite import PLUGIN_NAME
 
 
+_DEFAULT_PLUGIN_ROOT = Path(__file__).resolve().parents[3]
+_ROOT_CACHE: dict[str, Path] = {}
+_DATA_DIR_CACHE: dict[tuple[str, str, str], Path] = {}
+
+
 def resolve_plugin_root() -> Path:
     """Resolve o diretório raiz do plugin."""
     env_root = os.environ.get("PLUGIN_ROOT", "").strip()
-    if env_root:
-        return Path(env_root).expanduser().resolve()
-    return Path(__file__).resolve().parents[3]
+    if not env_root:
+        return _DEFAULT_PLUGIN_ROOT
+    cached = _ROOT_CACHE.get(env_root)
+    if cached is not None:
+        return cached
+    resolved = Path(env_root).expanduser().resolve()
+    _ROOT_CACHE[env_root] = resolved
+    return resolved
 
 
 def _is_inside_or_equal(candidate: Path, parent: Path) -> bool:
@@ -29,30 +39,39 @@ def _is_inside_or_equal(candidate: Path, parent: Path) -> bool:
 
 def resolve_plugin_data_dir() -> Path:
     """Resolve o diretório persistente externo para bancos, logs, estados e .venv."""
+    env_suite = os.environ.get("SUITE_DATA_DIR", "").strip()
+    env_pdata = os.environ.get("PLUGIN_DATA", "").strip()
+    env_root = os.environ.get("PLUGIN_ROOT", "").strip()
+    cache_key = (env_root, env_suite, env_pdata)
+    cached = _DATA_DIR_CACHE.get(cache_key)
+    if cached is not None and cached.is_dir():
+        return cached
     root = resolve_plugin_root()
-    for key in ("SUITE_DATA_DIR", "PLUGIN_DATA"):
-        raw = os.environ.get(key, "").strip()
+    for raw in (env_suite, env_pdata):
         if raw:
             cand = Path(raw).expanduser().resolve(strict=False)
             if not _is_inside_or_equal(cand, root):
                 cand.mkdir(parents=True, exist_ok=True)
+                _DATA_DIR_CACHE[cache_key] = cand
                 return cand
     home_gemini = Path.home() / ".gemini"
     agy_host_base = home_gemini / "antigravity" / "plugin_data"
     if agy_host_base.is_dir():
         target = (agy_host_base / PLUGIN_NAME).resolve()
         target.mkdir(parents=True, exist_ok=True)
+        _DATA_DIR_CACHE[cache_key] = target
         return target
     fallback = (home_gemini / "plugin-data" / PLUGIN_NAME).resolve()
     fallback.mkdir(parents=True, exist_ok=True)
+    _DATA_DIR_CACHE[cache_key] = fallback
     return fallback
 
 
 def presence_db_path(data_dir: Path | None = None) -> Path:
     """Caminho do banco SQLite WAL da malha de presença (rejeita overrides dentro do clone)."""
-    root = resolve_plugin_root()
     override = os.environ.get("PRESENCE_MESH_DB", "").strip()
     if override:
+        root = resolve_plugin_root()
         cand = Path(override).expanduser().resolve(strict=False)
         if not _is_inside_or_equal(cand, root):
             return cand

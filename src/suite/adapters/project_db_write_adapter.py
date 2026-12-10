@@ -33,10 +33,7 @@ def _utc_now() -> str:
 
 
 def _opt_id(value: str | None) -> str | None:
-    if value is None:
-        return None
-    cleaned = str(value).strip()
-    return cleaned or None
+    return (str(value).strip() or None) if value is not None else None
 
 
 def _serialize_json_list(raw: list[str] | str, field_name: str) -> str:
@@ -179,20 +176,22 @@ class ProjectDbWriteAdapter:
                 explicit = str(item["summary"]).strip()
             disk_entries.append((path, role, line_count, explicit))
             disk_paths.add(path)
+        changed = False
         with self._write_tx(workspace) as conn:
-            existing = {str(r["path"]): str(r["summary"]) for r in conn.execute("SELECT path, summary FROM modules;").fetchall()}
+            existing = {str(r["path"]): (str(r["role"]), str(r["summary"]), int(r["line_count"]), str(r["status"])) for r in conn.execute("SELECT path, role, summary, line_count, status FROM modules;").fetchall()}
             for path, role, line_count, explicit in disk_entries:
-                summary = explicit if (explicit is not None and explicit != "") else existing.get(path, "")
-                conn.execute(
-                    "INSERT INTO modules (path, role, summary, line_count, status, updated_at) VALUES (?, ?, ?, ?, 'active', ?) "
-                    "ON CONFLICT(path) DO UPDATE SET role=excluded.role, summary=excluded.summary, "
-                    "line_count=excluded.line_count, status='active', updated_at=excluded.updated_at;",
-                    (path, role, summary, line_count, now),
-                )
+                prev = existing.get(path)
+                summary = explicit if (explicit is not None and explicit != "") else (prev[1] if prev else "")
+                if prev == (role, summary, line_count, "active"):
+                    continue
+                changed = True
+                conn.execute("INSERT INTO modules (path, role, summary, line_count, status, updated_at) VALUES (?, ?, ?, ?, 'active', ?) ON CONFLICT(path) DO UPDATE SET role=excluded.role, summary=excluded.summary, line_count=excluded.line_count, status='active', updated_at=excluded.updated_at;", (path, role, summary, line_count, now))
             removed = sorted(set(existing.keys()) - disk_paths)
             for stale_path in removed:
+                changed = True
                 conn.execute("DELETE FROM modules WHERE path = ?;", (stale_path,))
-        return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": self._export(workspace)}
+        sql_path = self._export(workspace) if changed else str(self.core.project_sql_path(workspace))
+        return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": sql_path}
 
     def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium") -> dict[str, Any]:
         nid, knd = validate_non_empty(note_id, "note_id"), validate_enum(kind, VALID_NOTE_KINDS, "kind")

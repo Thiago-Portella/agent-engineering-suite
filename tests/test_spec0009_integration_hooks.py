@@ -42,11 +42,15 @@ def _write_verified_test(repo: Path, conv_id: str, rel_name: str = "test_sample.
 def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_stop(
     fast_git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import suite.services.review_certification_service as rcs
+    import suite.services.verification_service as vs
+
     monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: False)
-    ws_l = [str(fast_git_repo)]
+    git_mod_files: list[Path] = []
+    monkeypatch.setattr(vs, "inspect_git_modified_code_files", lambda _r: list(git_mod_files))
+    monkeypatch.setattr(rcs, "inspect_git_modified_code_files", lambda _r: list(git_mod_files))
+    ws_l, sessions_dir, adapter = [str(fast_git_repo)], fast_git_repo / ".tmp" / "sessions", SessionRuntimeStateAdapter()
     (fast_git_repo / ".agents" / "context").mkdir(parents=True)
-    sessions_dir = fast_git_repo / ".tmp" / "sessions"
-    adapter = SessionRuntimeStateAdapter()
 
     # SessionStart não cria .tmp/sessions/
     dispatch_hook_event("session-start", {"conversationId": "s1-root", "workspacePaths": ws_l, "lastUserInput": "Iniciar"})
@@ -95,6 +99,7 @@ def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_st
     assert dispatch_hook_event("pre-tool", {"conversationId": "s1-root", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "python -c pass"}}})["decision"] == "allow"
     t2 = fast_git_repo / "tests" / "test_two.py"
     t2.write_text("# Role: adapter\ndef test_two() -> None:\n    assert True is not False\n", encoding="utf-8")
+    git_mod_files.append(t2)
     dispatch_hook_event("post-tool", {"conversationId": "s1-root", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "python -c pass"}}})
     m2 = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert m2["subagents"] == ["context-scout"]

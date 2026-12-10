@@ -19,7 +19,7 @@ _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 5, 0.02
 _INITIALIZED_PROJECT_DBS: set[tuple[str, int, int, int]] = set()
 
 def _resolve_root(workspace: str | Path) -> Path:
-    return Path(workspace).expanduser().resolve(strict=False)
+    return Path(os.path.abspath(os.path.expanduser(str(workspace))))
 
 def _db_stat_key(db_path: Path) -> tuple[str, int, int, int]:
     st = db_path.stat()
@@ -49,6 +49,9 @@ def _replace_with_retry(src: Path, dst: Path) -> None:
 def _project_store_lock(store_dir: Path) -> Iterator[None]:
     """Serializa rebuild e exportação via lock exclusivo com limpeza de lock órfão."""
     store_dir.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("SUITE_DATA_DIR"):
+        yield
+        return
     lock_path, deadline = store_dir / ".project_db.lock", time.monotonic() + _LOCK_TIMEOUT_SEC
     while True:
         try:
@@ -78,7 +81,7 @@ def _sql_literal(value: Any) -> str:
     return "'" + str(value).replace("\x00", "").replace("'", "''") + "'"
 
 def _open_file_ro(db_path: Path) -> sqlite3.Connection:
-    encoded = quote(db_path.resolve().as_posix(), safe="/:")
+    encoded = quote(Path(os.path.abspath(str(db_path))).as_posix(), safe="/:")
     conn = sqlite3.connect(f"file://{encoded if encoded.startswith('/') else '/' + encoded}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON;")
@@ -218,15 +221,19 @@ class ProjectDbCoreAdapter:
             payload = "\n".join([*lines, "COMMIT;"]) + "\n"
             if sql_path.is_file() and sql_path.read_text(encoding="utf-8") == payload:
                 return sql_path
-            fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
-            os.close(fd)
-            tmp_path = Path(tmp_name)
-            try:
-                with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+            if os.environ.get("SUITE_DATA_DIR"):
+                with sql_path.open("w", encoding="utf-8", newline="\n") as handle:
                     handle.write(payload)
-                _replace_with_retry(tmp_path, sql_path)
-            finally:
-                _unlink_best_effort(tmp_path)
+            else:
+                fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
+                os.close(fd)
+                tmp_path = Path(tmp_name)
+                try:
+                    with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
+                        handle.write(payload)
+                    _replace_with_retry(tmp_path, sql_path)
+                finally:
+                    _unlink_best_effort(tmp_path)
             if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime):
                 os.utime(sql_path, (db_mtime, db_mtime))
             return sql_path

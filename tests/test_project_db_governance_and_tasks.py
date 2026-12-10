@@ -129,6 +129,11 @@ def test_sync_modules_python_and_intmud_detects_removed_files(tmp_path: Path) ->
     project_init(str(py_ws), name="py-repo", stack="python")
     sync1 = project_sync_modules(str(py_ws), summaries={"src/pkg/rules.py": "Regras puras"})
     assert sync1["ok"] is True and sync1["synced"] == 2 and sync1["removed"] == []
+    sql_file = ProjectDbCoreAdapter.project_sql_path(py_ws)
+    sql_before = sql_file.read_text(encoding="utf-8")
+    mtime_before = sql_file.stat().st_mtime_ns
+    assert project_sync_modules(str(py_ws))["synced"] == 2
+    assert sql_file.read_text(encoding="utf-8") == sql_before and sql_file.stat().st_mtime_ns == mtime_before
 
     mod_b.unlink()
     sync2 = project_sync_modules(str(py_ws))

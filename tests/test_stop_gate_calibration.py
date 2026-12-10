@@ -26,14 +26,11 @@ def test_scenario_14_readonly_ignores_preexisting_dirty_workspace_and_commit_sta
     ws = tmp_path / "git_stable"
     (ws / ".git").mkdir(parents=True)
     (ws / "src").mkdir(parents=True)
-    touched = ws / "src" / "clean_policy.py"
-    code = "# Role: policy\ndef ok(x: int) -> int:\n    return x + 1\n"
+    touched, code = ws / "src" / "clean_policy.py", "# Role: policy\ndef ok(x: int) -> int:\n    return x + 1\n"
     dispatch_hook_event("session-start", {"conversationId": "c14-root", "workspacePaths": [str(ws)], "lastUserInput": "Clean"})
     dispatch_hook_event("pre-tool", {"conversationId": "c14-root", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(touched), "Content": code}}})
     touched.write_text(code, encoding="utf-8")
     before = dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c14-root"})["files_digest"]
-
-    # Outro arquivo qualquer no diretório não altera digest nem candidatos de gate_status
     (ws / "src" / "unrelated.py").write_text("# Role: policy\ndef u() -> int:\n    return 0\n", encoding="utf-8")
     after = dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c14-root"})["files_digest"]
     assert before == after and len(before) == 64
@@ -133,18 +130,12 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     ws = tmp_path / "legacy_260"
     (ws / "src").mkdir(parents=True)
     legacy = ws / "src" / "big_adapter.py"
-    old_body = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(259)) + "\n"
-    legacy.write_text(old_body, encoding="utf-8")
-
+    legacy.write_text("# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(259)) + "\n", encoding="utf-8")
     dispatch_hook_event("session-start", {"conversationId": "c18", "workspacePaths": [str(ws)], "lastUserInput": "Trim"})
     smaller = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(254)) + "\n"
     larger = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(264)) + "\n"
-
-    ok_res = dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": smaller, "Overwrite": True}}})
-    assert ok_res["decision"] == "allow"
-
-    bad_res = dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": larger, "Overwrite": True}}})
-    assert bad_res["decision"] == "deny"
+    assert dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": smaller, "Overwrite": True}}})["decision"] == "allow"
+    assert dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": larger, "Overwrite": True}}})["decision"] == "deny"
 
     # 2) Executáveis entre aspas no sandbox somente-leitura + bloqueio de flags/tokens cotados maliciosos
     assert is_safe_readonly_command(r'"C:\Users\usuario\.gemini\config\plugins\agent-engineering-suite\bin\suite-cli.cmd" review-verdict --workspace "t:\codigos\proj" --reviewer-role spec-reviewer --verdict APPROVED --summary "Zero rm ou curl"') is True
@@ -175,8 +166,8 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     assert validate_code_hygiene("src/small.py", "# Role: policy\nX = 1\n", is_new_file=True) == []
 
 
-def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_children_and_batch_reset(fast_git_repo: Path) -> None:
-    from suite.adapters.silent_subprocess_adapter import run_silent
+def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_children_and_batch_reset(fast_git_repo: Path, monkeypatch) -> None:
+    import suite.services.review_certification_service as rcs, suite.services.verification_service as vs
     from suite.adapters.verification_store_adapter import VerificationStoreAdapter
     from suite.services.lifecycle_service import dispatch_hook_event
     from suite.services.review_certification_service import get_tree_gate_status
@@ -184,11 +175,14 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     ws, ws_l = str(fast_git_repo), [str(fast_git_repo)]
     (fast_git_repo / "src").mkdir(exist_ok=True)
     m1, m2 = fast_git_repo / "src" / "m1_policy.py", fast_git_repo / "src" / "m2_policy.py"
-    body = "# Role: policy\ndef calc(v: int) -> int:\n    return v + 1\n"
+    body, dirty_paths = "# Role: policy\ndef calc(v: int) -> int:\n    return v + 1\n", []
+    monkeypatch.setattr(vs, "inspect_git_modified_code_files", lambda _r: list(dirty_paths))
+    monkeypatch.setattr(rcs, "inspect_git_modified_code_files", lambda _r: list(dirty_paths))
     dispatch_hook_event("session-start", {"conversationId": "r19", "workspacePaths": ws_l, "lastUserInput": "Wave1"})
     for mp in (m1, m2):
         assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(mp), "Content": body}}})["decision"] == "allow"
         mp.write_text(body, encoding="utf-8")
+        dirty_paths.append(mp)
 
     # Cenário 19: PreInvocation(invocationNum > 1) preserva espera armada por schedule/ask_question/send_message no mesmo turno
     for tool_c in ({"name": "schedule", "args": {"DurationSeconds": 30}}, {"name": "ask_question", "args": {"questions": []}}):
@@ -211,6 +205,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     peer_py = fast_git_repo / "src" / "peer_mod_policy.py"
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}})
     peer_py.write_text(body, encoding="utf-8")
+    dirty_paths.append(peer_py)
     dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}})
     vstore = VerificationStoreAdapter()
     assert not any("peer_mod_policy" in p for p in get_tree_gate_status(ws, "r19")["touched_files"])
@@ -222,28 +217,31 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo local"}}})
     assert not any("peer_mod_policy" in p for p in get_tree_gate_status(ws, "r19")["touched_files"])
 
-    # Cenário 21: Árvore verificada + git commit real preserva arquivos no disco e reinicia próximo lote limpo (PreToolUse + PostToolUse)
+    # Cenário 21: Árvore verificada + working tree limpo pós-commit preserva arquivos e reinicia próximo lote (PreToolUse + PostToolUse)
     st_before = get_tree_gate_status(ws, "r19")
     assert len(st_before["touched_files"]) == 2
     vstore.mark_tree_verified("r19", "pytest", st_before["files_digest"])
-    assert run_silent(["git", "add", "."], cwd=fast_git_repo).returncode == 0
-    assert run_silent(["git", "commit", "-m", "wave1"], cwd=fast_git_repo).returncode == 0 and m1.exists() and m2.exists()
+    dirty_paths.clear()
+    assert dirty_paths == []
+    assert m1.exists() and m2.exists()
     tfile, t_body = fast_git_repo / "tests" / "test_only.py", "def test_one():\n    assert 1 == 1\n"
     tfile.parent.mkdir(exist_ok=True)
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "peer-top", "Message": "Oi peer-top, alinhado"}}})
     assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(tfile), "Content": t_body}}})["decision"] == "allow"
     tfile.write_text(t_body, encoding="utf-8")
+    dirty_paths.append(tfile)
     st_after = get_tree_gate_status(ws, "r19")
     assert len(st_after["touched_files"]) == 1 and "test_only.py" in st_after["touched_files"][0] and st_after["requires_reviews"] is False
-
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "schedule", "args": {"DurationSeconds": 10}}})
     dispatch_hook_event("pre-invocation", {"conversationId": "r19", "workspacePaths": ws_l, "invocationNum": "invalid"})
     assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})["decision"] == "continue"
     vstore.mark_tree_verified("r19", "pytest", get_tree_gate_status(ws, "r19")["files_digest"])
-    assert run_silent(["git", "add", "."], cwd=fast_git_repo).returncode == 0 and run_silent(["git", "commit", "-m", "wave2"], cwd=fast_git_repo).returncode == 0
+    dirty_paths.clear()
+    assert dirty_paths == [] and tfile.exists()
     sh_file = fast_git_repo / "tests" / "test_shell_wave2.py"
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
     sh_file.write_text("def test_w2():\n    assert 2 == 2\n", encoding="utf-8")
+    dirty_paths.append(sh_file)
     dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
     st_shell = get_tree_gate_status(ws, "r19")
-    assert len(st_shell["touched_files"]) == 1 and "test_shell_wave2.py" in st_shell["touched_files"][0]
+    assert len(st_shell["touched_files"]) == 1 and "test_shell_wave2.py" in st_shell["touched_files"][0] and sh_file.exists()

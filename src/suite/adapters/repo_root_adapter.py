@@ -16,7 +16,7 @@ def canonicalize_fs_path(raw_path: str | Path) -> str:
     """Resolve caminho no filesystem e converte para formato canônico POSIX."""
     if not raw_path:
         return ""
-    resolved = str(Path(raw_path).expanduser().resolve(strict=False))
+    resolved = os.path.abspath(os.path.expanduser(str(raw_path)))
     return normalize_posix_path(resolved, case_fold=(os.name == "nt"))
 
 
@@ -60,7 +60,7 @@ def resolve_repo_root(workspace_paths: list[str] | None) -> tuple[str, str]:
     candidates = [p for p in (workspace_paths or []) if p and str(p).strip()]
     base_raw = str(candidates[0]) if candidates else os.getcwd()
     workspace_canon = canonicalize_fs_path(base_raw)
-    current = Path(base_raw).expanduser().resolve(strict=False)
+    current = Path(os.path.abspath(os.path.expanduser(base_raw)))
     if current.is_file():
         current = current.parent
 
