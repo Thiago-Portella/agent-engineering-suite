@@ -84,11 +84,15 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
     assert dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
     dispatch_hook_event("post-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
     # Como rs_file é novo módulo de produção, exige revisão independente assinada por subagentes revisores antes do allow
+    spec_ev = {"reachability": ["src/pricing_policy.rs -> cargo test"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "cargo test full workspace pass"}
     for rev_role, sub_id in (("spec-reviewer", "sub-rust-spec"), ("security-reviewer", "sub-rust-sec")):
         dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})
         dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": [str(rust_ws)], "lastUserInput": ""})
         from suite.controllers.mcp_server import dispatch_mcp_tool
-        assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(rust_ws), "conv_id": sub_id, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "Rust OK"})["ok"] is True
+        payload = {"workspace": str(rust_ws), "conv_id": sub_id, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "Rust OK"}
+        if rev_role == "spec-reviewer":
+            payload["evidence"] = spec_ev
+        assert dispatch_mcp_tool("record_review_verdict", payload)["ok"] is True
     stop_after = dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})
     assert stop_after["decision"] == "allow"
 

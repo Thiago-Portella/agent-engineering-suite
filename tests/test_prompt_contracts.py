@@ -166,7 +166,7 @@ def test_skills_and_behaviour_spec_cli_flags_literal_parity() -> None:
         "skills/parallel-execution/SKILL.md",
         "skills/task-breakdown/SKILL.md",
         "skills/external-research/SKILL.md",
-        "specs/0007-behaviour.md",
+        "skills/closed-loop-engineering/SKILL.md",
     )
     for rel_path in checked_files:
         content = _read(rel_path)

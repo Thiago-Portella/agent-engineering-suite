@@ -19,6 +19,7 @@ SAFE_READONLY_MCP_TOOLS = frozenset(
         "check_code_gates",
         "gate_status",
         "telemetry_scan",
+        "project_query",
         "record_review_verdict",
     }
 )
@@ -53,6 +54,7 @@ SAFE_SUITE_CLI_SUBCOMMANDS = (
     "gate-status",
     "review-verdict",
     "telemetry scan",
+    "project query",
 )
 
 SAFE_READONLY_PREFIXES = (
@@ -188,6 +190,11 @@ def validate_review_verdict_submission(
         return (
             f"Anti-Spoofing: a sessão '{conv_id}' possui papel '{norm_actual}' e não pertence "
             "ao corpo de revisores independentes."
+        )
+    if norm_actual != norm_claimed:
+        return (
+            f"Anti-Spoofing: a sessão '{conv_id}' possui papel real '{norm_actual}' e não pode "
+            f"assinar veredito como '{norm_claimed}'."
         )
     if verdict.strip().upper() not in {"APPROVED", "REJECTED"}:
         return "Veredito inválido: use 'APPROVED' ou 'REJECTED'."

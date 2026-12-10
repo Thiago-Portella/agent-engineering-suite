@@ -1,8 +1,10 @@
 # Role: service
-"""Serviço de orquestração para tarefas .tmp/tasks/, limpeza .tmp/ e auditoria de links Markdown."""
+"""Serviço de orquestração para tarefas (.agents/project.db ou .tmp/tasks/), limpeza .tmp/ e links Markdown."""
 
 from typing import Any
 
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.project_db_tasks_adapter import ProjectDbTasksAdapter
 from suite.adapters.tmp_workspace_adapter import (
     collect_markdown_workspace,
     collect_tmp_entries,
@@ -17,9 +19,32 @@ from suite.policies.task_graph_policy import evaluate_task_graph, plan_tmp_clean
 from suite.policies.task_schema_policy import validate_subtasks_schema_v2
 
 
-def tasks_status(workspace: str, feature: str) -> dict[str, Any]:
-    """Retorna progresso agregado e integridade do DAG de subtarefas de uma feature."""
-    task_doc, subtasks = read_feature_workspace(workspace, feature)
+def _read_feature_tasks(workspace: str, feature: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Lê subtarefas de .agents/project.db quando a feature existe lá; caso contrário usa .tmp/tasks/."""
+    db_tasks = ProjectDbTasksAdapter()
+    if db_tasks.has_feature(workspace, feature):
+        payload = db_tasks.read_feature_tasks(workspace, feature)
+        return (
+            {"feature": payload.get("feature", feature), "status": payload.get("status", "active")},
+            list(payload.get("subtasks", [])),
+        )
+    return read_feature_workspace(workspace, feature)
+
+
+def tasks_status(
+    workspace: str,
+    feature: str,
+    save_tasks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Retorna progresso agregado e integridade do DAG de subtarefas; persiste save_tasks antes, se informado."""
+    saved_info: dict[str, Any] | None = None
+    if save_tasks is not None:
+        if not isinstance(save_tasks, list):
+            raise ValueError("save_tasks deve ser uma lista de subtarefas.")
+        saved_info = save_feature_tasks(workspace, feature, save_tasks)
+        if not saved_info.get("ok"):
+            return saved_info
+    task_doc, subtasks = _read_feature_tasks(workspace, feature)
     schema = validate_subtasks_schema_v2(subtasks)
     report = evaluate_task_graph(subtasks)
     has_graph_error = report["has_cycle"] or bool(report["missing_dependencies"])
@@ -31,6 +56,9 @@ def tasks_status(workspace: str, feature: str) -> dict[str, Any]:
         "schema_errors": schema["schema_errors"],
         **report,
     }
+    if saved_info is not None:
+        payload["persisted"] = bool(saved_info.get("persisted"))
+        payload["upserted_count"] = int(saved_info.get("upserted_count", 0))
     if has_schema_error:
         payload["error"] = f"Schema v2 inválido em {len(schema['schema_errors'])} subtarefa(s)."
     return payload
@@ -38,7 +66,7 @@ def tasks_status(workspace: str, feature: str) -> dict[str, Any]:
 
 def tasks_ready(workspace: str, feature: str, max_parallel: int = 4) -> dict[str, Any]:
     """Calcula a próxima onda de subtarefas prontas com disjunção estrita de arquivos."""
-    task_doc, subtasks = read_feature_workspace(workspace, feature)
+    task_doc, subtasks = _read_feature_tasks(workspace, feature)
     schema = validate_subtasks_schema_v2(subtasks)
     if not schema["ok"]:
         return {
@@ -80,10 +108,39 @@ def tasks_complete(
     agent_id: str | None = None,
 ) -> dict[str, Any]:
     """Marca uma subtarefa como concluída atomicamente e atualiza o resumo da feature."""
+    db_tasks = ProjectDbTasksAdapter()
+    if db_tasks.has_feature(workspace, feature):
+        updated = db_tasks.complete_subtask(workspace, feature, subtask_id, summary)
+        if agent_id:
+            updated["agent_id"] = agent_id
+        return {
+            "ok": True,
+            **updated,
+        }
     updated = complete_subtask_record(workspace, feature, subtask_id, summary, agent_id=agent_id)
     return {
         "ok": True,
         **updated,
+    }
+
+
+def save_feature_tasks(
+    workspace: str,
+    feature: str,
+    subtasks: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Persiste subtarefas em .agents/project.db quando o project store estiver habilitado."""
+    if not ProjectDbCoreAdapter.has_project_store(workspace):
+        return {
+            "ok": False,
+            "feature": str(feature),
+            "persisted": False,
+            "error": "Project store (.agents/project.db ou .agents/project.sql) não encontrado.",
+        }
+    result = ProjectDbTasksAdapter().upsert_feature_tasks(workspace, feature, subtasks)
+    return {
+        **result,
+        "persisted": True,
     }
 
 

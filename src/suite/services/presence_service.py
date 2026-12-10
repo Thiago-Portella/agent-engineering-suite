@@ -8,24 +8,28 @@ from typing import Any
 
 from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
-from suite.adapters.repo_root_adapter import (
-    is_artifact_path,
-    normalize_rel_path,
-    resolve_repo_root,
+from suite.adapters.repo_root_adapter import is_artifact_path, normalize_rel_path, resolve_repo_root
+from suite.adapters.subagent_binding_adapter import (
+    SubagentBindingAdapter,
+    extract_subagent_binding_from_post_tool,
 )
 from suite.policies.path_identity_policy import extract_task_summary
 
 WRITE_TOOLS = frozenset(
-    {
-        "write_file",
-        "edit_file",
-        "write_to_file",
-        "create_file",
-        "replace_file_content",
-        "multi_replace_file_content",
-    }
+    {"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"}
 )
 SPAWN_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm"})
+_EXPLICIT_ROLE_KEYS = ("agentName", "agentRole", "agent", "subagentType", "agent_role", "typeName")
+_GENERIC_ROLES = frozenset({"", "main", "subagent"})
+
+
+def _extract_explicit_role(payload: dict[str, Any]) -> str:
+    """Extrai papel explícito do payload ignorando strings vazias ou genéricas."""
+    for key in _EXPLICIT_ROLE_KEYS:
+        raw = payload.get(key)
+        if isinstance(raw, str) and (val := raw.strip()) and val.lower() not in _GENERIC_ROLES:
+            return val
+    return ""
 
 
 class PresenceCoordService:
@@ -87,12 +91,8 @@ class PresenceCoordService:
     def _peers_digest(self, peers: list[dict[str, Any]]) -> str:
         compact = [
             (
-                p["conversation_id"],
-                p["status"],
-                p["workspace_path"],
-                p["current_task"],
-                p["touched_files"],
-                p["handshake_sent_at"] is not None,
+                p["conversation_id"], p["status"], p["workspace_path"],
+                p["current_task"], p["touched_files"], p["handshake_sent_at"] is not None,
             )
             for p in peers
         ]
@@ -104,7 +104,10 @@ class PresenceCoordService:
         if not conv_id or not (payload.get("workspacePaths") or []):
             return {}
         now_ts = time.time()
-        root_id = self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+        root_id = self.store.upsert_session(
+            conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
+            explicit_role=_extract_explicit_role(payload),
+        )
         if root_id != conv_id:
             return {}
 
@@ -128,7 +131,10 @@ class PresenceCoordService:
         if not conv_id:
             return {"decision": "allow"}
         now_ts = time.time()
-        self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+        self.store.upsert_session(
+            conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
+            explicit_role=_extract_explicit_role(payload),
+        )
 
         tool_call = payload.get("toolCall") or {}
         tool_name = str(tool_call.get("name") or "").lower()
@@ -191,6 +197,19 @@ class PresenceCoordService:
 
         self.graph.record_touched_file(conv_id, repo_root, rel_path, now_ts)
         return {"decision": "allow"}
+
+    def on_post_tool_use(self, payload: dict[str, Any]) -> dict[str, Any]:
+        tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+        tool_name = str(tool_call.get("name") or payload.get("toolName") or payload.get("tool_name") or "").strip().lower()
+        if tool_name != "invoke_subagent":
+            return {}
+        binding = extract_subagent_binding_from_post_tool(payload)
+        if binding is None:
+            return {}
+        child_conv_id, exact_role = binding
+        parent_id = str(payload.get("conversationId") or "").strip()
+        root_id = self.store.get_root_session_id(parent_id) if parent_id else child_conv_id
+        return SubagentBindingAdapter(self.store).bind_child_session(child_conv_id, root_id, exact_role, time.time())
 
     def on_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
         conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)

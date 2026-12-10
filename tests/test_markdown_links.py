@@ -163,13 +163,14 @@ def test_property_audit_prompt_budget_exact_path_overrides_category(
 @settings(max_examples=20, deadline=None)
 @given(
     fence=st.sampled_from(["```", "~~~"]),
-    target=st.from_regex(r"[a-z]{1,8}/[a-z]{1,8}\.md", fullmatch=True),
-    label=st.from_regex(r"[A-Za-z0-9 ]{1,12}", fullmatch=True),
+    folder=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    stem=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=8),
+    label=st.text(alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ", min_size=1, max_size=12),
 )
 def test_property_fenced_code_links_are_never_extracted(
-    fence: str, target: str, label: str
+    fence: str, folder: str, stem: str, label: str
 ) -> None:
-    md = f"Texto normal\n{fence}markdown\n[{label}]({target})\n{fence}\nFim\n"
+    md = f"Texto normal\n{fence}markdown\n[{label}]({folder}/{stem}.md)\n{fence}\nFim\n"
     assert extract_relative_markdown_links(md) == []
 
 

@@ -4,12 +4,14 @@
 from datetime import datetime, timezone
 from typing import Any
 
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.tmp_workspace_adapter import collect_tmp_entries
 from suite.adapters.workspace_session_adapter import (
     check_presence_db_integrity,
     collect_mvi_workspace,
     collect_session_entries,
     has_mvi_context_dir,
+    has_project_db_store,
     is_existing_workspace_dir,
     read_session_manifest,
     write_session_manifest,
@@ -32,13 +34,60 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _evaluate_project_db(workspace: str) -> tuple[dict[str, Any], list[str]]:
+    """Diagnostica saúde de .agents/project.db e .agents/project.sql via ProjectDbCoreAdapter."""
+    base: dict[str, Any] = {
+        "present": False,
+        "status": "missing",
+        "ok": True,
+        "db_path": ".agents/project.db",
+        "sql_path": ".agents/project.sql",
+        "db_full_path": ProjectDbCoreAdapter.project_db_path(workspace).as_posix(),
+        "sql_full_path": ProjectDbCoreAdapter.project_sql_path(workspace).as_posix(),
+        "integrity_ok": None,
+        "foreign_keys_ok": None,
+        "error": "",
+    }
+    if not ProjectDbCoreAdapter.has_project_store(workspace):
+        return base, ["Inicialize com project_init ou migre legados com project_migrate_legacy."]
+    try:
+        report = ProjectDbCoreAdapter.check_integrity(workspace)
+        integrity_ok = report.get("integrity_check") == ["ok"]
+        foreign_keys_ok = not bool(report.get("foreign_key_check"))
+        is_ok = bool(report.get("ok", False)) and integrity_ok and foreign_keys_ok
+        error_msg = "" if is_ok else f"integrity={report.get('integrity_check')} fk={len(report.get('foreign_key_check', []))}"
+    except Exception as exc:
+        integrity_ok, foreign_keys_ok, is_ok, error_msg = False, False, False, f"{type(exc).__name__}: {exc}"
+    base.update(
+        present=True,
+        status="ok" if is_ok else "error",
+        ok=is_ok,
+        integrity_ok=integrity_ok,
+        foreign_keys_ok=foreign_keys_ok,
+        error=error_msg,
+    )
+    recs = [] if is_ok else ["Repare .agents/project.db / .agents/project.sql ou reconstrua via project_init."]
+    return base, recs
+
+
 def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
-    """Executa diagnóstico unificado do workspace: mvi, venv, tmp_expired e presence_db."""
+    """Executa diagnóstico unificado do workspace: mvi, venv, tmp_expired, presence_db e project_db."""
+    project_db_block, recommendations = _evaluate_project_db(workspace)
     mvi_present, mvi_files, existing_paths = collect_mvi_workspace(workspace)
     if mvi_present:
         mvi_eval = validate_mvi_context(mvi_files, existing_paths, max_lines=200)
         mvi_status = "ok" if mvi_eval["ok"] else "invalid"
         mvi_block: dict[str, Any] = {"present": True, "status": mvi_status, **mvi_eval}
+    elif project_db_block["present"]:
+        # Corte limpo SQLite-first aposenta .agents/context/ sem gerar warning falso-positivo.
+        mvi_block = {
+            "present": True,
+            "status": "sqlite_first",
+            "ok": True,
+            "file_count": 0,
+            "violations": [],
+            "checked_files": [],
+        }
     else:
         mvi_block = {
             "present": False,
@@ -89,6 +138,7 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
         not presence_db_block["ok"]
         or not venv_block["ok"]
         or mvi_block["status"] == "invalid"
+        or (project_db_block["present"] and not project_db_block["ok"])
     )
     has_warning = mvi_block["status"] == "missing" or tmp_expired_block["expired_count"] > 0
     severity = "error" if has_error else ("warning" if has_warning else "healthy")
@@ -96,12 +146,15 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
 
     return {
         "ok": overall_ok,
+        "status": severity,
         "severity": severity,
         "workspace": workspace,
         "mvi": mvi_block,
         "venv": venv_block,
         "tmp_expired": tmp_expired_block,
         "presence_db": presence_db_block,
+        "project_db": project_db_block,
+        "recommendations": recommendations,
     }
 
 
@@ -164,7 +217,10 @@ def build_session_start_workspace_hint(workspace_paths: list[str]) -> str:
         cleaned = str(raw_ws).strip()
         if not cleaned or not is_existing_workspace_dir(cleaned):
             continue
-        if not has_mvi_context_dir(cleaned):
+        if has_project_db_store(cleaned):
+            # Corte limpo SQLite-first (.agents/project.db|.sql) dispensa .agents/context/.
+            mvi_status = "ok"
+        elif not has_mvi_context_dir(cleaned):
             mvi_status = "missing"
         else:
             mvi_present, mvi_files, existing_paths = collect_mvi_workspace(cleaned)

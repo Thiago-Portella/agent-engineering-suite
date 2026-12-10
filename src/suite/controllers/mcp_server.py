@@ -17,6 +17,7 @@ if str(SRC_DIR) not in sys.path:
 from suite import PLUGIN_NAME, SUITE_VERSION
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.services.presence_service import PresenceCoordService
+from suite.services.project_db_service import dispatch_project_tool
 from suite.services.review_certification_service import (
     get_tree_gate_status,
     run_incremental_mutation_check,
@@ -37,6 +38,8 @@ from suite.services.workspace_doctor_service import session_bundle, workspace_do
 
 def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Roteia chamadas de ferramentas MCP para os serviços correspondentes."""
+    if name.startswith("project_"):
+        return dispatch_project_tool(name, args)
     if name == "suite_status":
         return get_suite_status()
     if name == "suite_update":
@@ -54,6 +57,9 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             str(args["reviewer_role"]),
             str(args["verdict"]),
             str(args.get("summary", "")),
+            spec_id=args.get("spec_id"),
+            evidence=args.get("evidence"),
+            gaps=args.get("gaps"),
         )
     if name == "gate_status":
         return get_tree_gate_status(str(args.get("workspace", ".")), str(args.get("conv_id", "default")))
@@ -68,7 +74,7 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "telemetry_register_plugin":
         return telemetry_register_plugin(str(args["name"]), str(args["display_name"]), str(args["server_path"]), str(args.get("description", "")))
     if name == "tasks_status":
-        return tasks_status(str(args.get("workspace", ".")), str(args["feature"]))
+        return tasks_status(str(args.get("workspace", ".")), str(args["feature"]), save_tasks=args.get("save_tasks"))
     if name == "tasks_ready":
         return tasks_ready(str(args.get("workspace", ".")), str(args["feature"]), max_parallel=int(args.get("max_parallel", 4)))
     if name == "tasks_complete":
@@ -154,7 +160,15 @@ async def _serve_with_official_mcp_sdk() -> None:
     else:
         srv = Server(PLUGIN_NAME)
         srv.list_tools()(lambda: [types.Tool(name=t["name"], description=t["description"], inputSchema=t["inputSchema"]) for t in TOOLS_CATALOG])
-        srv.call_tool()(lambda name, arguments: [types.TextContent(type="text", text=json.dumps(dispatch_mcp_tool(name, arguments or {}), ensure_ascii=False, indent=2))])
+
+        def _legacy_call_tool(name: str, arguments: dict[str, Any] | None) -> list[Any]:
+            try:
+                payload = dispatch_mcp_tool(name, arguments or {})
+                return [types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))]
+            except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+                return [types.TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
+
+        srv.call_tool()(_legacy_call_tool)
 
     async with stdio_server() as (read_stream, write_stream):
         opts = srv.create_initialization_options() if hasattr(srv, "create_initialization_options") else None

@@ -55,6 +55,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         return gate_res
 
     if ev == "post-tool":
+        presence.on_post_tool_use(payload)
         res = process_post_tool_gate(payload)
         record_post_tool_session_activity(payload)
         return res

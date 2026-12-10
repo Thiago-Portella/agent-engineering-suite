@@ -127,13 +127,17 @@ def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(t
     assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "sub-coder", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "fake"})["ok"] is False
 
     # Invoca revisores reais e valida Sandbox Físico Somente-Leitura (Cenário 9)
+    spec_ev = {"reachability": ["src/a_policy.py -> pytest"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "pytest full workspace pass"}
     for role, sub_id in (("spec-reviewer", "sub-spec"), ("security-reviewer", "sub-sec")):
         dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": role}}})
         dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": [str(ws)], "lastUserInput": ""})
         assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(f1), "Content": c1}}})["decision"] == "deny"
         assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "git checkout -- ."}}})["decision"] == "deny"
         assert dispatch_hook_event("pre-tool", {"conversationId": sub_id, "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "git diff"}}})["decision"] == "allow"
-        verdict = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": sub_id, "reviewer_role": role, "verdict": "APPROVED", "summary": "Auditado OK"})
+        pl = {"workspace": str(ws), "conv_id": sub_id, "reviewer_role": role, "verdict": "APPROVED", "summary": "Auditado OK"}
+        if role == "spec-reviewer":
+            pl["evidence"] = spec_ev
+        verdict = dispatch_mcp_tool("record_review_verdict", pl)
         assert verdict["ok"] is True and len(verdict["files_digest"]) == 64
 
     assert dispatch_hook_event("stop", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "allow"

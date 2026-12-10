@@ -9,7 +9,7 @@ from suite.adapters.session_runtime_state_adapter import (
     is_valid_session_identifier, session_manifest_exists, to_workspace_relative_posix,
 )
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.adapters.workspace_session_adapter import has_mvi_context_dir, read_session_manifest
+from suite.adapters.workspace_session_adapter import has_mvi_context_dir, has_project_db_store, read_session_manifest
 from suite.policies.orchestrator_guard_policy import (
     detect_orchestrator_session, evaluate_orchestrator_mcp_access, extract_mcp_server_and_tool,
     format_commit_reminder, has_explicit_orchestrator_identity, should_trigger_mvi_stop_guard,
@@ -198,15 +198,15 @@ def _resolve_root_stop_context(payload: dict[str, Any]) -> tuple[str, dict[str, 
 
 
 def evaluate_mvi_stop_guard(payload: dict[str, Any]) -> dict[str, Any]:
-    """Avalia o aviso único de contexto MVI antes de presence.on_stop marcar a sessão como IDLE."""
+    """Avalia aviso único de contexto ausente (SQLite-first .agents/project.db|.sql ou MVI legado)."""
     ctx = _resolve_root_stop_context(payload)
     if ctx is None:
         return {"decision": "allow"}
     root_id, tstate, proj_ws, is_git_repo = ctx
-    has_mvi = has_mvi_context_dir(proj_ws) if proj_ws else False
+    has_context = (has_project_db_store(proj_ws) or has_mvi_context_dir(proj_ws)) if proj_ws else False
     adapter = SessionRuntimeStateAdapter()
     flags = _safe_flags_op("get_flags", root_id, lambda: adapter.get_flags(root_id), _EMPTY_FLAGS)
-    if should_trigger_mvi_stop_guard(is_git_repo, has_mvi, flags["mvi_guard_prompted"], bool(tstate.get("touched_files"))):
+    if should_trigger_mvi_stop_guard(is_git_repo, has_context, flags["mvi_guard_prompted"], bool(tstate.get("touched_files"))):
         _safe_flags_op("update_flags", root_id, lambda: adapter.update_flags(root_id, mvi_guard_prompted=True), {})
         return {"decision": "continue", "reason": MVI_STOP_GUARD_REASON}
     return {"decision": "allow"}

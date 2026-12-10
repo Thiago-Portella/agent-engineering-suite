@@ -125,7 +125,7 @@ def test_scenario2_and_b1_all_17_allowed_tools_and_resource_blocks(fast_git_repo
     ws_l = [str(fast_git_repo)]
     dispatch_hook_event("session-start", {"conversationId": "s2-orch", "agentName": "orchestrator", "workspacePaths": ws_l, "lastUserInput": "Governança"})
 
-    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 17
+    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 27 and "project_query" in ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS
     for tname in sorted(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS):
         res = dispatch_hook_event(
             "pre-tool",

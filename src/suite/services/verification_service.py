@@ -13,8 +13,10 @@ from suite.policies.agent_gate_policy import (
     is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews,
 )
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
+from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
+from suite.services.project_gate_service import evaluate_project_stop_gate
 from suite.services.review_certification_service import (
     collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
 )
@@ -68,7 +70,8 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
         if tool_name == "run_command" and not is_safe_readonly_command(str(args.get("CommandLine") or args.get("command") or "")):
             return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'."}
         if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
-            mcp_tname = str(args.get("ToolName") or args.get("name") or tool_name.rsplit("_", 1)[-1])
+            extracted = extract_mcp_server_and_tool(tool_name, args)
+            mcp_tname = extracted[1] if extracted is not None else ""
             if not is_safe_readonly_mcp_tool(mcp_tname):
                 return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP mutável '{mcp_tname}' bloqueada para '{agent_role}'."}
 
@@ -231,13 +234,12 @@ def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
                     "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict."
                 ),
             }
+    proj_ws = resolve_repo_root(workspaces)[0] or (workspaces[0] if workspaces else ".")
+    ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws)
+    if not ok_proj:
+        msg = "[SUITE STOP GATE — PORTÕES MATEMÁTICOS DO PROJETO (.agents/project.db)]\n- " + "\n- ".join(proj_failures)
+        return {"decision": "continue", "reason": msg, "message": msg}
     return {"decision": "allow"}
 
 
-__all__ = [
-    "check_file_gates",
-    "evaluate_stop_gate",
-    "process_post_tool_gate",
-    "process_pre_tool_gate",
-    "run_incremental_mutation_check",
-]
+__all__ = ["check_file_gates", "evaluate_stop_gate", "process_post_tool_gate", "process_pre_tool_gate", "run_incremental_mutation_check"]

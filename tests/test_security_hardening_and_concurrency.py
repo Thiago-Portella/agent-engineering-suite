@@ -83,22 +83,27 @@ def test_distinct_reviewer_conversations_enforced_and_out_of_order_parallel_spaw
     dispatch_hook_event("pre-tool", {"conversationId": "root-p", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(f1), "Content": f1.read_text(encoding="utf-8")}}})
     dispatch_hook_event("post-tool", {"conversationId": "root-p", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
 
-    # Dispara spec-reviewer e security-reviewer em paralelo, mas security-reviewer inicializa antes!
+    # Dispara spec-reviewer e security-reviewer em paralelo; cada sessão deve assinar estritamente seu papel real
     dispatch_hook_event("pre-tool", {"conversationId": "root-p", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "spec-reviewer"}}})
     dispatch_hook_event("pre-tool", {"conversationId": "root-p", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "security-reviewer"}}})
 
-    dispatch_hook_event("session-start", {"conversationId": "conv-sec-first", "workspacePaths": [str(ws)], "lastUserInput": ""})
-    dispatch_hook_event("session-start", {"conversationId": "conv-spec-second", "workspacePaths": [str(ws)], "lastUserInput": ""})
+    dispatch_hook_event("session-start", {"conversationId": "conv-spec-first", "workspacePaths": [str(ws)], "lastUserInput": ""})
+    dispatch_hook_event("session-start", {"conversationId": "conv-sec-second", "workspacePaths": [str(ws)], "lastUserInput": ""})
 
-    # conv-sec-first assina como security-reviewer -> OK; se tentar assinar TAMBÉM como spec-reviewer -> BLOQUEADO!
-    r_sec = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-sec-first", "reviewer_role": "security-reviewer", "verdict": "APPROVED", "summary": "Sec OK"})
-    assert r_sec["ok"] is True
-    dup = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-sec-first", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "Reuse attempt"})
+    spec_ev = {"reachability": ["src/p1_policy.py -> pytest"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "pytest full workspace pass"}
+    # Cross-signing bloqueado: conv-spec-first (spec-reviewer) não pode assinar como security-reviewer!
+    cross = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-spec-first", "reviewer_role": "security-reviewer", "verdict": "APPROVED", "summary": "Cross attempt"})
+    assert cross["ok"] is False
+
+    # conv-spec-first assina como spec-reviewer com evidência -> OK; tentar reutilizar como security-reviewer -> BLOQUEADO!
+    r_spec = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-spec-first", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "Spec OK", "evidence": spec_ev})
+    assert r_spec["ok"] is True
+    dup = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-spec-first", "reviewer_role": "security-reviewer", "verdict": "APPROVED", "summary": "Reuse attempt"})
     assert dup["ok"] is False
 
-    # conv-spec-second assina o segundo papel distinto -> OK!
-    r_spec = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-spec-second", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "Spec OK"})
-    assert r_spec["ok"] is True
+    # conv-sec-second assina o segundo papel distinto -> OK!
+    r_sec = dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "conv-sec-second", "reviewer_role": "security-reviewer", "verdict": "APPROVED", "summary": "Sec OK"})
+    assert r_sec["ok"] is True
 
 
 def test_shell_created_file_over_250_lines_is_caught_in_post_tool_and_stop_gate(tmp_path: Path, monkeypatch) -> None:
@@ -134,3 +139,50 @@ def test_shell_created_file_over_250_lines_is_caught_in_post_tool_and_stop_gate(
     stop_res = dispatch_hook_event("stop", {"conversationId": "sh-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
     assert stop_res["decision"] == "continue"
     assert "250" in stop_res["reason"]
+
+
+def test_retire_legacy_blocks_symlink_or_junction_parent_and_cli_query_error_is_structured(
+    tmp_path: Path, capsys
+) -> None:
+    import os
+    import subprocess
+
+    from suite.adapters.project_legacy_scanner_adapter import retire_legacy_paths
+    from suite.controllers.suite_cli import main as cli_main
+    from suite.services.project_db_service import project_init
+
+    outside_dir = tmp_path / "outside_docs"
+    outside_dir.mkdir()
+    outside_arch = outside_dir / "ARCHITECTURE.md"
+    outside_arch.write_text("# Externo protegido\n", encoding="utf-8")
+
+    ws = tmp_path / "ws_link_guard"
+    ws.mkdir()
+    docs_link = ws / "docs"
+    try:
+        os.symlink(str(outside_dir), str(docs_link), target_is_directory=True)
+    except OSError:
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(docs_link), str(outside_dir)],
+            check=True,
+            capture_output=True,
+        )
+    assert (docs_link / "ARCHITECTURE.md").is_file()
+
+    retired = retire_legacy_paths(ws, ["docs/ARCHITECTURE.md"])
+    assert retired == []
+    assert outside_arch.is_file()
+    assert outside_arch.read_text(encoding="utf-8") == "# Externo protegido\n"
+
+    # suite-cli project query em tabela inexistente deve devolver JSON estruturado + exit 1 sem traceback cru
+    assert project_init(str(ws), name="cli-err-test")["ok"] is True
+    capsys.readouterr()
+    rc = cli_main(["project", "query", "--workspace", str(ws), "--sql", "SELECT * FROM nao_existe"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Traceback" not in captured.out
+    assert "Traceback" not in captured.err
+    payload = json.loads(captured.out)
+    assert payload["ok"] is False
+    assert "error" in payload and "nao_existe" in payload["error"]
+

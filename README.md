@@ -2,10 +2,10 @@
 
 Suíte generalista unificada e multiplataforma (Windows, Linux e macOS) para engenharia assistida por agentes no Antigravity, consolidando em um único pacote versionado:
 
-- **Engenharia em Loop Fechado:** Os 5 Movimentos antes do código, decisões congeladas (`**Decided**`), vocabulário estrito de papéis de módulo (`Role:`), limite de 250 linhas para arquivos novos, `docs/ARCHITECTURE.md` acessível e instrumento de voo único (`tools/dev.py check`, incluindo validador automático de links Markdown).
-- **Contexto Modular MVI, Pesquisa Externa & Orquestração:** Bootstrap silencioso do núcleo *Project Intelligence* (`navigation.md`, `project-intelligence.md`, `decisions-log.md`, `living-notes.md`), evolução (`harvest`) e compactação (`compress` `< 200` linhas) via `context-manager`, modo *Pattern Matrix* no `context-scout`, pesquisa externa via `external-scout` (Context7 opcional + fallback `search_web` em cache 7 dias), além de **11 agentes especialistas** (incluindo `doc-writer`) e **15 skills** (incluindo `parallel-execution`, `update-plugin` e `smart-commit-worktrees`).
-- **Execução Paralela em Ondas, Trilha de Sessões & Diagnóstico:** Descoberta determinística de ondas prontas com disjunção estrita de arquivos via DAG `depends_on` (`tasks_status`, `tasks_ready`, `tasks_complete`), diagnóstico integrado do workspace (`workspace_doctor`), trilha auditável universal de sessões (`session_bundle` em `.tmp/sessions/` com ciclo *lazy* automático via hooks), limpeza segura de artefatos temporários (`tmp_clean`) protegendo tarefas e sessões `active` e fechamento com Conventional Commit pós-certificação (`smart-commit-worktrees`).
-- **Governança de Orquestração & Guardrails Inteligentes (Spec 0009):** Acesso MCP direto no `orchestrator` limitado por allowlist física a **17/18 ferramentas** da suíte (bloqueando `record_review_verdict` e MCPs externos sem afetar sessões livres), ciclo *lazy* automático de `.tmp/sessions/` pelos hooks, guardrail único de MVI e lembrete não-bloqueante de commit no `Stop` Gate.
+- **Corte Limpo SQLite-First (`.agents/project.db` + `.agents/project.sql`):** Todo estado estruturado de projeto (visão, specs, critérios de aceitação, decisões `**Decided**`, catálogo real de módulos, tarefas DAG, lacunas de alcançabilidade, notas de conhecimento e revisões) vive em `.agents/project.db` (SQLite WAL no `.gitignore`) com dump determinístico `.agents/project.sql` versionado no Git. `README.md` é o único Markdown público mantido (aposentando `specs/`, `docs/ARCHITECTURE.md`, `.agents/context/*.md` e `.tmp/tasks/`).
+- **Rigor Crítico Matemático & Anti-Assinatura-Cruzada:** O `spec-reviewer` audita um checklist adversarial de 10 pontos via `project_query` somente-leitura e só aprova com `evidence` estruturado obrigatório (`reachability`, `orphans_checked=true`, `vision_alignment`, `e2e_evidence`) e verificação `actual_role == claimed_role`; o `Stop` Gate exige 100% dos critérios de specs ativas em `verified_e2e` (ou `foundation_deferred` com lacuna aberta em `foundation_scope`), 0 lacunas `blocking=1`, decisões `decided` imutáveis sem `approved_by_human=true` e tabela `modules` sincronizada com o disco.
+- **Engenharia em Loop Fechado & Orquestração:** Os 5 Movimentos antes do código, vocabulário estrito de papéis (`Role:`), limite de 250 linhas para arquivos novos, instrumento de voo único (`tools/dev.py check`, com validador de links Markdown), **11 agentes especialistas** (incluindo `doc-writer`) e **15 skills** (incluindo `parallel-execution`, `update-plugin` e `smart-commit-worktrees`).
+- **Governança de Orquestração & Execução Paralela em Ondas:** Acesso MCP direto no `orchestrator` limitado por allowlist física a **27/28 ferramentas** da suíte (17 core + 10 `project_*`, bloqueando `record_review_verdict` e MCPs externos), descoberta determinística de ondas paralelas disjuntas sobre o DAG SQLite-first (`tasks_status`, `tasks_ready`, `tasks_complete`), diagnóstico integrado (`workspace_doctor`), trilha auditável automática de sessões (`session_bundle` em `.tmp/sessions/`), limpeza segura (`tmp_clean`) e Conventional Commit pós-certificação (`smart-commit-worktrees`).
 - **Coordenação Multi-Agente (`[PRESENCE-MESH]`):** Prevenção determinística de colisão de arquivos entre sessões paralelas de topo em SQLite WAL.
 - **Zero-Bug Gates Multi-Stack (Zero Falso-Verde):** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), validação pós-execução via `PostToolUse` sem válvula de escape, mutação AST incremental automática em políticas puras e acoplamento criptográfico SHA-256 exigindo revisão independente (`spec-reviewer` + `security-reviewer`) em mudanças não-triviais.
 - **Arquiteto de Telemetria MCP:** Radiografia automática, migração `.jsonl` -> SQLite WAL (5 tabelas + 4 índices) e revisão supervisionada por Duplo Gatilho.
@@ -43,7 +43,9 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 ### 15 Skills (`skills/`)
 `closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `parallel-execution`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`, `smart-commit-worktrees`.
 
-### 18 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
+### 28 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
+
+#### 18 Ferramentas Core de Governança, Gates, Tarefas e Telemetria
 - `suite_status` / `bin/suite-cli status`
 - `suite_update` / `bin/suite-cli update --now`
 - `presence_status` / `bin/suite-cli presence status --workspace .`
@@ -59,6 +61,18 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 - `tmp_clean` / `bin/suite-cli tmp clean --workspace . [--external-days 7] [--task-days 30] [--session-days 7] [--dry-run]`
 - `workspace_doctor` / `bin/suite-cli doctor --workspace .`
 - `session_bundle` / `bin/suite-cli session init|update|close --workspace . --session-id <id>`
+
+#### 10 Ferramentas SQLite-First de Estado de Projeto (`.agents/project.db` + `.agents/project.sql`)
+- `project_init` / `bin/suite-cli project init --workspace . [--name ...] [--stack ...] [--verify-cmd ...] [--rebuild-from-sql]`
+- `project_query` / `bin/suite-cli project query --workspace . --sql "SELECT ..."`
+- `project_upsert_vision` / `bin/suite-cli project upsert-vision --workspace . --id <id> --milestone <m> --domain <d> --title <t>`
+- `project_upsert_spec` / `bin/suite-cli project upsert-spec --workspace . --id <id> --title <t> [--scope-kind user_facing|foundation_scope]`
+- `project_upsert_criterion` / `bin/suite-cli project upsert-criterion --workspace . --id <id> --spec-id <sid> --given-when-then "..." [--status verified_e2e]`
+- `project_record_decision` / `bin/suite-cli project record-decision --workspace . --id <id> --title <t> --rationale "..." [--approved-by-human]`
+- `project_upsert_gap` / `bin/suite-cli project upsert-gap --workspace . --id <id> --title <t> [--blocking true|false]`
+- `project_sync_modules` / `bin/suite-cli project sync-modules --workspace .`
+- `project_upsert_note` / `bin/suite-cli project upsert-note --workspace . --id <id> --kind intelligence|pattern|pitfall|convention --topic <t> --body "..."`
+- `project_migrate_legacy` / `bin/suite-cli project migrate-legacy --workspace . [--retire-legacy]`
 
 ---
 

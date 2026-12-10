@@ -43,25 +43,19 @@ def _mcp_payload(conv_id: str, ws_l: list[str], server: str, tool: str, agent: s
 
 def test_orchestrator_allowed_mcp_tools_matches_catalog_minus_verdict() -> None:
     all_catalog_tools = frozenset(str(item["name"]) for item in TOOLS_CATALOG)
-    assert len(all_catalog_tools) == 18
+    project_tools = frozenset(t for t in all_catalog_tools if t.startswith("project_"))
+    assert len(all_catalog_tools) == 28 and len(project_tools) == 10
     assert "record_review_verdict" in all_catalog_tools
     assert ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS == all_catalog_tools - {"record_review_verdict"}
-    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 17
+    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 27
+    assert project_tools.issubset(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS)
     assert "record_review_verdict" not in ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS
 
 
 def test_is_suite_mcp_server_positive_negative_and_boundaries() -> None:
-    for valid in (
-        "agent-engineering-suite",
-        "agent-engineering-suite_agent-engineering-suite",
-        "AGENT-ENGINEERING-SUITE",
-        "  Agent-Engineering-Suite_Agent-Engineering-Suite  ",
-    ):
+    for valid in ("agent-engineering-suite", "agent-engineering-suite_agent-engineering-suite", "AGENT-ENGINEERING-SUITE", "  Agent-Engineering-Suite_Agent-Engineering-Suite  "):
         assert is_suite_mcp_server(valid) is True
-    for invalid in (
-        "", "   ", "chrome-devtools", "sound-intelligence", "screen-readers-mcp",
-        "agent-engineering-suite-evil", "other_agent-engineering-suite",
-    ):
+    for invalid in ("", "   ", "chrome-devtools", "sound-intelligence", "screen-readers-mcp", "agent-engineering-suite-evil", "other_agent-engineering-suite"):
         assert is_suite_mcp_server(invalid) is False
 
 
@@ -167,7 +161,9 @@ def test_integration_pre_tool_orchestrator_mcp_allowlist_and_inference(fast_git_
     assert dispatch_hook_event("pre-tool", _mcp_payload("inferred-orch", ws_l, "chrome-devtools", "click"))["decision"] == "deny"
 
 
-def test_integration_lazy_session_bundle_automation_and_clean_stop(fast_git_repo: Path, tmp_path: Path) -> None:
+def test_integration_lazy_session_bundle_automation_and_clean_stop(fast_git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import suite.services.session_lifecycle_service as sls
+    monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: False)
     ws_l = [str(fast_git_repo)]
     (fast_git_repo / ".agents" / "context").mkdir(parents=True)
     sessions_dir = fast_git_repo / ".tmp" / "sessions"

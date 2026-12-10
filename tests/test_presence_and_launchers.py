@@ -142,10 +142,14 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
         {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
     )
     from suite.controllers.mcp_server import dispatch_mcp_tool
+    spec_ev = {"reachability": ["src/order_policy.py -> pytest"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "pytest full workspace pass"}
     for rev_role, sub_rev in (("spec-reviewer", "sub-A-spec"), ("security-reviewer", "sub-A-sec")):
         dispatch_hook_event("pre-tool", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})
         dispatch_hook_event("session-start", {"conversationId": sub_rev, "workspacePaths": [str(ws)], "lastUserInput": ""})
-        assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": sub_rev, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "OK"})["ok"] is True
+        pl = {"workspace": str(ws), "conv_id": sub_rev, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "OK"}
+        if rev_role == "spec-reviewer":
+            pl["evidence"] = spec_ev
+        assert dispatch_mcp_tool("record_review_verdict", pl)["ok"] is True
     stop_a_blocked = dispatch_hook_event(
         "stop", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"}
     )

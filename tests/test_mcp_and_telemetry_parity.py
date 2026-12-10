@@ -53,8 +53,8 @@ def test_concrete_usage_example_and_cli_mcp_structural_parity(
     assert status["plugin_name"] == "agent-engineering-suite"
     assert "plugin_data_dir" in status
 
-    # Paridade estrutural CLI (launcher real em status + in-process nos demais subcomandos) vs MCP
-    cli_status = _run_cli_launcher(["status"], isolated_plugin_data)
+    # Paridade estrutural CLI vs MCP (launcher real é testado em test_populated_venv_launcher e test_real_mcp_launcher_stdio_roundtrip)
+    cli_status = _run_cli_inproc(["status"], capsys)
     mcp_status = _call_mcp_tool("suite_status", {})
     assert set(cli_status.keys()) == set(mcp_status.keys())
 
@@ -122,7 +122,7 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
     list_req = '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n'
 
     with subprocess.Popen(
-        [str(launcher)],
+        [str(launcher), "--fallback-jsonrpc"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -146,24 +146,85 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
     assert tools_msg is not None
     listed_names = {t["name"] for t in tools_msg["result"]["tools"]}
     expected_mcp_tools = {
-        "suite_status",
-        "suite_update",
-        "presence_status",
-        "check_code_gates",
-        "verify_full_suite",
-        "record_review_verdict",
-        "gate_status",
-        "run_mutation_check",
-        "telemetry_scan",
-        "telemetry_migrate_jsonl",
-        "telemetry_verify",
-        "telemetry_register_plugin",
-        "tasks_status",
-        "tasks_ready",
-        "tasks_complete",
-        "tmp_clean",
-        "workspace_doctor",
-        "session_bundle",
+        "suite_status", "suite_update", "presence_status", "check_code_gates",
+        "verify_full_suite", "record_review_verdict", "gate_status", "run_mutation_check",
+        "telemetry_scan", "telemetry_migrate_jsonl", "telemetry_verify", "telemetry_register_plugin",
+        "tasks_status", "tasks_ready", "tasks_complete", "tmp_clean", "workspace_doctor", "session_bundle",
+        "project_init", "project_query", "project_upsert_vision", "project_upsert_spec",
+        "project_upsert_criterion", "project_record_decision", "project_upsert_gap",
+        "project_sync_modules", "project_upsert_note", "project_migrate_legacy",
     }
-    assert len(listed_names) == 18
+    assert len(listed_names) == 28
     assert listed_names == expected_mcp_tools
+
+
+def test_project_10_tools_cli_mcp_parity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    ws_cli, ws_mcp = tmp_path / "p_cli", tmp_path / "p_mcp"
+    for ws in (ws_cli, ws_mcp):
+        (ws / "src").mkdir(parents=True)
+        (ws / "src" / "app_policy.py").write_text("# Role: policy\ndef ok() -> bool:\n    return True\n", encoding="utf-8")
+
+    pairs = [
+        (["project", "init", "--workspace", str(ws_cli), "--name", "demo", "--stack", "python"], "project_init", {"workspace": str(ws_mcp), "name": "demo", "stack": "python"}),
+        (["project", "upsert-vision", "--workspace", str(ws_cli), "--id", "V1", "--milestone", "M1", "--domain", "core", "--title", "Visao"], "project_upsert_vision", {"workspace": str(ws_mcp), "id": "V1", "milestone": "M1", "domain": "core", "title": "Visao"}),
+        (["project", "upsert-spec", "--workspace", str(ws_cli), "--id", "S1", "--title", "Spec 1", "--status", "active"], "project_upsert_spec", {"workspace": str(ws_mcp), "id": "S1", "title": "Spec 1", "status": "active"}),
+        (["project", "upsert-criterion", "--workspace", str(ws_cli), "--id", "C1", "--spec-id", "S1", "--given-when-then", "Given X When Y Then Z"], "project_upsert_criterion", {"workspace": str(ws_mcp), "id": "C1", "spec_id": "S1", "given_when_then": "Given X When Y Then Z"}),
+        (["project", "record-decision", "--workspace", str(ws_cli), "--id", "D1", "--title", "Dec 1", "--rationale", "Motivo"], "project_record_decision", {"workspace": str(ws_mcp), "id": "D1", "title": "Dec 1", "rationale": "Motivo"}),
+        (["project", "upsert-gap", "--workspace", str(ws_cli), "--id", "G1", "--title", "Gap 1", "--spec-id", "S1", "--blocking", "false"], "project_upsert_gap", {"workspace": str(ws_mcp), "id": "G1", "title": "Gap 1", "spec_id": "S1", "blocking": False}),
+        (["project", "sync-modules", "--workspace", str(ws_cli)], "project_sync_modules", {"workspace": str(ws_mcp)}),
+        (["project", "upsert-note", "--workspace", str(ws_cli), "--id", "N1", "--kind", "pattern", "--topic", "Padrao", "--body", "Detalhe"], "project_upsert_note", {"workspace": str(ws_mcp), "id": "N1", "kind": "pattern", "topic": "Padrao", "body": "Detalhe"}),
+        (["project", "query", "--workspace", str(ws_cli), "--sql", "SELECT id, title FROM specs ORDER BY id"], "project_query", {"workspace": str(ws_mcp), "sql": "SELECT id, title FROM specs ORDER BY id"}),
+        (["project", "migrate-legacy", "--workspace", str(ws_cli)], "project_migrate_legacy", {"workspace": str(ws_mcp)}),
+    ]
+    for cli_args, mcp_name, mcp_args in pairs:
+        cli_res = _run_cli_inproc(cli_args, capsys)
+        mcp_res = _call_mcp_tool(mcp_name, mcp_args)
+        assert cli_res["ok"] is True and mcp_res["ok"] is True
+        assert set(cli_res.keys()) == set(mcp_res.keys())
+
+
+def test_dag_tasks_save_mcp_cli_and_legacy_migration_into_project_db(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sample_tasks = [
+        {"id": "01", "title": "Base", "files": ["src/a.py"], "depends_on": [], "status": "pending", "suggested_agent": "coder"},
+        {"id": "02", "title": "Final", "files": ["src/b.py"], "depends_on": ["01"], "status": "pending", "suggested_agent": "test-engineer"},
+    ]
+
+    # 1) MCP tasks_status(save_tasks=[...]) exige project store (negativo) e persiste após project_init (positivo)
+    ws_store = tmp_path / "dag_store"
+    ws_store.mkdir()
+    no_store = _call_mcp_tool("tasks_status", {"workspace": str(ws_store), "feature": "f-mcp", "save_tasks": sample_tasks})
+    assert no_store["ok"] is False and no_store["persisted"] is False
+    assert _call_mcp_tool("project_init", {"workspace": str(ws_store), "name": "dag-store"})["ok"] is True
+    mcp_saved = _call_mcp_tool("tasks_status", {"workspace": str(ws_store), "feature": "f-mcp", "save_tasks": sample_tasks})
+    assert mcp_saved["ok"] is True and mcp_saved["persisted"] is True and mcp_saved["upserted_count"] == 2 and mcp_saved["total"] == 2
+    mcp_q = _call_mcp_tool("project_query", {"workspace": str(ws_store), "sql": "SELECT subtask_id FROM tasks WHERE feature='f-mcp' ORDER BY subtask_id"})
+    assert [r["subtask_id"] for r in mcp_q["rows"]] == ["01", "02"]
+    dep_q = _call_mcp_tool("project_query", {"workspace": str(ws_store), "sql": "SELECT subtask_id, depends_on FROM task_dependencies WHERE feature='f-mcp'"})
+    assert dep_q["rows"] == [{"subtask_id": "02", "depends_on": "01"}]
+
+    # 2) CLI suite-cli tasks save --workspace ... --feature ... --tasks-json ... gravando em .agents/project.db
+    cli_saved = _run_cli_inproc(["tasks", "save", "--workspace", str(ws_store), "--feature", "f-cli", "--tasks-json", json.dumps(sample_tasks)], capsys)
+    assert cli_saved["ok"] is True and cli_saved["persisted"] is True and cli_saved["upserted_count"] == 2
+    cli_stat = _run_cli_inproc(["tasks", "status", "--workspace", str(ws_store), "--feature", "f-cli"], capsys)
+    assert cli_stat["ok"] is True and cli_stat["total"] == 2
+    cli_q = _run_cli_inproc(["project", "query", "--workspace", str(ws_store), "--sql", "SELECT subtask_id FROM tasks WHERE feature='f-cli' ORDER BY subtask_id"], capsys)
+    assert [r["subtask_id"] for r in cli_q["rows"]] == ["01", "02"]
+    cli_dep = _run_cli_inproc(["project", "query", "--workspace", str(ws_store), "--sql", "SELECT subtask_id, depends_on FROM task_dependencies WHERE feature='f-cli'"], capsys)
+    assert cli_dep["rows"] == [{"subtask_id": "02", "depends_on": "01"}]
+    bad_cli = _run_cli_inproc(["tasks", "save", "--workspace", str(ws_store), "--feature", "f-cli", "--tasks-json", "{}"], capsys)
+    assert bad_cli["ok"] is False
+
+    # 3) project_migrate_legacy importando .tmp/tasks/<feature>/tasks.json para .agents/project.db
+    ws_mig = tmp_path / "dag_mig"
+    legacy_dir = ws_mig / ".tmp" / "tasks" / "f-leg"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "tasks.json").write_text(json.dumps({"feature": "f-leg", "subtasks": sample_tasks}), encoding="utf-8")
+    mig_res = _call_mcp_tool("project_migrate_legacy", {"workspace": str(ws_mig)})
+    assert mig_res["ok"] is True and mig_res["migrated"]["tasks"] == 2
+    mig_q = _call_mcp_tool("project_query", {"workspace": str(ws_mig), "sql": "SELECT subtask_id FROM tasks WHERE feature='f-leg' ORDER BY subtask_id"})
+    assert [r["subtask_id"] for r in mig_q["rows"]] == ["01", "02"]
+    mig_stat = _call_mcp_tool("tasks_status", {"workspace": str(ws_mig), "feature": "f-leg"})
+    assert mig_stat["ok"] is True and mig_stat["total"] == 2
+

@@ -12,10 +12,13 @@ from suite.adapters.verification_state_adapter import (
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.agent_gate_policy import (
     missing_or_stale_reviews,
+    normalize_agent_role,
     requires_independent_reviews,
+    validate_review_verdict_submission,
 )
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
 from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.services.project_gate_service import validate_and_record_project_review
 
 
 def collect_candidate_code_files(tree_state: dict[str, Any], _workspace_paths: list[str] | None = None) -> list[str]:
@@ -78,15 +81,43 @@ def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> di
 
 
 def submit_review_verdict(
-    workspace: str, conv_id: str, reviewer_role: str, verdict: str, summary: str = ""
+    workspace: str,
+    conv_id: str,
+    reviewer_role: str,
+    verdict: str,
+    summary: str = "",
+    *,
+    spec_id: str | None = None,
+    evidence: dict[str, Any] | None = None,
+    gaps: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Registra laudo criptográfico de subagente revisor contra o SHA-256 atual dos arquivos."""
+    """Valida anti-spoofing, evidência e portões matemáticos antes de registrar veredito assinado."""
     vstore = VerificationStoreAdapter()
-    root_id, _ = vstore.resolve_tree_identity(conv_id)
+    root_id, actual_role = vstore.resolve_tree_identity(conv_id)
+    spoof_err = validate_review_verdict_submission(
+        conv_id=conv_id, root_session_id=root_id, actual_session_role=actual_role,
+        claimed_reviewer_role=reviewer_role, verdict=verdict,
+    )
+    if spoof_err:
+        return {"ok": False, "error": spoof_err}
+
+    norm_role = normalize_agent_role(reviewer_role)
     tstate = vstore.get_tree_state(root_id)
+    for existing_role, rec in (tstate.get("verdicts") or {}).items():
+        if existing_role != norm_role and rec.get("reviewer_conv_id") == conv_id:
+            return {"ok": False, "error": f"Anti-Spoofing: conversa '{conv_id}' já assinou como '{existing_role}'."}
+
     candidates = collect_candidate_code_files(tstate, [workspace])
     _, digest = vstore.compute_candidate_entries_and_digest(candidates)
-    return vstore.record_signed_verdict(conv_id, reviewer_role, verdict, digest, summary)
+    ok_proj, proj_msg, proj_meta = validate_and_record_project_review(
+        workspace=workspace, spec_id=spec_id, files_digest=digest, reviewer_role=norm_role,
+        reviewer_conv_id=conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
+    )
+    if not ok_proj:
+        return {"ok": False, "error": proj_msg, **proj_meta}
+
+    res = vstore.record_signed_verdict(conv_id, reviewer_role, verdict, digest, summary)
+    return {**res, **proj_meta} if (res.get("ok") and proj_meta) else res
 
 
 def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:

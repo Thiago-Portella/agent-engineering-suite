@@ -3,7 +3,9 @@
 
 from typing import Any
 
-TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
+from suite.policies.project_mcp_tools_catalog import PROJECT_TOOLS_CATALOG
+
+CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "name": "suite_status",
         "description": "Retorna versão, estado de $PLUGIN_DATA/.venv, pacotes ativos e status do auto-updater Git.",
@@ -50,6 +52,17 @@ TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "reviewer_role": {"type": "string", "enum": ["spec-reviewer", "security-reviewer"]},
                 "verdict": {"type": "string", "enum": ["APPROVED", "REJECTED"]},
                 "summary": {"type": "string", "default": ""},
+                "spec_id": {"type": "string"},
+                "evidence": {
+                    "type": "object",
+                    "properties": {
+                        "reachability": {"type": "array", "items": {"type": "string"}},
+                        "orphans_checked": {"type": "boolean"},
+                        "vision_alignment": {"type": "string"},
+                        "e2e_evidence": {"type": "string"},
+                    },
+                },
+                "gaps": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["conv_id", "reviewer_role", "verdict"],
         },
@@ -115,12 +128,13 @@ TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tasks_status",
-        "description": "Retorna progresso agregado e integridade do grafo DAG de subtarefas em .tmp/tasks/<feature>.",
+        "description": "Retorna progresso agregado e integridade do DAG de subtarefas (.agents/project.db ou .tmp/tasks/<feature>). Se save_tasks for informado, persiste as subtarefas em .agents/project.db antes de retornar o status atualizado.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace": {"type": "string", "default": "."},
                 "feature": {"type": "string"},
+                "save_tasks": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["feature"],
         },
@@ -196,3 +210,5 @@ TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
         },
     },
 )
+
+TOOLS_CATALOG: tuple[dict[str, Any], ...] = (*CORE_TOOLS_CATALOG, *PROJECT_TOOLS_CATALOG)

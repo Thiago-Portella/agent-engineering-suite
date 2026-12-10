@@ -22,6 +22,10 @@ logs/
 *.db-wal
 *.db-shm
 *.sqlite
+.agents/project.db
+.agents/project.db-wal
+.agents/project.db-shm
+!.agents/project.sql
 .tmp/
 .verification_session_state.json
 .sandbox_session_state.json

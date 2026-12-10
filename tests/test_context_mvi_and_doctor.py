@@ -13,11 +13,7 @@ import suite.adapters.workspace_session_adapter as session_adapter
 import suite.services.workspace_doctor_service as doctor_service
 from suite.controllers.mcp_server import dispatch_mcp_tool
 from suite.controllers.suite_cli import main as cli_main
-from suite.policies.context_mvi_policy import (
-    audit_plugin_catalog_sync,
-    format_session_start_hint,
-    validate_mvi_context,
-)
+from suite.policies.context_mvi_policy import audit_plugin_catalog_sync, format_session_start_hint, validate_mvi_context
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.workspace_doctor_service import workspace_doctor
 
@@ -90,14 +86,8 @@ def test_validate_mvi_context_detects_line_limit_header_nav_and_codebase_violati
 
 
 @settings(max_examples=20, deadline=None)
-@given(
-    max_lines=st.integers(min_value=5, max_value=40),
-    extra_lines=st.integers(min_value=0, max_value=50),
-    include_header=st.booleans(),
-)
-def test_property_validate_mvi_context_line_and_header_invariants(
-    max_lines: int, extra_lines: int, include_header: bool
-) -> None:
+@given(max_lines=st.integers(min_value=5, max_value=40), extra_lines=st.integers(min_value=0, max_value=50), include_header=st.booleans())
+def test_property_validate_mvi_context_line_and_header_invariants(max_lines: int, extra_lines: int, include_header: bool) -> None:
     first_line = VALID_HEADER if include_header else "# Sem cabeçalho"
     body_lines = [first_line] + [f"item {i}" for i in range(extra_lines)]
     total_lines = len(body_lines)
@@ -229,3 +219,21 @@ def test_session_start_hook_mvi_hint_and_empty_workspace_behavior(
     healthy_out = dispatch_hook_event("session-start", {"conversationId": "c3", "workspacePaths": [str(tmp_path)]})
     assert healthy_out.get("decision") != "deny"
     assert ".agents/context/" not in str(healthy_out.get("systemMessage", ""))
+
+
+def test_clean_cut_project_db_passes_mvi_detector_stop_guard_and_doctor(fast_git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+    from suite.services.project_db_service import project_init
+    from suite.services.session_lifecycle_service import evaluate_mvi_stop_guard
+
+    monkeypatch.setattr(doctor_service, "get_suite_status", lambda: {"venv": {"ready": True}, "active_python": "py", "version": "1.0"})
+    monkeypatch.setattr(session_adapter, "presence_db_path", lambda: fast_git_repo / ".tmp" / "clean_presence.db")
+    project_init(str(fast_git_repo), name="clean-cut", stack="python")
+    assert not (fast_git_repo / ".agents" / "context").exists()
+    assert session_adapter.has_mvi_context_dir(str(fast_git_repo)) is True
+    assert doctor_service.build_session_start_workspace_hint([str(fast_git_repo)]) == ""
+    doc = workspace_doctor(str(fast_git_repo))
+    assert doc["mvi"]["status"] == "sqlite_first" and doc["mvi"]["ok"] is True and doc["severity"] == "healthy"
+    VerificationStoreAdapter().mark_tree_dirty("cc-doc", str(fast_git_repo / "src" / "a.py"))
+    VerificationStoreAdapter().mark_tree_verified("cc-doc", "pytest", "ok")
+    assert evaluate_mvi_stop_guard({"conversationId": "cc-doc", "workspacePaths": [str(fast_git_repo)], "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}) == {"decision": "allow"}

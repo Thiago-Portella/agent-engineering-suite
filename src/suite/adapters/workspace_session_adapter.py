@@ -49,11 +49,28 @@ def is_existing_workspace_dir(workspace: str) -> bool:
     return not ws_root.is_symlink() and ws_root.is_dir()
 
 
-def has_mvi_context_dir(workspace: str) -> bool:
-    """Checagem O(1) sem travessia indicando se o workspace possui .agents/context/ ou .oac.json."""
+def has_project_db_store(workspace: str) -> bool:
+    """Checagem O(1) indicando se o workspace possui .agents/project.db ou .agents/project.sql."""
     ws_root = Path(workspace)
     if not ws_root.is_dir():
         return False
+    agents_dir = ws_root / ".agents"
+    if agents_dir.is_symlink() or not agents_dir.is_dir():
+        return False
+    for fname in ("project.db", "project.sql"):
+        candidate = agents_dir / fname
+        if not candidate.is_symlink() and candidate.is_file():
+            return True
+    return False
+
+
+def has_mvi_context_dir(workspace: str) -> bool:
+    """Checagem O(1) indicando presença de .agents/project.db|.sql (SQLite-first) ou MVI legado."""
+    ws_root = Path(workspace)
+    if not ws_root.is_dir():
+        return False
+    if has_project_db_store(workspace):
+        return True
     ctx_dir = ws_root / ".agents" / "context"
     if not ctx_dir.is_symlink() and ctx_dir.is_dir():
         return True
