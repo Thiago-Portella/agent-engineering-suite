@@ -28,9 +28,21 @@ _CONV_ID_KV_RE = re.compile(
     r"""(?:conversation[_-]?id|conversationId|child[_-]?conversation[_-]?id)\s*["':=]+\s*["']?([A-Za-z0-9_.:-]{4,})""",
     re.IGNORECASE,
 )
-_ROLE_KEYS = ("TypeName", "typeName", "type_name", "agent_role", "role", "name")
+_ROLE_KEYS = (
+    "TypeName", "typeName", "type_name", "subagent_type", "subagentType",
+    "agent_role", "agentRole", "agentName", "role", "name",
+)
 _ID_KEYS = ("conversationId", "conversation_id", "child_conversation_id", "childConversationId", "id")
-_RESULT_KEYS = ("toolResult", "toolResponse", "toolOutput", "response", "result", "output")
+_RESULT_KEYS = (
+    "toolResult", "tool_result", "toolResponse", "tool_response",
+    "toolOutput", "tool_output", "response", "result", "output", "content", "text",
+)
+_INPUT_KEYS = ("tool_input", "toolInput", "args", "arguments", "input")
+_SKIP_FALLBACK_KEYS = frozenset({
+    "conversationId", "conversation_id", "session_id", "sessionId", "root_session_id",
+    "rootSessionId", "workspacePaths", "workspace_paths", "toolCall", "tool_call",
+    "tool_input", "toolInput", "args", "arguments", "input",
+})
 
 
 def ensure_bindings_schema(conn: sqlite3.Connection) -> None:
@@ -63,17 +75,35 @@ def _extract_role(mapping: Any) -> str:
     return ""
 
 
-def _extract_child_id(value: Any, depth: int = 0) -> str:
+def _extract_embedded_json_id(text: str, depth: int, exclude_ids: frozenset[str]) -> str:
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        pos = text.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            parsed, end_pos = decoder.raw_decode(text, pos)
+        except (json.JSONDecodeError, ValueError):
+            idx = pos + 1
+            continue
+        if hit := _extract_child_id(parsed, depth + 1, exclude_ids):
+            return hit
+        idx = max(end_pos, pos + 1)
+    return ""
+
+
+def _extract_child_id(value: Any, depth: int = 0, exclude_ids: frozenset[str] = frozenset()) -> str:
     if depth > 6 or value is None:
         return ""
     if isinstance(value, dict):
         for key in _ID_KEYS:
             cand = value.get(key)
-            if isinstance(cand, str) and cand.strip():
-                return cand.strip()
-        return next((hit for v in value.values() if (hit := _extract_child_id(v, depth + 1))), "")
+            if isinstance(cand, str) and (clean := cand.strip()) and clean not in exclude_ids:
+                return clean
+        return next((hit for v in value.values() if (hit := _extract_child_id(v, depth + 1, exclude_ids))), "")
     if isinstance(value, list):
-        return next((hit for item in value if (hit := _extract_child_id(item, depth + 1))), "")
+        return next((hit for item in value if (hit := _extract_child_id(item, depth + 1, exclude_ids))), "")
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -83,12 +113,17 @@ def _extract_child_id(value: Any, depth: int = 0) -> str:
                 parsed = json.loads(text)
             except (json.JSONDecodeError, ValueError):
                 parsed = None
-            if parsed is not None and (hit := _extract_child_id(parsed, depth + 1)):
+            if parsed is not None and (hit := _extract_child_id(parsed, depth + 1, exclude_ids)):
                 return hit
-        if kv := _CONV_ID_KV_RE.search(text):
-            return kv.group(1).strip()
-        if uid := _UUID_RE.search(text):
-            return uid.group(0)
+        elif "{" in text and "}" in text:
+            if hit := _extract_embedded_json_id(text, depth, exclude_ids):
+                return hit
+        for match in _CONV_ID_KV_RE.finditer(text):
+            if (cand := match.group(1).strip()) and cand not in exclude_ids:
+                return cand
+        for match in _UUID_RE.finditer(text):
+            if (cand := match.group(0)) not in exclude_ids:
+                return cand
     return ""
 
 
@@ -97,15 +132,26 @@ def extract_subagent_binding_from_post_tool(payload: dict[str, Any]) -> tuple[st
     if not isinstance(payload, dict):
         return None
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    role = _extract_role(args) or _extract_role(tool_input) or _extract_role(tool_call)
+    if not tool_call and isinstance(payload.get("tool_call"), dict):
+        tool_call = payload["tool_call"]
+    role_sources: list[Any] = [tool_call.get("args"), tool_call.get("arguments"), tool_call.get("input")]
+    role_sources.extend(payload.get(k) for k in _INPUT_KEYS)
+    role_sources.append(tool_call)
+    role = next((r for src in role_sources if (r := _extract_role(src))), "")
     if not role:
         return None
+    parent_ids = frozenset(
+        str(payload.get(k) or "").strip()
+        for k in ("conversationId", "conversation_id", "session_id", "sessionId")
+        if str(payload.get(k) or "").strip()
+    )
     for container in (payload, tool_call):
         for key in _RESULT_KEYS:
-            if key in container and (child_id := _extract_child_id(container.get(key))):
+            if key in container and (child_id := _extract_child_id(container.get(key), exclude_ids=parent_ids)):
                 return child_id, role
+    for key, val in payload.items():
+        if key not in _SKIP_FALLBACK_KEYS and (child_id := _extract_child_id(val, exclude_ids=parent_ids)):
+            return child_id, role
     return None
 
 
@@ -139,12 +185,14 @@ class SubagentBindingAdapter:
                     (clean_root, norm_role, clean_child),
                 )
                 conn.execute("COMMIT")
-                return {
-                    "child_conversation_id": clean_child,
-                    "root_session_id": clean_root,
-                    "agent_role": norm_role,
-                    "updated_existing_session": cur.rowcount > 0,
-                }
+                updated = cur.rowcount > 0
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self.store.mark_initialized()
+        return {
+            "child_conversation_id": clean_child,
+            "root_session_id": clean_root,
+            "agent_role": norm_role,
+            "updated_existing_session": updated,
+        }

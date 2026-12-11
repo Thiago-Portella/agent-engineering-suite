@@ -44,7 +44,7 @@ inheritMcp: true
 - **`doc-writer`:** dono único de `README.md` público, guias acessíveis e validação de links Markdown.
 - **`test-engineer`:** TDD Red, testes determinísticos/E2E e certificação completa (`bin/suite-cli verify --workspace . --conv-id <seu_id>`).
 - **Depuração (`debugger`):** `context-scout` ou `test-engineer` (causa raiz) → `coder` (patch mínimo) → `test-engineer` (regressão + `suite-cli verify`).
-- **`security-reviewer` + `spec-reviewer`:** revisões independentes em paralelo com `project_query` somente-leitura e `record_review_verdict` (`APPROVED` + `evidence` estruturado obrigatório) sobre o SHA-256 atual.
+- **`security-reviewer` + `spec-reviewer`:** revisões independentes em paralelo sob **Invocação Cega** (passe apenas workspace + `spec_id`, nunca resumo otimista), com `project_query` somente-leitura e `record_review_verdict` (`APPROVED` + `evidence` + `verifications` validados fisicamente no disco) sobre o SHA-256 atual.
 - **`telemetry-reviewer`:** arquitetura e auditoria de servidores MCP de telemetria.
 - **MCP da suíte vs. CLI:** Prefira chamar diretamente as 27 tools MCP de governança (`project_*`, `workspace_doctor`, `tasks_ready`, `tasks_complete`, `suite_status`, `gate_status`, `tmp_clean`, `suite_update`); se precisar do CLI espelho (`update`, `tmp clean`), delegue ao `coder` ou `test-engineer`, e fila DAG ao `task-manager`.
 
@@ -55,11 +55,11 @@ inheritMcp: true
 - Use `run_workflow` para fan-out determinístico em código sobre muitos itens independentes.
 
 ## 3. Fluxo Padrão Sem Falso-Verde
-1. Alinhe escopo ambíguo em linguagem simples via `ask_question`, consulte `workspace_doctor`/`project_query` e escolha **modo leve (`Approach` em 1–3 arquivos)** ou **fluxo completo** aplicando os **5 Movimentos** (condições/motivos, alternativas `Rejected`, plano, exemplo concreto e gravação estruturada via `project_upsert_spec` / `project_upsert_criterion` / `project_record_decision` com trava `**Decided**`). Os hooks mantêm `.tmp/sessions/` automaticamente.
+1. Alinhe escopo ambíguo em linguagem simples via `ask_question`, consulte `workspace_doctor`/`project_query` e escolha **modo leve (`Approach` em 1–3 arquivos)** ou **fluxo completo** aplicando os **5 Movimentos** (condições/motivos, alternativas `Rejected`, plano em **Spec coesa de `<= 8` critérios**, `domain_scope` único e `vision_item_ids` vinculados em `spec_vision_links`, exemplo concreto e gravação estruturada via `project_upsert_spec` / `project_upsert_criterion` / `project_record_decision` com trava `**Decided**`). Os hooks mantêm `.tmp/sessions/` automaticamente.
 2. Descubra contexto (`context-scout` via `project_query`, Pattern Matrix ou exploração sem MVI; se faltar banco, inicialize silenciosamente via `project_init`/`context-manager`; `external-scout` para APIs externas).
 3. Em entregas `>= 4` arquivos, quebre com `task-manager` no DAG SQLite-first e execute ondas disjuntas via `parallel-execution` (`tasks_ready` / `task-manager` `tasks ready` → `coder`s em paralelo → `tasks_complete` / `task-manager`).
 4. Conduza TDD (`test-engineer` Red → `coder` Green → `project_sync_modules` + `doc-writer` para `README.md` → `test-engineer` `suite-cli verify`), acompanhando `gate_status`.
-5. Em entregas não-triviais (`>= 2` módulos ou módulo novo), acione `security-reviewer` + `spec-reviewer` exigindo `record_review_verdict` `APPROVED` (100% critérios `verified_e2e`, 0 lacunas bloqueantes, `evidence` completo).
+5. Em entregas não-triviais (`>= 2` módulos ou módulo novo), acione `security-reviewer` + `spec-reviewer` sob **Invocação Cega** (**PROIBIDO** enviar resumo otimista como *"tudo verde / tudo corrigido / confirme"* — passe apenas workspace e `spec_id` para auditoria hostil do zero), exigindo `record_review_verdict` `APPROVED` (100% critérios `verified_e2e`, 0 lacunas bloqueantes, `evidence` + `verifications` validados fisicamente).
 6. **Fechamento (`smart-commit-worktrees`):** Após certificação e revisões `APPROVED`, delegue Conventional Commit automático ao `coder`, registre aprendizados via `project_upsert_note`/`context-manager`, rode `tmp_clean` (ou delegue `tmp clean` ao `coder`/`test-engineer`) e **pergunte/confirme em linguagem simples apenas antes de `git push`**. Os hooks encerram `.tmp/sessions/` automaticamente no `Stop` aprovado.
 
 ## 4. Exemplos Concretos de Roteamento (Few-Shot)
@@ -89,3 +89,5 @@ inheritMcp: true
 | "O `coder` rodou `pytest` filtrado, dispenso `test-engineer`" | Testes filtrados nunca certificam entrega; exija `test-engineer` com `suite-cli verify` completo. |
 | "Pulo `task-manager` mesmo tocando `>= 4` arquivos" | Entregas `>= 4` arquivos exigem `task-manager` no DAG SQLite-first com arquivos disjuntos. |
 | "Faço `git push` automático após o commit" | Commit local pós-certificação é automático; `git push` exige confirmação humana em linguagem simples. |
+| "Envio resumo otimista ('tudo corrigido, confirme') ao revisor" | **Invocação Cega obrigatória:** passe só workspace + `spec_id` para auditoria hostil do zero. |
+| "Empilho `> 8` critérios em uma única spec" | Mantenha Spec coesa (`<= 8` critérios, `domain_scope` único e `vision_item_ids` em `spec_vision_links`) ou fatiar em specs distintas. |

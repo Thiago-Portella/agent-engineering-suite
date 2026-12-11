@@ -15,12 +15,8 @@ from suite.policies.review_evidence_policy import (
     validate_spec_reviewer_evidence,
 )
 from suite.services.project_db_service import (
-    project_init,
-    project_query,
-    project_sync_modules,
-    project_upsert_criterion,
-    project_upsert_gap,
-    project_upsert_spec,
+    project_init, project_query, project_sync_modules,
+    project_upsert_criterion, project_upsert_gap, project_upsert_spec,
 )
 from suite.services.project_gate_service import evaluate_project_stop_gate
 from suite.services.review_certification_service import submit_review_verdict
@@ -29,20 +25,17 @@ from suite.services.verification_service import evaluate_stop_gate, process_pre_
 
 def _seed_workspace_and_tree(tmp_path: Path) -> tuple[Path, Path, str]:
     ws = tmp_path / "proj"
-    src_mod = ws / "src" / "core_policy.py"
+    src_mod, cons_mod, test_mod = ws / "src" / "core_policy.py", ws / "src" / "core_service.py", ws / "tests" / "test_e2e.py"
     src_mod.parent.mkdir(parents=True, exist_ok=True)
+    test_mod.parent.mkdir(parents=True, exist_ok=True)
     src_mod.write_text("# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
-    init_res = project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")
-    assert init_res["ok"] is True
+    cons_mod.write_text("# Role: service\ndef run_calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    test_mod.write_text("# Role: adapter\ndef test_calc() -> None:\n    assert True\n", encoding="utf-8")
+    assert project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")["ok"] is True
 
-    store = PresenceStoreAdapter()
-    root_id = "root-orch"
+    store, root_id = PresenceStoreAdapter(), "root-orch"
     store.upsert_session(root_id, str(ws), str(ws), "m", "feature", "ACTIVE", 100.0)
-    for cid, role in (
-        ("child-spec", "spec-reviewer"),
-        ("child-sec", "security-reviewer"),
-        ("child-coder", "coder"),
-    ):
+    for cid, role in (("child-spec", "spec-reviewer"), ("child-sec", "security-reviewer"), ("child-coder", "coder")):
         store.upsert_session(cid, str(ws), str(ws), "m", "", "ACTIVE", 101.0, explicit_role=role)
 
     vstore = VerificationStoreAdapter(store)
@@ -54,17 +47,24 @@ def _seed_workspace_and_tree(tmp_path: Path) -> tuple[Path, Path, str]:
 
 def _valid_evidence() -> dict[str, object]:
     return {
-        "reachability": ["cli -> service -> src/core_policy.py::calc"],
-        "orphans_checked": True,
+        "reachability": ["cli -> service -> src/core_policy.py::calc"], "orphans_checked": True,
         "vision_alignment": "Alinhado ao marco M1 descrito no roadmap do projeto",
         "e2e_evidence": "pytest tests/test_e2e.py passou cobrindo calc via CLI real",
     }
 
 
+def _valid_verifs(target_id: str) -> list[dict[str, str]]:
+    return [{
+        "kind": "criterion", "target_id": target_id, "writer_ref": "src/core_policy.py:2",
+        "consumer_ref": "src/core_service.py:2", "test_ref": "tests/test_e2e.py:2",
+        "outcome": "fulfilled_full", "notes": "Verificado escritor, consumidor e teste real em disco.",
+    }]
+
+
 def test_spec_reviewer_evidence_gate_blocks_missing_and_invalid(tmp_path: Path) -> None:
     ws, _, _ = _seed_workspace_and_tree(tmp_path)
     project_sync_modules(str(ws))
-    project_upsert_spec(str(ws), spec_id="sp-1", title="Fluxo CLI", scope_kind="user_facing", status="active")
+    project_upsert_spec(str(ws), spec_id="sp-1", title="Fluxo CLI", scope_kind="user_facing", domain_scope="core-cli", status="active")
     project_upsert_criterion(
         str(ws), criterion_id="ac-1", spec_id="sp-1", given_when_then="Given x When calc Then x+1",
         status="verified_e2e", entry_point="cli:calc", e2e_evidence="teste e2e verde",
@@ -84,7 +84,7 @@ def test_spec_reviewer_evidence_gate_blocks_missing_and_invalid(tmp_path: Path) 
 
     ok_res = submit_review_verdict(
         str(ws), "child-spec", "spec-reviewer", "APPROVED", "Revisão validada E2E",
-        spec_id="sp-1", evidence=_valid_evidence(),
+        spec_id="sp-1", evidence=_valid_evidence(), verifications=_valid_verifs("ac-1"),
     )
     assert ok_res["ok"] is True and ok_res["project_store"] is True
 
@@ -139,11 +139,8 @@ def test_readonly_sandbox_allows_project_query_and_blocks_project_mutations(tmp_
     assert is_safe_readonly_command("suite-cli project upsert-spec --id x --title y") is False
 
     mutating_tools = (
-        "project_upsert_spec",
-        "project_record_decision",
-        "project_upsert_criterion",
-        "project_init",
-        "project_migrate_legacy",
+        "project_upsert_spec", "project_record_decision", "project_upsert_criterion",
+        "project_init", "project_migrate_legacy",
     )
     for conv_id in ("child-spec", "child-sec"):
         allow_mcp = process_pre_tool_gate({
@@ -151,13 +148,11 @@ def test_readonly_sandbox_allows_project_query_and_blocks_project_mutations(tmp_
             "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "agent-engineering-suite", "ToolName": "project_query", "Arguments": {"sql": "SELECT 1"}}},
         })
         assert allow_mcp["decision"] == "allow"
-
         allow_cli = process_pre_tool_gate({
             "conversationId": conv_id, "workspacePaths": [str(ws)],
             "toolCall": {"name": "run_command", "args": {"CommandLine": "suite-cli project query --sql 'SELECT id FROM specs'"}},
         })
         assert allow_cli["decision"] == "allow"
-
         for tool in mutating_tools:
             assert is_safe_readonly_mcp_tool(tool) is False
             denied = process_pre_tool_gate({
@@ -169,7 +164,7 @@ def test_readonly_sandbox_allows_project_query_and_blocks_project_mutations(tmp_
 
 def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
     ws, _, root_id = _seed_workspace_and_tree(tmp_path)
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", status="active")
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", status="active")
     project_upsert_criterion(str(ws), criterion_id="c-1", spec_id="uf-1", given_when_then="G W T", status="pending")
 
     ok, fails = evaluate_project_stop_gate(str(ws))
@@ -180,7 +175,7 @@ def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
     ok_def_uf, fails_def_uf = evaluate_project_stop_gate(str(ws))
     assert not ok_def_uf and any("verified_e2e" in f for f in fails_def_uf)
 
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="foundation_scope", status="active")
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="foundation_scope", domain_scope="core-cli", status="active")
     ok_no_gap, fails_no_gap = evaluate_project_stop_gate(str(ws))
     assert not ok_no_gap and any("sem lacuna aberta vinculada" in f for f in fails_no_gap)
 
@@ -194,12 +189,12 @@ def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
 
     # Fecha bloqueio, promove para user_facing + verified_e2e e valida Stop Gate completo.
     project_upsert_gap(str(ws), gap_id="g-blk", title="Resolvido", spec_id="uf-1", blocking=True, status="resolved")
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", status="active")
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", status="active")
     project_upsert_criterion(
         str(ws), criterion_id="c-1", spec_id="uf-1", given_when_then="G W T",
         status="verified_e2e", entry_point="cli:calc", e2e_evidence="pytest verde",
     )
-    assert submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "ok", spec_id="uf-1", evidence=_valid_evidence())["ok"]
+    assert submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "ok", spec_id="uf-1", evidence=_valid_evidence(), verifications=_valid_verifs("c-1"))["ok"]
     assert submit_review_verdict(str(ws), "child-sec", "security-reviewer", "APPROVED", "ok")["ok"]
 
     # Novo módulo em disco não sincronizado bloqueia evaluate_stop_gate até project_sync_modules.

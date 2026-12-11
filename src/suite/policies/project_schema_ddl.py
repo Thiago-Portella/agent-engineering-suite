@@ -27,11 +27,19 @@ CREATE TABLE IF NOT EXISTS specs (
     title TEXT NOT NULL,
     milestone TEXT NOT NULL DEFAULT '',
     scope_kind TEXT NOT NULL DEFAULT 'user_facing',
+    domain_scope TEXT NOT NULL DEFAULT '',
     proposal TEXT NOT NULL DEFAULT '',
     tech_notes TEXT NOT NULL DEFAULT '',
     rejected_alternatives TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'draft',
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spec_vision_links (
+    spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE,
+    vision_item_id TEXT NOT NULL REFERENCES vision_items(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (spec_id, vision_item_id)
 );
 
 CREATE TABLE IF NOT EXISTS acceptance_criteria (
@@ -122,18 +130,33 @@ CREATE TABLE IF NOT EXISTS review_audits (
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_criteria_spec
-    ON acceptance_criteria(spec_id);
+CREATE TABLE IF NOT EXISTS review_verifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE,
+    reviewer_conv_id TEXT NOT NULL,
+    reviewer_role TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('criterion', 'vision', 'promise')),
+    target_id TEXT NOT NULL,
+    writer_ref TEXT NOT NULL,
+    consumer_ref TEXT NOT NULL,
+    test_ref TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('fulfilled_full', 'simplified_with_cut', 'not_met')),
+    notes TEXT NOT NULL DEFAULT '',
+    files_digest TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT ''
+);
 
-CREATE INDEX IF NOT EXISTS idx_gaps_status_blocking
-    ON reachability_gaps(status, blocking);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_feature_status
-    ON tasks(feature, status);
-
-CREATE INDEX IF NOT EXISTS idx_reviews_spec_digest
-    ON review_audits(spec_id, files_digest);
+CREATE INDEX IF NOT EXISTS idx_criteria_spec ON acceptance_criteria(spec_id);
+CREATE INDEX IF NOT EXISTS idx_gaps_status_blocking ON reachability_gaps(status, blocking);
+CREATE INDEX IF NOT EXISTS idx_tasks_feature_status ON tasks(feature, status);
+CREATE INDEX IF NOT EXISTS idx_reviews_spec_digest ON review_audits(spec_id, files_digest);
+CREATE INDEX IF NOT EXISTS idx_review_verifications_spec ON review_verifications(spec_id, reviewer_role);
 """
+
+# Migrações idempotentes de colunas para bancos existentes antes da tabela specs receber domain_scope.
+PROJECT_SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("specs", "domain_scope", "ALTER TABLE specs ADD COLUMN domain_scope TEXT NOT NULL DEFAULT ''"),
+)
 
 # Ordem topológica de FKs garantindo reimportação determinística de .agents/project.sql.
 DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
@@ -146,11 +169,12 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
     (
         "specs",
         (
-            "id", "title", "milestone", "scope_kind", "proposal",
+            "id", "title", "milestone", "scope_kind", "domain_scope", "proposal",
             "tech_notes", "rejected_alternatives", "status", "updated_at",
         ),
         "id",
     ),
+    ("spec_vision_links", ("spec_id", "vision_item_id", "created_at"), "spec_id, vision_item_id"),
     (
         "acceptance_criteria",
         (
@@ -186,6 +210,14 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
             "id", "spec_id", "files_digest", "reviewer_role", "reviewer_conv_id",
             "verdict", "reachability_json", "orphans_checked", "vision_alignment",
             "e2e_evidence", "summary", "created_at",
+        ),
+        "id",
+    ),
+    (
+        "review_verifications",
+        (
+            "id", "spec_id", "reviewer_conv_id", "reviewer_role", "kind", "target_id",
+            "writer_ref", "consumer_ref", "test_ref", "outcome", "notes", "files_digest", "created_at",
         ),
         "id",
     ),

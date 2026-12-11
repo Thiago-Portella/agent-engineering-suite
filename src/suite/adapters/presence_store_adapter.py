@@ -1,44 +1,45 @@
 # Role: adapter
 """Adaptador SQLite WAL em PLUGIN_DATA com papéis de sessão, fila tipada de subagentes e esquemas de verificação."""
 
-import atexit
+import logging
 import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from suite.adapters.plugin_data_paths import append_diagnostic_log, presence_db_path
+from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.subagent_binding_adapter import BINDINGS_SCHEMA_SQL, lookup_binding
 from suite.policies.agent_gate_policy import normalize_agent_role
 
+_LOGGER = logging.getLogger(__name__)
 ACTIVE_HEARTBEAT_TTL_SECONDS = 180.0
 IDLE_FILE_TTL_SECONDS = 1200.0
 SUBAGENT_GRACE_SECONDS = 120.0
-_INITIALIZED_DBS: set[str | tuple[str, int]] = set()
+_DbStatKey = tuple[str, int, int, int, int]
+_INITIALIZED_DBS: set[_DbStatKey] = set()
 _GENERIC_ROLES = frozenset({"", "main", "subagent"})
-_CACHED_TEST_CONN: tuple[str, sqlite3.Connection] | None = None
 
 
-class _PooledConn:
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self._conn = conn
-    def close(self) -> None:
+def _presence_db_stat_key(db_path: Path) -> _DbStatKey | None:
+    try:
+        st = db_path.stat()
+    except OSError as exc:
+        _LOGGER.debug("Falha transitória ao inspecionar '%s': %s", db_path.name, exc)
         return None
-    def __getattr__(self, name: str):
-        return getattr(self._conn, name)
+    if st.st_ino == 0:
+        return None
+    return (str(db_path.resolve(strict=False)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
-def _close_cached_test_conn() -> None:
-    global _CACHED_TEST_CONN
-    if _CACHED_TEST_CONN is not None:
-        try:
-            _CACHED_TEST_CONN[1].close()
-        except sqlite3.Error as exc:
-            append_diagnostic_log("presence_store", f"Falha ao fechar cache: {exc}")
-        _CACHED_TEST_CONN = None
+def _is_presence_db_initialized(db_path: Path) -> bool:
+    return db_path.is_file() and (key := _presence_db_stat_key(db_path)) is not None and key in _INITIALIZED_DBS
 
 
-atexit.register(_close_cached_test_conn)
+def _mark_presence_db_initialized(db_path: Path) -> None:
+    if db_path.is_file() and (key := _presence_db_stat_key(db_path)) is not None:
+        if len(_INITIALIZED_DBS) >= 256:
+            _INITIALIZED_DBS.clear()
+        _INITIALIZED_DBS.add(key)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS agent_sessions (conversation_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL DEFAULT '', agent_role TEXT NOT NULL DEFAULT 'main', repo_root TEXT NOT NULL, workspace_path TEXT NOT NULL, model_name TEXT NOT NULL, current_task TEXT NOT NULL, status TEXT NOT NULL, started_at REAL NOT NULL, last_heartbeat_at REAL NOT NULL, last_notified_peers_hash TEXT NOT NULL DEFAULT '');
@@ -59,37 +60,26 @@ class PresenceStoreAdapter:
 
     def __init__(self, db_path: Path | None = None) -> None:
         self.db_path = db_path or presence_db_path()
-        self._db_key = os.path.abspath(str(self.db_path))
-        if self._db_key not in _INITIALIZED_DBS or not self.db_path.is_file():
+        if not _is_presence_db_initialized(self.db_path):
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._ensure_schema()
 
     def connect(self, *, init_wal: bool = False) -> sqlite3.Connection:
-        global _CACHED_TEST_CONN
-        if os.environ.get("SUITE_DATA_DIR") and not init_wal:
-            key = self._db_key
-            if _CACHED_TEST_CONN is not None and _CACHED_TEST_CONN[0] == key:
-                return _PooledConn(_CACHED_TEST_CONN[1])  # type: ignore[return-value] — proxy compatível com sqlite3.Connection
-            _close_cached_test_conn()
-            raw = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
-            raw.row_factory = sqlite3.Row
-            raw.execute("PRAGMA synchronous=OFF;")
-            raw.execute("PRAGMA foreign_keys=ON;")
-            raw.execute("PRAGMA busy_timeout=5000;")
-            _CACHED_TEST_CONN = (key, raw)
-            return _PooledConn(raw)  # type: ignore[return-value] — proxy compatível com sqlite3.Connection
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         if init_wal:
             conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=OFF;" if os.environ.get("SUITE_DATA_DIR") else "PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA synchronous=OFF;" if os.environ.get("PYTEST_CURRENT_TEST") else "PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         return conn
 
+    def mark_initialized(self) -> None:
+        """Atualiza a chave física de inicialização após escrita concluída neste banco."""
+        _mark_presence_db_initialized(self.db_path)
+
     def _ensure_schema(self) -> None:
-        resolved = self._db_key
-        if self.db_path.is_file() and (resolved, self.db_path.stat().st_ctime_ns) in _INITIALIZED_DBS:
+        if _is_presence_db_initialized(self.db_path):
             return
         with closing(self.connect(init_wal=True)) as conn:
             conn.executescript(SCHEMA_SQL)
@@ -104,9 +94,7 @@ class PresenceStoreAdapter:
                 cols = cols_cache.setdefault(tbl, {r["name"] for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()})
                 if col not in cols:
                     conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {spec}")
-        if self.db_path.is_file():
-            _INITIALIZED_DBS.add((resolved, self.db_path.stat().st_ctime_ns))
-            _INITIALIZED_DBS.add(resolved)
+        self.mark_initialized()
 
     def _find_root_from_spawn_or_tree(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float
@@ -197,52 +185,48 @@ class PresenceStoreAdapter:
                         (root_id, ag_role, repo_root, workspace_path, model_name, current_task or existing["current_task"], status, now_ts, conversation_id),
                     )
                 conn.execute("COMMIT")
-                return root_id
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self.mark_initialized()
+        return root_id
 
     def get_session_identity(self, conversation_id: str) -> tuple[str, str]:
-        """Retorna (root_session_id, agent_role) da sessão consultada."""
+        """Retorna (root_session_id, agent_role) priorizando subagent_direct_bindings."""
         if not conversation_id:
             return "default", "main"
         with closing(self.connect()) as conn:
+            if (direct := lookup_binding(conn, conversation_id)) is not None:
+                return direct
             row = conn.execute(
                 "SELECT root_session_id, agent_role FROM agent_sessions WHERE conversation_id = ?",
                 (conversation_id,),
             ).fetchone()
-            if row:
-                return (row["root_session_id"] or conversation_id), normalize_agent_role(row["agent_role"])
-            return conversation_id, "main"
+            return ((row["root_session_id"] or conversation_id), normalize_agent_role(row["agent_role"])) if row else (conversation_id, "main")
 
     def get_root_session_id(self, conversation_id: str) -> str:
         return self.get_session_identity(conversation_id)[0]
 
     def get_notified_hash(self, conversation_id: str) -> str:
         with closing(self.connect()) as conn:
-            row = conn.execute(
-                "SELECT last_notified_peers_hash FROM agent_sessions WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
+            row = conn.execute("SELECT last_notified_peers_hash FROM agent_sessions WHERE conversation_id = ?", (conversation_id,)).fetchone()
             return row["last_notified_peers_hash"] if row else ""
 
     def update_notified_hash(self, conversation_id: str, peers_hash: str) -> None:
         with closing(self.connect()) as conn:
-            conn.execute(
-                "UPDATE agent_sessions SET last_notified_peers_hash = ? WHERE conversation_id = ?",
-                (peers_hash, conversation_id),
-            )
+            conn.execute("UPDATE agent_sessions SET last_notified_peers_hash = ? WHERE conversation_id = ?", (peers_hash, conversation_id))
+        self.mark_initialized()
 
     def mark_session_status(self, conversation_id: str, status: str, now_ts: float) -> None:
         with closing(self.connect()) as conn:
-            conn.execute(
-                "UPDATE agent_sessions SET status = ?, last_heartbeat_at = ? WHERE conversation_id = ?",
-                (status, now_ts, conversation_id),
-            )
+            conn.execute("UPDATE agent_sessions SET status = ?, last_heartbeat_at = ? WHERE conversation_id = ?", (status, now_ts, conversation_id))
+        self.mark_initialized()
 
     def clear_stale(self, now_ts: float, ttl_sec: float = IDLE_FILE_TTL_SECONDS) -> int:
         cutoff = now_ts - ttl_sec
         with closing(self.connect()) as conn:
             cur = conn.execute("DELETE FROM agent_sessions WHERE last_heartbeat_at < ?", (cutoff,))
             conn.execute("DELETE FROM subagent_direct_bindings WHERE bound_at < ?", (cutoff,))
-            return cur.rowcount
+            removed = cur.rowcount
+        self.mark_initialized()
+        return removed

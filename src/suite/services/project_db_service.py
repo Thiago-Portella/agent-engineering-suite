@@ -12,6 +12,10 @@ from suite.adapters.project_legacy_scanner_adapter import (
     retire_legacy_paths,
     scan_disk_modules,
 )
+from suite.adapters.review_verification_adapter import (
+    upsert_criterion_atomic,
+    upsert_spec_with_vision_links,
+)
 from suite.services.task_workspace_service import save_feature_tasks
 
 _CORE = ProjectDbCoreAdapter()
@@ -66,17 +70,39 @@ def project_upsert_vision(
 
 
 def project_upsert_spec(
-    workspace: str = ".", *, spec_id: str = "", title: str = "", milestone: str = "", scope_kind: str = "user_facing", proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft"
+    workspace: str = ".", *, spec_id: str = "", title: str = "", milestone: str = "", scope_kind: str = "user_facing", domain_scope: str = "", vision_item_ids: list[str] | None = None, proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft"
 ) -> dict[str, Any]:
-    """Cria ou atualiza uma especificação formal em specs."""
-    return _WRITER.upsert_spec(workspace, spec_id=spec_id, title=title, milestone=milestone, scope_kind=scope_kind, proposal=proposal, tech_notes=tech_notes, rejected_alternatives=rejected_alternatives, status=status)
+    """Cria ou atualiza atomicamente uma especificação formal em specs, domain_scope e spec_vision_links."""
+    return upsert_spec_with_vision_links(
+        workspace,
+        spec_id=spec_id,
+        title=title,
+        milestone=milestone,
+        scope_kind=scope_kind,
+        domain_scope=domain_scope,
+        vision_item_ids=vision_item_ids,
+        proposal=proposal,
+        tech_notes=tech_notes,
+        rejected_alternatives=rejected_alternatives,
+        status=status,
+    )
 
 
 def project_upsert_criterion(
-    workspace: str = ".", *, criterion_id: str = "", spec_id: str = "", given_when_then: str = "", status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None
+    workspace: str = ".", *, criterion_id: str = "", spec_id: str = "", given_when_then: str = "", status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, allow_oversized_decision_id: str = ""
 ) -> dict[str, Any]:
-    """Cria ou atualiza um critério de aceitação em acceptance_criteria."""
-    return _WRITER.upsert_criterion(workspace, criterion_id=criterion_id, spec_id=spec_id, given_when_then=given_when_then, status=status, entry_point=entry_point, e2e_evidence=e2e_evidence, vision_item_id=vision_item_id)
+    """Cria ou atualiza atomicamente um critério em acceptance_criteria respeitando o limite de coesão por Spec."""
+    return upsert_criterion_atomic(
+        workspace,
+        criterion_id=criterion_id,
+        spec_id=spec_id,
+        given_when_then=given_when_then,
+        status=status,
+        entry_point=entry_point,
+        e2e_evidence=e2e_evidence,
+        vision_item_id=vision_item_id,
+        allow_oversized_decision_id=allow_oversized_decision_id,
+    )
 
 
 def project_record_decision(
@@ -155,13 +181,13 @@ def dispatch_project_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "project_init":
         return project_init(ws, name=args.get("name", ""), stack=args.get("stack", ""), verify_cmd=args.get("verify_cmd", ""), summary=args.get("summary", ""), rebuild_from_sql=bool(args.get("rebuild_from_sql", False)))
     if name == "project_query":
-        return project_query(ws, sql=args.get("sql", ""), params=args.get("params"), limit=int(args.get("limit", 200)))
+        return project_query(ws, sql=args.get("sql", ""), params=args.get("params"), limit=args.get("limit", 200))
     if name == "project_upsert_vision":
         return project_upsert_vision(ws, item_id=args.get("id") or args.get("item_id", ""), milestone=args.get("milestone", ""), domain=args.get("domain", ""), title=args.get("title", ""), description=args.get("description", ""), status=args.get("status", "planned"))
     if name == "project_upsert_spec":
-        return project_upsert_spec(ws, spec_id=args.get("id") or args.get("spec_id", ""), title=args.get("title", ""), milestone=args.get("milestone", ""), scope_kind=args.get("scope_kind", "user_facing"), proposal=args.get("proposal", ""), tech_notes=args.get("tech_notes", ""), rejected_alternatives=args.get("rejected_alternatives", "[]"), status=args.get("status", "draft"))
+        return project_upsert_spec(ws, spec_id=args.get("id") or args.get("spec_id", ""), title=args.get("title", ""), milestone=args.get("milestone", ""), scope_kind=args.get("scope_kind", "user_facing"), domain_scope=args.get("domain_scope", ""), vision_item_ids=args.get("vision_item_ids"), proposal=args.get("proposal", ""), tech_notes=args.get("tech_notes", ""), rejected_alternatives=args.get("rejected_alternatives", "[]"), status=args.get("status", "draft"))
     if name == "project_upsert_criterion":
-        return project_upsert_criterion(ws, criterion_id=args.get("id") or args.get("criterion_id", ""), spec_id=args.get("spec_id", ""), given_when_then=args.get("given_when_then", ""), status=args.get("status", "pending"), entry_point=args.get("entry_point", ""), e2e_evidence=args.get("e2e_evidence", ""), vision_item_id=args.get("vision_item_id"))
+        return project_upsert_criterion(ws, criterion_id=args.get("id") or args.get("criterion_id", ""), spec_id=args.get("spec_id", ""), given_when_then=args.get("given_when_then", ""), status=args.get("status", "pending"), entry_point=args.get("entry_point", ""), e2e_evidence=args.get("e2e_evidence", ""), vision_item_id=args.get("vision_item_id"), allow_oversized_decision_id=args.get("allow_oversized_decision_id", ""))
     if name == "project_record_decision":
         return project_record_decision(ws, decision_id=args.get("id") or args.get("decision_id", ""), title=args.get("title", ""), rationale=args.get("rationale", ""), status=args.get("status", "decided"), approved_by_human=bool(args.get("approved_by_human", False)), superseded_by=args.get("superseded_by"))
     if name == "project_upsert_gap":

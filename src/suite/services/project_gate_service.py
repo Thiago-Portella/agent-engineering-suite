@@ -1,16 +1,14 @@
 # Role: service
 """Serviço de portões matemáticos e auditoria estruturada de revisões no .agents/project.db."""
 
+import re
 from typing import Any
-
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.project_db_write_adapter import ProjectDbWriteAdapter
 from suite.adapters.project_legacy_scanner_adapter import scan_disk_modules
-from suite.policies.review_evidence_policy import (
-    FOUNDATION_SCOPE,
-    evaluate_project_math_gates,
-    validate_spec_reviewer_evidence,
-)
+from suite.adapters.review_verification_adapter import count_spec_criteria, read_spec_verification_context, record_review_audit_and_verifications_atomic, verify_code_refs_on_disk
+from suite.policies.review_evidence_policy import FOUNDATION_SCOPE, evaluate_project_math_gates, validate_spec_reviewer_evidence
+from suite.policies.review_verification_policy import check_domain_scope_cohesion, evaluate_verification_completeness, normalize_and_validate_verification_rows, parse_code_ref, validate_spec_cohesion_limit
 
 
 def _resolve_active_spec_scope(snapshot: dict[str, Any], spec_id: str | None) -> str:
@@ -21,127 +19,212 @@ def _resolve_active_spec_scope(snapshot: dict[str, Any], spec_id: str | None) ->
         for spec in active_specs:
             if str(spec.get("id") or "").strip() == target_id:
                 return str(spec.get("scope_kind") or "").strip().lower() or "user_facing"
-    scopes = {
-        str(spec.get("scope_kind") or "").strip().lower() or "user_facing"
-        for spec in active_specs
-        if isinstance(spec, dict)
-    }
-    if scopes == {FOUNDATION_SCOPE}:
-        return FOUNDATION_SCOPE
-    return "user_facing"
+    scopes = {str(s.get("scope_kind") or "").strip().lower() or "user_facing" for s in active_specs if isinstance(s, dict)}
+    return FOUNDATION_SCOPE if scopes == {FOUNDATION_SCOPE} else "user_facing"
 
 
-def _merge_candidate_gaps(
-    existing_gaps: list[dict[str, Any]],
-    incoming_gaps: list[dict[str, Any]] | None,
-    default_spec_id: str | None,
-) -> list[dict[str, Any]]:
+def _validate_gaps_payload(gaps: Any) -> str | None:
+    if gaps is not None and (not isinstance(gaps, list) or any(not isinstance(item, dict) for item in gaps)):
+        return "gaps deve ser uma lista de objetos JSON."
+    return None
+
+def _merge_candidate_gaps(existing_gaps: list[dict[str, Any]], incoming_gaps: list[dict[str, Any]] | None, default_spec_id: str | None, *, forbid_blocking_downgrade: bool = False) -> list[dict[str, Any]]:
     """Combina lacunas abertas atuais com novas lacunas recebidas na revisão antes da checagem matemática."""
-    merged: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
+    merged, order = {}, []
     for idx, gap in enumerate(existing_gaps):
-        if not isinstance(gap, dict):
-            continue
-        gid = str(gap.get("id") or gap.get("gap_id") or f"__existing_{idx}").strip()
-        merged[gid] = dict(gap)
-        order.append(gid)
+        if isinstance(gap, dict):
+            gid = str(gap.get("id") or gap.get("gap_id") or f"__existing_{idx}").strip()
+            merged[gid] = dict(gap); order.append(gid)
     for idx, gap in enumerate(incoming_gaps or []):
-        if not isinstance(gap, dict):
-            continue
         gid = str(gap.get("gap_id") or gap.get("id") or f"__incoming_{idx}").strip()
-        normalized = {
-            "id": gid,
-            "spec_id": gap.get("spec_id", default_spec_id),
-            "criterion_id": gap.get("criterion_id"),
-            "vision_item_id": gap.get("vision_item_id"),
-            "title": str(gap.get("title", "")).strip(),
-            "detail": str(gap.get("detail", "")).strip(),
-            "blocking": 1 if bool(gap.get("blocking", True)) else 0,
-            "target_milestone": str(gap.get("target_milestone", "")).strip(),
-            "status": str(gap.get("status", "open")).strip().lower() or "open",
-        }
-        if gid not in merged:
-            order.append(gid)
-        merged[gid] = normalized
+        new_blocking, new_status = (1 if bool(gap.get("blocking", True)) else 0), (str(gap.get("status", "open")).strip().lower() or "open")
+        prev = merged.get(gid)
+        if forbid_blocking_downgrade and prev is not None:
+            if str(prev.get("status", "open")).strip().lower() == "open" and (prev.get("blocking") == 1 or prev.get("blocking") is True) and (new_blocking == 0 or new_status != "open"):
+                raise ValueError(f"Aprovação não pode rebaixar ou resolver lacuna bloqueante aberta ('{gid}'); resolva via project_upsert_gap antes.")
+        if gid not in merged: order.append(gid)
+        merged[gid] = {"id": gid, "spec_id": gap.get("spec_id", default_spec_id), "criterion_id": gap.get("criterion_id"), "vision_item_id": gap.get("vision_item_id"), "title": str(gap.get("title", "")).strip(), "detail": str(gap.get("detail", "")).strip(), "blocking": new_blocking, "target_milestone": str(gap.get("target_milestone", "")).strip(), "status": new_status}
     return [merged[gid] for gid in order]
+
+def _extract_parsed_refs_and_triples(normalized_rows: list[dict[str, str]]) -> tuple[list[tuple[str, str, int, int]], list[tuple[str, tuple[str, int, int], tuple[str, int, int], tuple[str, int, int]]]]:
+    parsed, triples = [], []
+    for idx, row in enumerate(normalized_rows):
+        w_ref, c_ref, t_ref = parse_code_ref(row["writer_ref"]), parse_code_ref(row["consumer_ref"]), parse_code_ref(row["test_ref"])
+        parsed.extend([(f"verifications[{idx}].writer_ref", *w_ref), (f"verifications[{idx}].consumer_ref", *c_ref), (f"verifications[{idx}].test_ref", *t_ref)])
+        triples.append((f"verifications[{idx}]", w_ref, c_ref, t_ref))
+    return parsed, triples
+
+def _resolve_verification_spec_id(core: ProjectDbCoreAdapter, workspace: str, snapshot: dict[str, Any], spec_id: str | None) -> tuple[str | None, str | None, bool]:
+    """Resolve spec_id cadastrada/ativa; bloqueia desvio para spec inativa quando há spec ativa."""
+    clean_sid = str(spec_id or "").strip()
+    active_ids = [sid for s in (snapshot.get("active_specs") or []) if isinstance(s, dict) and (sid := str(s.get("id") or "").strip())]
+    if clean_sid:
+        if not core.execute_readonly_query(workspace, "SELECT id FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows"):
+            return None, f"Spec '{clean_sid}' não encontrada em specs.", True
+        if active_ids and clean_sid not in active_ids:
+            return None, f"Spec '{clean_sid}' não está ativa; aprove uma spec ativa.", True
+        return clean_sid, None, True
+    if len(active_ids) == 1: return active_ids[0], None, True
+    if len(active_ids) > 1: return None, f"Múltiplas specs ativas ({', '.join(active_ids)}): informe spec_id explícito na revisão.", True
+    if not (core.execute_readonly_query(workspace, "SELECT id FROM specs ORDER BY id", limit=2)).get("rows"):
+        return None, None, False
+    return None, "Existem specs cadastradas sem spec ativa única: informe spec_id explícito na aprovação de spec-reviewer.", True
+
+def _has_approved_spec_audit(core: ProjectDbCoreAdapter, workspace: str, spec_id: str) -> bool:
+    rows = core.execute_readonly_query(workspace, "SELECT verdict FROM review_audits WHERE spec_id = ? AND reviewer_role = 'spec-reviewer' ORDER BY id DESC", params=(spec_id,), limit=1).get("rows") or []
+    return bool(rows) and str(rows[0].get("verdict") or "").strip().upper() == "APPROVED"
+
+def _has_any_approved_audit_or_verif(core: ProjectDbCoreAdapter, workspace: str) -> bool:
+    if core.execute_readonly_query(workspace, "SELECT id FROM review_audits WHERE verdict = 'APPROVED'", limit=1).get("rows"): return True
+    if not core.execute_readonly_query(workspace, "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'review_verifications'", limit=1).get("rows"): return False
+    return bool(core.execute_readonly_query(workspace, "SELECT id FROM review_verifications", limit=1).get("rows"))
+
+
+def _merge_incoming_gaps_by_target(
+    base_map: dict[str, set[str]],
+    incoming_gaps: list[dict[str, Any]] | None,
+    target_spec_id: str,
+    candidate_targets: set[str],
+) -> dict[str, set[str]]:
+    merged: dict[str, set[str]] = {k: set(v) for k, v in base_map.items()}
+    for gap in incoming_gaps or []:
+        if not isinstance(gap, dict) or str(gap.get("status", "open")).strip().lower() != "open":
+            continue
+        gid = str(gap.get("gap_id") or gap.get("id") or "").strip()
+        gap_spec = str(gap.get("spec_id") if gap.get("spec_id") is not None else target_spec_id).strip()
+        if not gid or gap_spec not in ("", target_spec_id):
+            continue
+        crit_id, vis_id = str(gap.get("criterion_id") or "").strip(), str(gap.get("vision_item_id") or "").strip()
+        if crit_id:
+            if crit_id in candidate_targets:
+                merged.setdefault(crit_id, set()).add(gid)
+            continue
+        if vis_id:
+            if vis_id in candidate_targets:
+                merged.setdefault(vis_id, set()).add(gid)
+            continue
+        if not gap_spec or gap_spec != target_spec_id:
+            continue
+        blob = f"{gid} {gap.get('title') or ''} {gap.get('detail') or ''} {gap.get('target_milestone') or ''}".lower()
+        for tid in candidate_targets:
+            tok = tid.strip().lower()
+            if len(tok) >= 2 and re.search(rf"(?<![a-z0-9_-]){re.escape(tok)}(?![a-z0-9_-])", blob):
+                merged.setdefault(tid, set()).add(gid)
+    return merged
+
+
+def _validate_line_verifications(workspace: str, target_spec_id: str | None, verifications: object, incoming_gaps: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, str]], list[str]]:
+    """Valida formato, trava anti-fachada lógica e física em disco e completude contra a Spec."""
+    normalized_rows, row_errors = normalize_and_validate_verification_rows(verifications)
+    if row_errors:
+        return [], row_errors
+    parsed_refs, row_triples = _extract_parsed_refs_and_triples(normalized_rows)
+    disk_errors = verify_code_refs_on_disk(workspace, parsed_refs, row_triples=row_triples)
+    if not target_spec_id:
+        return normalized_rows, [f"Referência física inválida em disco: {err}" for err in disk_errors]
+    extra_targets = [r["target_id"] for r in normalized_rows if r.get("target_id")]
+    ctx = read_spec_verification_context(workspace, target_spec_id, extra_targets=extra_targets)
+    criteria_set, vision_set = set(ctx["criteria_ids"]), set(ctx["linked_vision_ids"])
+    all_targets = criteria_set | vision_set | set(extra_targets)
+    open_gaps_by_target = _merge_incoming_gaps_by_target(
+        ctx.get("open_gaps_by_target") or {}, incoming_gaps, target_spec_id, all_targets
+    )
+    failures = evaluate_verification_completeness(
+        normalized_rows=normalized_rows, required_criteria_ids=criteria_set, linked_vision_ids=vision_set,
+        open_gap_targets=open_gaps_by_target, human_approved_cut_ids=ctx.get("cut_decisions_by_target") or {},
+        disk_ref_errors=disk_errors,
+    )
+    return normalized_rows, failures
+
+
+def _check_active_specs_cohesion_and_domain(core: ProjectDbCoreAdapter, workspace: str, active_specs: list[dict[str, Any]], extra_spec_id: str | None = None) -> list[str]:
+    specs_with_domain, overrides, failures, checked_ids = [], set(), [], set()
+    for spec in active_specs:
+        sid = str(spec.get("id") or "").strip() if isinstance(spec, dict) else ""
+        if not sid: continue
+        checked_ids.add(sid)
+        existing_cnt, _, has_override = count_spec_criteria(workspace, sid, "")
+        if has_override: overrides.add(sid)
+        failures.extend(f"Spec '{sid}': {err}" for err in validate_spec_cohesion_limit(existing_cnt, False, has_override))
+        specs_with_domain.append({**spec, "domain_scope": read_spec_verification_context(workspace, sid).get("domain_scope", "")})
+    extra = str(extra_spec_id or "").strip()
+    if extra and extra not in checked_ids:
+        existing_cnt, _, has_override = count_spec_criteria(workspace, extra, "")
+        if has_override: overrides.add(extra)
+        failures.extend(f"Spec '{extra}': {err}" for err in validate_spec_cohesion_limit(existing_cnt, False, has_override))
+        q_extra = core.execute_readonly_query(workspace, "SELECT id, scope_kind FROM specs WHERE id = ?", params=(extra,), limit=1)
+        if q_extra.get("rows"):
+            row_extra = q_extra["rows"][0]
+            specs_with_domain.append({"id": extra, "scope_kind": row_extra.get("scope_kind") or "user_facing", "domain_scope": read_spec_verification_context(workspace, extra).get("domain_scope", "")})
+    failures.extend(check_domain_scope_cohesion(specs_with_domain, overrides))
+    return failures
 
 
 def validate_and_record_project_review(
-    *,
-    workspace: str,
-    spec_id: str | None,
-    files_digest: str,
-    reviewer_role: str,
-    reviewer_conv_id: str,
-    verdict: str,
-    evidence: dict[str, Any] | None,
-    gaps: list[dict[str, Any]] | None,
-    summary: str,
+    *, workspace: str, spec_id: str | None, files_digest: str, reviewer_role: str, reviewer_conv_id: str,
+    verdict: str, evidence: dict[str, Any] | None, gaps: list[dict[str, Any]] | None, summary: str, verifications: object = None,
 ) -> tuple[bool, str, dict[str, Any]]:
-    """Valida evidência e portões matemáticos do projeto e grava auditoria quando o store existe."""
-    core = ProjectDbCoreAdapter()
-    writer = ProjectDbWriteAdapter(core)
+    """Valida evidência, auditoria linha a linha em disco, domínio e portões matemáticos, gravando tudo atomicamente."""
+    if gaps_err := _validate_gaps_payload(gaps):
+        return False, gaps_err, {}
+    core, writer = ProjectDbCoreAdapter(), ProjectDbWriteAdapter()
     has_store = core.has_project_store(workspace)
-    snapshot: dict[str, Any] = writer.read_gate_snapshot(workspace) if has_store else {}
-    active_spec_scope = _resolve_active_spec_scope(snapshot, spec_id) if has_store else "user_facing"
-
-    ev_ok, ev_reason = validate_spec_reviewer_evidence(
-        verdict,
-        reviewer_role,
-        evidence,
-        active_spec_scope=active_spec_scope,
-    )
-    if not ev_ok:
-        return False, ev_reason, {}
-
-    norm_role = str(reviewer_role or "").strip().lower()
-    norm_verdict = str(verdict or "").strip().upper()
-    if has_store and norm_role == "spec-reviewer" and norm_verdict == "APPROVED":
-        disk_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}
-        combined_gaps = _merge_candidate_gaps(snapshot.get("open_gaps") or [], gaps, spec_id)
-        math_ok, failures = evaluate_project_math_gates(
-            active_specs=snapshot.get("active_specs") or [],
-            criteria=snapshot.get("criteria") or [],
-            open_gaps=combined_gaps,
-            disk_modules=disk_modules,
-            db_modules=set(snapshot.get("db_modules") or set()),
-        )
-        if not math_ok:
-            detail = (
-                "Aprovação de spec-reviewer bloqueada pelos portões matemáticos do projeto:\n- "
-                + "\n- ".join(failures)
+    try:
+        snapshot: dict[str, Any] = writer.read_gate_snapshot(workspace) if has_store else {}
+        active_spec_scope = _resolve_active_spec_scope(snapshot, spec_id) if has_store else "user_facing"
+        ev_ok, ev_reason = validate_spec_reviewer_evidence(verdict, reviewer_role, evidence, active_spec_scope=active_spec_scope)
+        if not ev_ok: return False, ev_reason, {}
+        norm_role, norm_verdict = str(reviewer_role or "").strip().lower(), str(verdict or "").strip().upper()
+        verified_rows, target_spec_id = [], None
+        if has_store and norm_role == "spec-reviewer" and norm_verdict == "APPROVED":
+            disk_modules, active_specs = {str(item["path"]) for item in scan_disk_modules(workspace)}, snapshot.get("active_specs") or []
+            combined_gaps = _merge_candidate_gaps(snapshot.get("open_gaps") or [], gaps, spec_id, forbid_blocking_downgrade=True)
+            math_ok, failures = evaluate_project_math_gates(
+                active_specs=active_specs, criteria=snapshot.get("criteria") or [],
+                open_gaps=combined_gaps, disk_modules=disk_modules, db_modules=set(snapshot.get("db_modules") or set()),
             )
-            return False, detail, {"math_failures": failures}
-
-    if has_store:
-        audit_res = writer.record_review_audit(
-            workspace,
-            spec_id=spec_id,
-            files_digest=files_digest,
-            reviewer_role=norm_role,
-            reviewer_conv_id=reviewer_conv_id,
-            verdict=norm_verdict,
-            evidence=evidence,
-            summary=summary,
-            gaps=gaps,
-        )
-        return True, "OK", {"project_store": True, "audit": audit_res}
-
-    return True, "OK", {"project_store": False}
+            target_spec_id, resolve_err, has_any_spec = _resolve_verification_spec_id(core, workspace, snapshot, spec_id)
+            failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs, target_spec_id))
+            if not math_ok or failures:
+                return False, "Aprovação de spec-reviewer bloqueada pelos portões matemáticos do projeto:\n- " + "\n- ".join(failures), {"math_failures": failures}
+            if resolve_err: return False, resolve_err, {"verification_failures": [resolve_err]}
+            if has_any_spec or target_spec_id is not None or verifications is not None:
+                verified_rows, v_failures = _validate_line_verifications(workspace, target_spec_id, verifications, gaps)
+                if v_failures:
+                    return False, "Aprovação de spec-reviewer bloqueada pela auditoria linha a linha:\n- " + "\n- ".join(v_failures), {"verification_failures": v_failures}
+        if has_store:
+            effective_spec_id = (str(spec_id or "").strip() or target_spec_id or None)
+            audit_res, verifs_recorded = record_review_audit_and_verifications_atomic(
+                workspace, spec_id=effective_spec_id, target_spec_id=target_spec_id, files_digest=files_digest,
+                reviewer_role=norm_role, reviewer_conv_id=reviewer_conv_id, verdict=norm_verdict,
+                evidence=evidence, summary=summary, gaps=gaps, verified_rows=verified_rows,
+            )
+            meta: dict[str, Any] = {"project_store": True, "audit": audit_res}
+            if verifs_recorded: meta["verifications_recorded"] = verifs_recorded
+            return True, "OK", meta
+        return True, "OK", {"project_store": False}
+    except ValueError as exc:
+        return False, str(exc), {}
 
 
 def evaluate_project_stop_gate(workspace: str) -> tuple[bool, list[str]]:
-    """Avalia portões matemáticos no Stop Gate; libera workspaces sem .agents/project.db/.sql."""
+    """Avalia portões matemáticos, coesão, domain_scope e cobertura de review_verifications no Stop Gate."""
     core = ProjectDbCoreAdapter()
-    if not core.has_project_store(workspace):
-        return True, []
-    writer = ProjectDbWriteAdapter(core)
-    snapshot = writer.read_gate_snapshot(workspace)
-    disk_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}
-    return evaluate_project_math_gates(
-        active_specs=snapshot.get("active_specs") or [],
-        criteria=snapshot.get("criteria") or [],
-        open_gaps=snapshot.get("open_gaps") or [],
-        disk_modules=disk_modules,
+    if not core.has_project_store(workspace): return True, []
+    snapshot = ProjectDbWriteAdapter(core).read_gate_snapshot(workspace)
+    disk_modules, active_specs = {str(item["path"]) for item in scan_disk_modules(workspace)}, snapshot.get("active_specs") or []
+    _, failures = evaluate_project_math_gates(
+        active_specs=active_specs, criteria=snapshot.get("criteria") or [],
+        open_gaps=snapshot.get("open_gaps") or [], disk_modules=disk_modules,
         db_modules=set(snapshot.get("db_modules") or set()),
     )
+    failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
+    require_all_active = _has_any_approved_audit_or_verif(core, workspace)
+    for spec in active_specs:
+        sid = str(spec.get("id") or "").strip() if isinstance(spec, dict) else ""
+        if not sid: continue
+        persisted = read_spec_verification_context(workspace, sid)["persisted_verifications"]
+        if require_all_active or persisted or _has_approved_spec_audit(core, workspace, sid):
+            _, v_errs = _validate_line_verifications(workspace, sid, persisted)
+            failures.extend(f"Spec '{sid}': {err}" for err in v_errs)
+    return not failures, failures

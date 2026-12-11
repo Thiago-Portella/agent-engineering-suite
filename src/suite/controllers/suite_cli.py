@@ -74,6 +74,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_verd.add_argument("--spec-id", default=None)
     p_verd.add_argument("--evidence-json", default=None)
     p_verd.add_argument("--gaps-json", default=None)
+    p_verd.add_argument("--verifications-json", default=None)
 
     p_gstat = sub.add_parser("gate-status", help="Inspeciona prontidão da árvore de sessão para encerramento")
     p_gstat.add_argument("--workspace", default=".")
@@ -160,9 +161,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             evidence = parse_json_arg(args.evidence_json, flag="--evidence-json", expected_type=dict)
             gaps = parse_json_arg(args.gaps_json, flag="--gaps-json", expected_type=list)
+            verifications = parse_json_arg(args.verifications_json, flag="--verifications-json", expected_type=list)
             res = submit_review_verdict(
                 args.workspace, args.conv_id, args.reviewer_role, args.verdict, args.summary,
-                spec_id=args.spec_id, evidence=evidence, gaps=gaps,
+                spec_id=args.spec_id, evidence=evidence, gaps=gaps, verifications=verifications,
             )
         except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
             _emit({"ok": False, "error": str(exc)})

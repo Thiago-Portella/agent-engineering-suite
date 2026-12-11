@@ -12,11 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
-from suite.policies.agent_gate_policy import (
-    compute_files_snapshot_digest,
-    normalize_agent_role,
-    validate_review_verdict_submission,
-)
+from suite.policies.agent_gate_policy import compute_files_snapshot_digest, normalize_agent_role, validate_review_verdict_submission
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file
 
 
@@ -43,6 +39,7 @@ class VerificationStoreAdapter:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self.store.mark_initialized()
 
     def resolve_tree_identity(self, conv_id: str) -> tuple[str, str]:
         """Retorna (root_session_id, agent_role) da conversa."""

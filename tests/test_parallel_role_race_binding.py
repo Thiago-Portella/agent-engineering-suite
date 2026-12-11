@@ -190,3 +190,48 @@ def test_extract_subagent_binding_formats_and_negative_cases() -> None:
     assert extract_subagent_binding_from_post_tool({}) is None
     assert extract_subagent_binding_from_post_tool({"toolCall": {"args": {}}, "toolResult": {"id": "c1"}}) is None
     assert extract_subagent_binding_from_post_tool({"toolCall": {"args": {"TypeName": "coder"}}, "toolResult": ""}) is None
+
+
+def test_real_antigravity_post_tool_response_fixes_swapped_parallel_reviewers(tmp_path: Path) -> None:
+    ws = _ws(tmp_path)
+    root_id = "d3e21f2d-61df-4334-b4e4-0c0fff0d8f73"
+    spec_id = "c44da0e5-0df6-468e-bd34-52ebbe2aadfe"
+    sec_id = "8926045f-0b73-4120-b61e-1ed2dc24c838"
+
+    dispatch_hook_event("session-start", {"conversationId": root_id, "workspacePaths": [ws], "lastUserInput": "revisão paralela"})
+    # Ordem de spawn FIFO: 1) spec-reviewer, 2) security-reviewer.
+    assert dispatch_hook_event("pre-tool", _spawn_pre_tool(root_id, ws, "spec-reviewer"))["decision"] == "allow"
+    assert dispatch_hook_event("pre-tool", _spawn_pre_tool(root_id, ws, "security-reviewer"))["decision"] == "allow"
+
+    # Corrida real: security-reviewer acorda primeiro e consome o slot de spec-reviewer, invertendo ambos.
+    dispatch_hook_event("session-start", {"conversationId": sec_id, "workspacePaths": [ws]})
+    dispatch_hook_event("session-start", {"conversationId": spec_id, "workspacePaths": [ws]})
+    store = PresenceStoreAdapter()
+    assert store.get_session_identity(sec_id) == (root_id, "spec-reviewer")
+    assert store.get_session_identity(spec_id) == (root_id, "security-reviewer")
+
+    # Formato real do Antigravity com tool_input/tool_response (string contendo JSON embarcado) e subagent_type.
+    post_sec = {
+        "conversationId": root_id,
+        "workspacePaths": [ws],
+        "tool_name": "invoke_subagent",
+        "tool_input": {"TypeName": "security-reviewer", "Prompt": "auditar segurança"},
+        "tool_response": f'Created At: 2026-12-11T10:00:00-03:00\nCreated the following subagent:\n{{\n  "conversationId": "{sec_id}"\n}}',
+    }
+    post_spec = {
+        "conversationId": root_id,
+        "workspacePaths": [ws],
+        "toolName": "invoke_subagent",
+        "toolInput": {"subagent_type": "spec-reviewer"},
+        "tool_result": f'Created At: 2026-12-11T10:00:01-03:00\nCreated the following subagent:\n{{\n  "conversationId": "{spec_id}"\n}}',
+    }
+    dispatch_hook_event("post-tool", post_sec)
+    dispatch_hook_event("post-tool", post_spec)
+
+    # Binding direto sobrescreve agent_sessions e tem precedência garantida em get_session_identity.
+    assert store.get_session_identity(sec_id) == (root_id, "security-reviewer")
+    assert store.get_session_identity(spec_id) == (root_id, "spec-reviewer")
+    # Garante também que o parent conversationId nunca é extraído por engano como filho.
+    assert extract_subagent_binding_from_post_tool(
+        {"conversationId": root_id, "tool_input": {"TypeName": "coder"}, "tool_response": f"parent={root_id}"}
+    ) is None

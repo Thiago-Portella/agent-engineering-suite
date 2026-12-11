@@ -54,7 +54,7 @@ class ProjectDbWriteAdapter:
         self.core = core or ProjectDbCoreAdapter()
 
     @contextmanager
-    def _write_tx(self, workspace: str | Path) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self, workspace: str | Path, *, export: bool = True) -> Iterator[sqlite3.Connection]:
         try:
             conn = self.core.connect_rw(workspace)
         except sqlite3.Error as exc:
@@ -63,7 +63,10 @@ class ProjectDbWriteAdapter:
         try:
             conn.execute("BEGIN IMMEDIATE;")
             yield conn
-            conn.execute("COMMIT;")
+            if conn.in_transaction:
+                conn.execute("COMMIT;")
+            if export:
+                self.core.export_deterministic_sql(workspace, conn=conn)
         except sqlite3.Error as exc:
             if conn.in_transaction:
                 conn.execute("ROLLBACK;")
@@ -74,9 +77,10 @@ class ProjectDbWriteAdapter:
             raise
         finally:
             conn.close()
+            self.core.mark_initialized(workspace)
 
     def _export(self, workspace: str | Path) -> str:
-        return str(self.core.export_deterministic_sql(workspace))
+        return str(self.core.project_sql_path(workspace))
 
     def _upsert_gap_in_tx(self, conn: sqlite3.Connection, *, gap_id: str, title: str, detail: str, spec_id: str | None, criterion_id: str | None, vision_item_id: str | None, blocking: bool, target_milestone: str, status: str, now: str) -> dict[str, Any]:
         gid, ttl = validate_non_empty(gap_id, "gap_id"), validate_non_empty(title, "title")
@@ -177,7 +181,7 @@ class ProjectDbWriteAdapter:
             disk_entries.append((path, role, line_count, explicit))
             disk_paths.add(path)
         changed = False
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=False) as conn:
             existing = {str(r["path"]): (str(r["role"]), str(r["summary"]), int(r["line_count"]), str(r["status"])) for r in conn.execute("SELECT path, role, summary, line_count, status FROM modules;").fetchall()}
             for path, role, line_count, explicit in disk_entries:
                 prev = existing.get(path)
@@ -190,7 +194,10 @@ class ProjectDbWriteAdapter:
             for stale_path in removed:
                 changed = True
                 conn.execute("DELETE FROM modules WHERE path = ?;", (stale_path,))
-        sql_path = self._export(workspace) if changed else str(self.core.project_sql_path(workspace))
+            if changed:
+                conn.execute("COMMIT;")
+                self.core.export_deterministic_sql(workspace, conn=conn)
+        sql_path = str(self.core.project_sql_path(workspace))
         return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": sql_path}
 
     def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium") -> dict[str, Any]:
@@ -205,32 +212,6 @@ class ProjectDbWriteAdapter:
                 (nid, knd, prio, top, txt, now),
             )
         return {"ok": True, "id": nid, "kind": knd, "priority": prio, "updated_at": now, "sql_path": self._export(workspace)}
-
-    def record_review_audit(self, workspace: str | Path, *, spec_id: str | None, files_digest: str, reviewer_role: str, reviewer_conv_id: str, verdict: str, evidence: dict[str, Any] | None, summary: str, gaps: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        digest, role = validate_non_empty(files_digest, "files_digest"), validate_non_empty(reviewer_role, "reviewer_role")
-        vrd = validate_enum(verdict.strip().upper(), frozenset({"APPROVED", "REJECTED"}), "verdict")
-        ev = evidence if isinstance(evidence, dict) else {}
-        reach_json = json.dumps(ev.get("reachability") if isinstance(ev.get("reachability"), list) else [], ensure_ascii=False)
-        orphans = 1 if ev.get("orphans_checked") is True else 0
-        vision_align, e2e_ev = str(ev.get("vision_alignment", "") or "").strip(), str(ev.get("e2e_evidence", "") or "").strip()
-        now, upserted_gaps = _utc_now(), []
-        with self._write_tx(workspace) as conn:
-            cur = conn.execute(
-                "INSERT INTO review_audits (spec_id, files_digest, reviewer_role, reviewer_conv_id, verdict, reachability_json, "
-                "orphans_checked, vision_alignment, e2e_evidence, summary, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
-                (_opt_id(spec_id), digest, role, str(reviewer_conv_id).strip(), vrd, reach_json, orphans, vision_align, e2e_ev, str(summary).strip(), now),
-            )
-            audit_id = int(cur.lastrowid or 0)
-            for gap in gaps or []:
-                upserted_gaps.append(
-                    self._upsert_gap_in_tx(
-                        conn, gap_id=str(gap.get("gap_id") or gap.get("id") or ""), title=str(gap.get("title", "")),
-                        detail=str(gap.get("detail", "")), spec_id=gap.get("spec_id", spec_id), criterion_id=gap.get("criterion_id"),
-                        vision_item_id=gap.get("vision_item_id"), blocking=bool(gap.get("blocking", True)),
-                        target_milestone=str(gap.get("target_milestone", "")), status=str(gap.get("status", "open")), now=now,
-                    )
-                )
-        return {"ok": True, "audit_id": audit_id, "verdict": vrd, "gaps_recorded": len(upserted_gaps), "created_at": now, "sql_path": self._export(workspace)}
 
     def read_gate_snapshot(self, workspace: str | Path) -> dict[str, Any]:
         try:

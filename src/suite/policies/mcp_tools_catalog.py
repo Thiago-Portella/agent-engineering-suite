@@ -63,6 +63,23 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                     },
                 },
                 "gaps": {"type": "array", "items": {"type": "object"}},
+                "verifications": {
+                    "type": "array",
+                    "description": "Obrigatorio para spec-reviewer emitir APPROVED quando o workspace possui .agents/project.db.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["criterion", "vision", "promise"]},
+                            "target_id": {"type": "string"},
+                            "writer_ref": {"type": "string"},
+                            "consumer_ref": {"type": "string"},
+                            "test_ref": {"type": "string"},
+                            "outcome": {"type": "string", "enum": ["fulfilled_full", "simplified_with_cut", "not_met"]},
+                            "notes": {"type": "string", "default": ""},
+                        },
+                        "required": ["kind", "target_id", "writer_ref", "consumer_ref", "test_ref", "outcome"],
+                    },
+                },
             },
             "required": ["conv_id", "reviewer_role", "verdict"],
         },

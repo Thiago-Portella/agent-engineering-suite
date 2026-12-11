@@ -46,10 +46,11 @@ def save_updater_state(state: dict[str, Any], data_dir: Path | None = None) -> N
         append_diagnostic_log("updater", f"Falha ao gravar estado em {sf}: {exc}", base)
 
 
-def _git(cwd: Path, args: list[str], timeout: float = 20.0):
+def _git(cwd: Path, args: list[str], timeout: float = 20.0, runner: Any = None):
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    return run_silent(["git", *args], cwd=cwd, env=env, timeout=timeout)
+    exec_fn = runner or run_silent
+    return exec_fn(["git", *args], cwd=cwd, env=env, timeout=timeout)
 
 
 def _read_short_head_fast(root: Path, data_dir: Path) -> str:
@@ -88,6 +89,7 @@ def run_auto_update_sync(
     data_dir: Path | None = None,
     now_ts: float | None = None,
     force: bool = False,
+    runner: Any = None,
 ) -> dict[str, Any]:
     """Executa verificação e fast-forward seguro se a janela de 24h venceu (ou force=True)."""
     root = plugin_root or resolve_plugin_root()
@@ -107,7 +109,7 @@ def run_auto_update_sync(
         return {"ok": True, "status": "not_git_repo"}
 
     try:
-        dirty = _git(root, ["status", "--porcelain"], timeout=10.0)
+        dirty = _git(root, ["status", "--porcelain"], timeout=10.0, runner=runner)
         if dirty.returncode != 0 or dirty.stdout.strip():
             state["last_status"] = "dirty_worktree"
             save_updater_state(state, base)
@@ -115,14 +117,14 @@ def run_auto_update_sync(
             return {"ok": True, "status": "dirty_worktree"}
 
         has_remote = _has_configured_remote_fast(root, base)
-        if has_remote is False or (has_remote is None and not _git(root, ["remote"], timeout=5.0).stdout.strip()):
+        if has_remote is False or (has_remote is None and not _git(root, ["remote"], timeout=5.0, runner=runner).stdout.strip()):
             state["last_status"] = "no_remote"
             save_updater_state(state, base)
             append_diagnostic_log("updater", "Auto-update pulado: nenhum remote Git configurado.", base)
             return {"ok": True, "status": "no_remote"}
 
-        old_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
-        pull_res = _git(root, ["pull", "--ff-only", "--quiet"], timeout=25.0)
+        old_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0, runner=runner).stdout.strip()
+        pull_res = _git(root, ["pull", "--ff-only", "--quiet"], timeout=25.0, runner=runner)
         if pull_res.returncode != 0:
             err_low = pull_res.stderr.lower()
             fail_st = "fetch_failed" if any(k in err_low for k in ("could not read", "unable to access", "not appear to be a git", "repository", "failed to connect")) else "pull_ff_failed"
@@ -131,7 +133,7 @@ def run_auto_update_sync(
             append_diagnostic_log("updater", f"git pull --ff-only falhou ({fail_st}): {pull_res.stderr.strip()}", base)
             return {"ok": False, "status": fail_st}
 
-        new_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0).stdout.strip()
+        new_head = _read_short_head_fast(root, base) or _git(root, ["rev-parse", "--short", "HEAD"], timeout=5.0, runner=runner).stdout.strip()
         status = "updated" if old_head != new_head else "up_to_date"
         state.update({"last_status": status, "head": new_head})
         if status == "updated":

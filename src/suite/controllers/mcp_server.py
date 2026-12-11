@@ -60,6 +60,7 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             spec_id=args.get("spec_id"),
             evidence=args.get("evidence"),
             gaps=args.get("gaps"),
+            verifications=args.get("verifications"),
         )
     if name == "gate_status":
         return get_tree_gate_status(str(args.get("workspace", ".")), str(args.get("conv_id", "default")))
@@ -148,7 +149,7 @@ async def _serve_with_official_mcp_sdk() -> None:
                 content=[types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))],
                 isError=False,
             )
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+        except (ValueError, TypeError, OverflowError, FileNotFoundError, KeyError, OSError) as exc:
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))],
                 isError=True,
@@ -165,7 +166,7 @@ async def _serve_with_official_mcp_sdk() -> None:
             try:
                 payload = dispatch_mcp_tool(name, arguments or {})
                 return [types.TextContent(type="text", text=json.dumps(payload, ensure_ascii=False, indent=2))]
-            except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            except (ValueError, TypeError, OverflowError, FileNotFoundError, KeyError, OSError) as exc:
                 return [types.TextContent(type="text", text=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))]
 
         srv.call_tool()(_legacy_call_tool)

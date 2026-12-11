@@ -13,45 +13,45 @@ from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_SCHEMA_S
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
-_MTIME_EPSILON_SEC = 0.01
+_MTIME_EPSILON_SEC, _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 0.01, 5, 0.02
 _LOCK_STALE_SEC, _LOCK_TIMEOUT_SEC, _LOCK_POLL_SEC = 30.0, 5.0, 0.02
-_REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 5, 0.02
-_INITIALIZED_PROJECT_DBS: set[tuple[str, int, int, int]] = set()
+_DbStatKey = tuple[str, int, int, int, int]
+_INITIALIZED_PROJECT_DBS: set[_DbStatKey] = set()
+_LAST_SQL_EXPORT: dict[str, tuple[int, int, str]] = {}
 
-def _resolve_root(workspace: str | Path) -> Path:
-    return Path(os.path.abspath(os.path.expanduser(str(workspace))))
-
-def _db_stat_key(db_path: Path) -> tuple[str, int, int, int]:
-    st = db_path.stat()
-    return (str(db_path.resolve(strict=False)), st.st_ino, st.st_size, st.st_mtime_ns)
-
-def _unlink_best_effort(target: Path) -> None:
+def _resolve_root(workspace: str | Path) -> Path: return Path(os.path.abspath(os.path.expanduser(str(workspace))))
+def _db_stat_key(db_path: Path) -> _DbStatKey | None:
     try:
-        target.unlink(missing_ok=True)
+        st = db_path.stat()
     except OSError as exc:
-        _LOGGER.debug("Falha transitória ao remover '%s': %s", target.name, exc)
-
+        _LOGGER.debug("Falha transitória ao inspecionar '%s': %s", db_path.name, exc)
+        return None
+    return None if st.st_ino == 0 else (str(db_path.resolve(strict=False)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+def _remember_sql_export(sql_key: str, entry: tuple[int, int, str]) -> None:
+    if len(_LAST_SQL_EXPORT) >= 64: _LAST_SQL_EXPORT.clear()
+    _LAST_SQL_EXPORT[sql_key] = entry
+def _is_db_initialized(db_path: Path) -> bool:
+    return db_path.is_file() and (key := _db_stat_key(db_path)) is not None and key in _INITIALIZED_PROJECT_DBS
+def _mark_db_initialized(db_path: Path) -> None:
+    if db_path.is_file() and (key := _db_stat_key(db_path)) is not None:
+        if len(_INITIALIZED_PROJECT_DBS) >= 256: _INITIALIZED_PROJECT_DBS.clear()
+        _INITIALIZED_PROJECT_DBS.add(key)
+def _unlink_best_effort(target: Path) -> None:
+    try: target.unlink(missing_ok=True)
+    except OSError as exc: _LOGGER.debug("Falha transitória ao remover '%s': %s", target.name, exc)
 def _remove_sidecars(db_path: Path) -> None:
-    for suffix in ("-wal", "-shm"):
-        _unlink_best_effort(Path(f"{db_path}{suffix}"))
-
+    for suffix in ("-wal", "-shm"): _unlink_best_effort(Path(f"{db_path}{suffix}"))
 def _replace_with_retry(src: Path, dst: Path) -> None:
     for attempt in range(_REPLACE_ATTEMPTS):
-        try:
-            os.replace(src, dst)
-            return
+        try: os.replace(src, dst); return
         except PermissionError:
-            if attempt >= _REPLACE_ATTEMPTS - 1:
-                raise
+            if attempt >= _REPLACE_ATTEMPTS - 1: raise
             time.sleep(_REPLACE_BACKOFF_SEC)
 
 @contextmanager
 def _project_store_lock(store_dir: Path) -> Iterator[None]:
     """Serializa rebuild e exportação via lock exclusivo com limpeza de lock órfão."""
     store_dir.mkdir(parents=True, exist_ok=True)
-    if os.environ.get("SUITE_DATA_DIR"):
-        yield
-        return
     lock_path, deadline = store_dir / ".project_db.lock", time.monotonic() + _LOCK_TIMEOUT_SEC
     while True:
         try:
@@ -83,30 +83,29 @@ def _sql_literal(value: Any) -> str:
 def _open_file_ro(db_path: Path) -> sqlite3.Connection:
     encoded = quote(Path(os.path.abspath(str(db_path))).as_posix(), safe="/:")
     conn = sqlite3.connect(f"file://{encoded if encoded.startswith('/') else '/' + encoded}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA query_only = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
-    return conn
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON;"); conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+    except Exception:
+        conn.close(); raise
 
 def _configure_rw_connection(conn: sqlite3.Connection, *, init_wal: bool = False) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
-    if init_wal:
-        conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA synchronous = OFF;" if os.environ.get("SUITE_DATA_DIR") else "PRAGMA synchronous = NORMAL;")
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA busy_timeout = 5000;")
+    if init_wal: conn.execute("PRAGMA journal_mode = WAL;")
+    conn.execute("PRAGMA synchronous = OFF;" if os.environ.get("PYTEST_CURRENT_TEST") else "PRAGMA synchronous = NORMAL;")
+    conn.execute("PRAGMA foreign_keys = ON;"); conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
+def _ensure_v11_schema(conn: sqlite3.Connection) -> None:
+    from suite.adapters.review_verification_adapter import ensure_v11_schema_columns
+    ensure_v11_schema_columns(conn)
 def _load_schema_and_sql(conn: sqlite3.Connection, sql_path: Path | None, label: str) -> None:
-    conn.execute("PRAGMA foreign_keys = OFF;")
-    conn.executescript(PROJECT_SCHEMA_SQL)
+    conn.execute("PRAGMA foreign_keys = OFF;"); conn.executescript(PROJECT_SCHEMA_SQL)
     if sql_path is not None and sql_path.is_file():
-        sql_body = sql_path.read_text(encoding="utf-8")
-        if sql_body.strip():
-            conn.executescript(sql_body)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
-    if fk_issues:
+        if (sql_body := sql_path.read_text(encoding="utf-8")).strip(): conn.executescript(sql_body)
+    _ensure_v11_schema(conn); conn.execute("PRAGMA foreign_keys = ON;")
+    if fk_issues := conn.execute("PRAGMA foreign_key_check;").fetchall():
         raise sqlite3.IntegrityError(f"Violações de chave estrangeira ao carregar '{label}': {len(fk_issues)}")
 
 def _open_memory_ro(sql_path: Path | None) -> sqlite3.Connection:
@@ -115,50 +114,40 @@ def _open_memory_ro(sql_path: Path | None) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         _load_schema_and_sql(conn, sql_path, sql_path.name if sql_path else ":memory:")
-        conn.execute("PRAGMA query_only = ON;")
-        return conn
+        conn.execute("PRAGMA query_only = ON;"); return conn
     except Exception:
-        conn.close()
-        raise
+        conn.close(); raise
 
 def _rebuild_db_atomically(db_path: Path, sql_path: Path) -> None:
     """Reconstrói .agents/project.db atomicamente a partir de PROJECT_SCHEMA_SQL + project.sql."""
     with _project_store_lock(db_path.parent):
         fd, tmp_name = tempfile.mkstemp(prefix=".project_rebuild_", suffix=".db", dir=str(db_path.parent))
-        os.close(fd)
-        tmp_path, replaced = Path(tmp_name), False
+        os.close(fd); tmp_path, replaced = Path(tmp_name), False
         try:
             with closing(sqlite3.connect(str(tmp_path))) as conn:
                 _load_schema_and_sql(conn, sql_path, db_path.name)
-                conn.execute("PRAGMA journal_mode = WAL;")
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                conn.commit()
-            _remove_sidecars(tmp_path)
-            _replace_with_retry(tmp_path, db_path)
-            replaced = True
-            _remove_sidecars(db_path)
-            if db_path.is_file():
-                _INITIALIZED_PROJECT_DBS.add(_db_stat_key(db_path))
+                conn.execute("PRAGMA journal_mode = WAL;"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"); conn.commit()
+            _remove_sidecars(tmp_path); _replace_with_retry(tmp_path, db_path); replaced = True
+            _remove_sidecars(db_path); _mark_db_initialized(db_path)
         finally:
-            if not replaced:
-                _remove_sidecars(tmp_path)
-                _unlink_best_effort(tmp_path)
+            if not replaced: _remove_sidecars(tmp_path); _unlink_best_effort(tmp_path)
 
-def _init_fresh_db(db_path: Path) -> None:
-    if db_path.is_file() and _db_stat_key(db_path) in _INITIALIZED_PROJECT_DBS:
-        return
+def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
+    if _is_db_initialized(db_path):
+        conn = sqlite3.connect(str(db_path))
+        try: return _configure_rw_connection(conn)
+        except Exception: conn.close(); raise
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(db_path))) as conn:
-        _configure_rw_connection(conn, init_wal=True)
-        conn.executescript(PROJECT_SCHEMA_SQL)
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.commit()
-    if db_path.is_file():
-        _INITIALIZED_PROJECT_DBS.add(_db_stat_key(db_path))
+    conn = sqlite3.connect(str(db_path))
+    try:
+        _configure_rw_connection(conn, init_wal=True); conn.executescript(PROJECT_SCHEMA_SQL)
+        _ensure_v11_schema(conn); conn.execute("PRAGMA foreign_keys = ON;"); conn.commit()
+        _mark_db_initialized(db_path); return conn
+    except Exception:
+        conn.close(); raise
 
 def _sql_is_newer(db_path: Path, sql_path: Path) -> bool:
     return sql_path.is_file() and (not db_path.is_file() or sql_path.stat().st_mtime > db_path.stat().st_mtime + _MTIME_EPSILON_SEC)
-
 class ProjectDbCoreAdapter:
     """Adaptador central de armazenamento SQLite WAL + dump SQL determinístico por workspace."""
 
@@ -174,69 +163,81 @@ class ProjectDbCoreAdapter:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
         if sql_path.is_file() and (force_rebuild_from_sql or _sql_is_newer(db_path, sql_path)):
             _rebuild_db_atomically(db_path, sql_path)
-        else:
-            _init_fresh_db(db_path)
+        elif not _is_db_initialized(db_path):
+            _open_initialized_rw(db_path).close()
         return db_path
     @classmethod
     def connect_rw(cls, workspace: str | Path) -> sqlite3.Connection:
-        return _configure_rw_connection(sqlite3.connect(str(cls.ensure_db(workspace))))
+        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
+        if sql_path.is_file() and _sql_is_newer(db_path, sql_path):
+            _rebuild_db_atomically(db_path, sql_path)
+            conn = sqlite3.connect(str(db_path))
+            try: return _configure_rw_connection(conn)
+            except Exception: conn.close(); raise
+        return _open_initialized_rw(db_path)
     @classmethod
     def connect_ro(cls, workspace: str | Path) -> sqlite3.Connection:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        if db_path.is_file() and not _sql_is_newer(db_path, sql_path):
-            return _open_file_ro(db_path)
-        return _open_memory_ro(sql_path if sql_path.is_file() else None)
+        return _open_file_ro(db_path) if (db_path.is_file() and not _sql_is_newer(db_path, sql_path)) else _open_memory_ro(sql_path if sql_path.is_file() else None)
     @classmethod
-    def execute_readonly_query(
-        cls, workspace: str | Path, sql: str, params: list[Any] | tuple[Any, ...] = (), limit: int = 200
-    ) -> dict[str, Any]:
+    def execute_readonly_query(cls, workspace: str | Path, sql: str, params: list[Any] | tuple[Any, ...] = (), limit: int = 200) -> dict[str, Any]:
         is_valid, result_or_err = validate_readonly_sql(sql)
-        if not is_valid:
-            raise ValueError(result_or_err)
-        if isinstance(limit, bool):
-            raise ValueError("limit inválido")
-        try:
-            bounded_limit = max(1, min(int(limit), 1000))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("limit inválido") from exc
+        if not is_valid: raise ValueError(result_or_err)
+        if isinstance(limit, bool) or not isinstance(limit, (int, str)): raise ValueError("limit inválido")
+        try: raw_limit = limit if isinstance(limit, int) else int(limit.strip())
+        except (TypeError, ValueError, OverflowError) as exc: raise ValueError("limit inválido") from exc
+        bounded_limit = max(1, min(raw_limit, 1000))
         try:
             with closing(cls.connect_ro(workspace)) as conn:
                 cursor = conn.execute(result_or_err, tuple(params))
-                columns = [desc[0] for desc in (cursor.description or ())]
-                fetched = cursor.fetchmany(bounded_limit + 1)
+                columns, fetched = [desc[0] for desc in (cursor.description or ())], cursor.fetchmany(bounded_limit + 1)
         except sqlite3.Error as exc:
             raise ValueError(f"Erro SQL: {exc}") from exc
         rows = [dict(zip(columns, tuple(row))) for row in fetched[:bounded_limit]]
         return {"ok": True, "columns": columns, "rows": rows, "row_count": len(rows), "truncated": len(fetched) > bounded_limit}
     @classmethod
-    def export_deterministic_sql(cls, workspace: str | Path) -> Path:
-        db_path, sql_path = cls.ensure_db(workspace), cls.project_sql_path(workspace)
+    def export_deterministic_sql(cls, workspace: str | Path, *, conn: sqlite3.Connection | None = None) -> Path:
+        db_path, sql_path = (cls.project_db_path(workspace) if conn is not None else cls.ensure_db(workspace)), cls.project_sql_path(workspace)
+        _mark_db_initialized(db_path)
         with _project_store_lock(sql_path.parent):
             lines = [f"-- agent-engineering-suite project store (schema_version={PROJECT_SCHEMA_VERSION})", "BEGIN TRANSACTION;"]
-            with closing(_open_file_ro(db_path)) as conn:
+            active = conn if conn is not None else _open_file_ro(db_path)
+            started_tx = False
+            try:
+                if not active.in_transaction:
+                    active.execute("BEGIN DEFERRED;")
+                    started_tx = True
                 for table, columns, order_by_sql in DUMP_TABLE_ORDER:
                     cols_sql = ", ".join(columns)
-                    for row in conn.execute(f"SELECT {cols_sql} FROM {table} ORDER BY {order_by_sql};"):
+                    for row in active.execute(f"SELECT {cols_sql} FROM {table} ORDER BY {order_by_sql};"):
                         lines.append(f"INSERT INTO {table} ({cols_sql}) VALUES ({', '.join(_sql_literal(row[c]) for c in columns)});")
-            payload = "\n".join([*lines, "COMMIT;"]) + "\n"
-            if sql_path.is_file() and sql_path.read_text(encoding="utf-8") == payload:
-                return sql_path
-            if os.environ.get("SUITE_DATA_DIR"):
-                with sql_path.open("w", encoding="utf-8", newline="\n") as handle:
-                    handle.write(payload)
-            else:
-                fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
-                os.close(fd)
-                tmp_path = Path(tmp_name)
-                try:
-                    with tmp_path.open("w", encoding="utf-8", newline="\n") as handle:
-                        handle.write(payload)
-                    _replace_with_retry(tmp_path, sql_path)
-                finally:
-                    _unlink_best_effort(tmp_path)
-            if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime):
-                os.utime(sql_path, (db_mtime, db_mtime))
+            finally:
+                if started_tx and active.in_transaction: active.execute("ROLLBACK;")
+                if conn is None: active.close()
+            payload, sql_key = "\n".join([*lines, "COMMIT;"]) + "\n", str(sql_path.resolve(strict=False))
+            if sql_path.is_file():
+                st_sql, cached = sql_path.stat(), _LAST_SQL_EXPORT.get(sql_key)
+                same = (cached[2] == payload) if (cached and cached[0] == st_sql.st_size and cached[1] == st_sql.st_mtime_ns) else (sql_path.read_text(encoding="utf-8") == payload)
+                if same:
+                    if st_sql.st_mtime > (db_mtime := db_path.stat().st_mtime):
+                        os.utime(sql_path, (db_mtime, db_mtime))
+                        st_sql = sql_path.stat()
+                    _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload))
+                    return sql_path
+            fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle: handle.write(payload)
+                _replace_with_retry(tmp_path, sql_path)
+            finally:
+                _unlink_best_effort(tmp_path)
+            if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime): os.utime(sql_path, (db_mtime, db_mtime))
+            st_new = sql_path.stat()
+            _remember_sql_export(sql_key, (st_new.st_size, st_new.st_mtime_ns, payload))
             return sql_path
+    @classmethod
+    def mark_initialized(cls, workspace: str | Path) -> None:
+        _mark_db_initialized(cls.project_db_path(workspace))
     @classmethod
     def check_integrity(cls, workspace: str | Path) -> dict[str, Any]:
         with closing(cls.connect_ro(workspace)) as conn:

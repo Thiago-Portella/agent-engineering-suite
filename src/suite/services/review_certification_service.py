@@ -90,6 +90,7 @@ def submit_review_verdict(
     spec_id: str | None = None,
     evidence: dict[str, Any] | None = None,
     gaps: list[dict[str, Any]] | None = None,
+    verifications: object = None,
 ) -> dict[str, Any]:
     """Valida anti-spoofing, evidência e portões matemáticos antes de registrar veredito assinado."""
     vstore = VerificationStoreAdapter()
@@ -112,6 +113,7 @@ def submit_review_verdict(
     ok_proj, proj_msg, proj_meta = validate_and_record_project_review(
         workspace=workspace, spec_id=spec_id, files_digest=digest, reviewer_role=norm_role,
         reviewer_conv_id=conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
+        verifications=verifications,
     )
     if not ok_proj:
         return {"ok": False, "error": proj_msg, **proj_meta}

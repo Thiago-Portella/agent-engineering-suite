@@ -19,12 +19,7 @@ class PresenceGraphAdapter:
         self.store = store
 
     def record_subagent_spawn(
-        self,
-        parent_id: str,
-        repo_root: str,
-        now_ts: float,
-        agent_role: str = "subagent",
-        slots: int = 1,
+        self, parent_id: str, repo_root: str, now_ts: float, agent_role: str = "subagent", slots: int = 1,
     ) -> None:
         root_id = self.store.get_root_session_id(parent_id)
         safe_slots = max(1, int(slots))
@@ -44,6 +39,7 @@ class PresenceGraphAdapter:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self.store.mark_initialized()
 
     def list_active_peers(
         self,
@@ -162,6 +158,7 @@ class PresenceGraphAdapter:
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
+        self.store.mark_initialized()
 
     def record_touched_file(
         self, conversation_id: str, repo_root: str, rel_path: str, now_ts: float
@@ -174,6 +171,7 @@ class PresenceGraphAdapter:
                 "(conversation_id, repo_root, rel_path, touched_at) VALUES (?, ?, ?, ?)",
                 (conversation_id, repo_root, rel_path, now_ts),
             )
+        self.store.mark_initialized()
 
     def has_tree_touched_files(self, conversation_id: str, repo_root: str) -> bool:
         my_root = self.store.get_root_session_id(conversation_id)

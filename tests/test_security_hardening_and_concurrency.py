@@ -186,3 +186,54 @@ def test_retire_legacy_blocks_symlink_or_junction_parent_and_cli_query_error_is_
     assert payload["ok"] is False
     assert "error" in payload and "nao_existe" in payload["error"]
 
+
+def test_spec0011_security_round4_hardlink_non_overlap_limit_cut_newlines_and_json_size(tmp_path: Path) -> None:
+    import os
+    import pytest
+    from suite.adapters.code_ref_disk_adapter import verify_code_refs_on_disk
+    from suite.adapters.review_verification_adapter import _decision_authorizes_cut
+    from suite.controllers.project_cli_controller import parse_json_arg
+    from suite.services.project_db_service import project_init, project_query
+
+    ws = tmp_path / "sec_r4"
+    (ws / "src").mkdir(parents=True)
+    (ws / "tests").mkdir(parents=True)
+    (ws / "src" / "a.py").write_text("# Role: policy\ndef w() -> int:\n    return 1\n# l4\n# l5\n", encoding="utf-8")
+    (ws / "src" / "b.py").write_text("# Role: service\ndef c() -> int:\n    return 2\n", encoding="utf-8")
+    (ws / "src" / "uni.py").write_text("# Role: policy\na = '\x0c'\nb = '\u2028'\nend = 1\n", encoding="utf-8")
+    hard_test = ws / "tests" / "test_hard.py"
+    os.link(ws / "src" / "a.py", hard_test)
+    # 1. Hardlink test_ref -> src/a.py em linhas NAO sobrepostas (5 vs 2) deve ser BLOQUEADO.
+    hard_errs = verify_code_refs_on_disk(
+        ws,
+        [("w", "src/a.py", 2, 2), ("c", "src/b.py", 2, 2), ("t", "tests/test_hard.py", 5, 5)],
+        row_triples=[("verifications[0]", ("src/a.py", 2, 2), ("src/b.py", 2, 2), ("tests/test_hard.py", 5, 5))],
+    )
+    assert any("inode" in e or "mesmo arquivo físico" in e for e in hard_errs)
+    hard_test.unlink()
+
+    # 2. Quebras estritas (\r\n/\r/\n) sem deslocar numeracao em \x0c ou \u2028 (4 linhas reais).
+    assert verify_code_refs_on_disk(ws, [("u", "src/uni.py", 4, 4)]) == []
+    assert any("excede total 4" in e for e in verify_code_refs_on_disk(ws, [("u", "src/uni.py", 5, 5)]))
+
+    # 3. project_query rejeita float("inf") e float nao-inteiro (1.9) com ValueError.
+    assert project_init(str(ws), name="r4")["ok"] is True
+    for bad_lim in (float("inf"), 1.9):
+        with pytest.raises(ValueError, match="limit inválido"):
+            project_query(str(ws), sql="SELECT 1", limit=bad_lim)  # type: ignore[arg-type] -- valida rejeicao de float/inf
+
+    # 4. _decision_authorizes_cut exige spec_id + target_id + marcador inequivoco (sem 'simplified_with_cut').
+    row_no_spec = {"id": "dec-1", "title": "cut_approved c1", "rationale": "cut_approved para c1"}
+    row_generic = {"id": "dec-2", "title": "sp-1 c1", "rationale": "usa simplified_with_cut na sp-1 para c1"}
+    row_valid = {"id": "dec-3", "title": "sp-1 c1", "rationale": "cut_approved na sp-1 para c1"}
+    assert _decision_authorizes_cut("sp-1", "c1", row_no_spec) is False  # type: ignore[arg-type] -- dict compativel com Row
+    assert _decision_authorizes_cut("sp-1", "c1", row_generic) is False  # type: ignore[arg-type] -- dict compativel com Row
+    assert _decision_authorizes_cut("sp-1", "c1", row_valid) is True  # type: ignore[arg-type] -- dict compativel com Row
+
+    # 5. parse_json_arg rejeita arquivo @... acima de 2 MB.
+    big_json = ws / "big.json"
+    big_json.write_bytes(b"[" + (b"1," * (1024 * 1024 + 5)) + b"1]")
+    with pytest.raises(ValueError, match="excede limite"):
+        parse_json_arg(f"@{big_json}", flag="--params-json", expected_type=list)
+
+
