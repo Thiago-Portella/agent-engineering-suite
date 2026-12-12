@@ -53,74 +53,73 @@ def test_agent_gate_impact_escalation_property(prod_count: int, has_new_prod: bo
     assert len(missing_or_stale_reviews({"spec-reviewer": {"verdict": "REJECTED", "files_digest": "d1"}}, "d1")) == 2
 
 
-def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tmp_path: Path) -> None:
+def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tmp_path: Path, monkeypatch) -> None:
+    from suite.controllers.mcp_server import dispatch_mcp_tool
     from suite.services.lifecycle_service import dispatch_hook_event
 
     ws = tmp_path / "py_proj"
-    (ws / "src").mkdir(parents=True)
-    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
+    (ws / "src").mkdir(parents=True); (ws / "tests").mkdir(parents=True); (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
     (ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
-    mod = ws / "src" / "tax_policy.py"
-    code = "# Role: policy\ndef calc_tax(v: int) -> int:\n    return v * 2\n"
+    mod, code = ws / "src" / "tax_policy.py", "# Role: policy\ndef calc_tax(v: int) -> int:\n    return v * 2\n"
+    (ws / "tests" / "test_tax_policy.py").write_text("import pytest\nfrom src.tax_policy import calc_tax\ndef test_calc_tax() -> None:\n    assert calc_tax(3) == 6\n", encoding="utf-8")
 
     assert dispatch_hook_event("session-start", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "lastUserInput": "Fix tax"}) == {}
-    pre = dispatch_hook_event(
-        "pre-tool",
-        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(mod), "Content": code}}},
-    )
+    pre = dispatch_hook_event("pre-tool", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(mod), "Content": code}}})
     assert pre["decision"] == "allow"
     mod.write_text(code, encoding="utf-8")
 
-    # PreToolUse de pytest NÃO pode mais limpar dirty_code prematuramente
-    dispatch_hook_event(
-        "pre-tool",
-        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
-    )
+    # PreToolUse de pytest NÃO pode limpar dirty_code; PostToolUse com erro bloqueia mesmo após 5 tentativas de Stop
+    dispatch_hook_event("pre-tool", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
     assert dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
-
-    # PostToolUse com erro mantém dirty_code bloqueado mesmo após 5 tentativas consecutivas de Stop
-    dispatch_hook_event(
-        "post-tool",
-        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "error": "exit status 1", "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
-    )
+    dispatch_hook_event("post-tool", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "error": "exit status 1", "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
     for _ in range(5):
-        blocked = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
-        assert blocked["decision"] == "continue"
+        assert dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
 
-    # Como mod é arquivo novo (impacto não-trivial), PostToolUse sem erro limpa dirty_code, mas exige revisores!
-    dispatch_hook_event(
-        "post-tool",
-        {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
-    )
+    # PostToolUse de run_command solto também mantém dirty_code=True; somente verify_full_suite limpa e libera para revisão
+    dispatch_hook_event("post-tool", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c7-root"})["dirty_code"] is True
+    still_dirty = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
+    assert still_dirty["decision"] == "continue" and "verify_full_suite" in still_dirty["reason"]
+
+    def _fake_verify_run(argv: list[str], **_kwargs):
+        is_mut = any("test_tax_policy.py" in str(a) for a in argv)
+        return subprocess.CompletedProcess(argv, 1 if is_mut else 0, stdout="" if is_mut else "1 passed in 0.01s\n", stderr="")
+
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", _fake_verify_run)
+    assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "c7-root"})["ok"] is True
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c7-root"})["dirty_code"] is False
     needs_rev = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
     assert needs_rev["decision"] == "continue"
     assert "spec-reviewer" in needs_rev["reason"]
 
 
-def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(tmp_path: Path) -> None:
+def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(tmp_path: Path, monkeypatch) -> None:
     from suite.controllers.mcp_server import dispatch_mcp_tool
     from suite.services.lifecycle_service import dispatch_hook_event
 
     ws = tmp_path / "ws_8_9"
-    ws.mkdir()
-    (ws / "src").mkdir(parents=True, exist_ok=True)
-    f1 = ws / "src" / "a_policy.py"
-    f2 = ws / "src" / "b_policy.py"
-    c1 = "# Role: policy\ndef a() -> int:\n    return 1\n"
-    c2 = "# Role: policy\ndef b() -> int:\n    return 2\n"
+    (ws / "src").mkdir(parents=True, exist_ok=True); (ws / "tests").mkdir(parents=True, exist_ok=True)
+    f1, f2 = ws / "src" / "a_policy.py", ws / "src" / "b_policy.py"
+    c1, c2 = "# Role: policy\ndef a() -> int:\n    return 1\n", "# Role: policy\ndef b() -> int:\n    return 2\n"
+    (ws / "tests" / "test_ab_policy.py").write_text("import pytest\ndef test_ab() -> None:\n    # a_policy b_policy\n    assert 1 + 2 == 3\n", encoding="utf-8")
 
     dispatch_hook_event("session-start", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "lastUserInput": "Feature AB"})
     dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "coder"}}})
     dispatch_hook_event("session-start", {"conversationId": "sub-coder", "workspacePaths": [str(ws)], "lastUserInput": ""})
-
     for fp, body in ((f1, c1), (f2, c2)):
         assert dispatch_hook_event("pre-tool", {"conversationId": "sub-coder", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(fp), "Content": body}}})["decision"] == "allow"
         fp.write_text(body, encoding="utf-8")
 
-    # Subagente test-engineer roda suíte completa sem erro e destrava dirty_code da árvore de orch-1
+    # Subagente test-engineer: run_command solto não limpa dirty_code; somente verify_full_suite limpa na árvore de orch-1
     dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "test-engineer"}}})
     dispatch_hook_event("session-start", {"conversationId": "sub-tester", "workspacePaths": [str(ws)], "lastUserInput": ""})
     dispatch_hook_event("post-tool", {"conversationId": "sub-tester", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}})
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "orch-1"})["dirty_code"] is True
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="1 passed in 0.01s\n", stderr=""))
+    assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "sub-tester"})["ok"] is True
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "orch-1"})["dirty_code"] is False
 
     # Anti-spoofing: nem orch-1 nem sub-coder podem registrar aprovação de revisão
     assert dispatch_mcp_tool("record_review_verdict", {"workspace": str(ws), "conv_id": "orch-1", "reviewer_role": "spec-reviewer", "verdict": "APPROVED", "summary": "fake"})["ok"] is False

@@ -36,15 +36,24 @@ def _opt_id(value: str | None) -> str | None:
     return (str(value).strip() or None) if value is not None else None
 
 
-def _serialize_json_list(raw: list[str] | str, field_name: str) -> str:
-    if isinstance(raw, list):
-        return json.dumps([str(item).strip() for item in raw if str(item).strip()], ensure_ascii=False)
-    if isinstance(raw, str):
+def _serialize_json_list(raw: list[str] | tuple[str, ...] | str, field_name: str) -> str:
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str):
         parsed = json.loads(raw.strip() or "[]")
         if not isinstance(parsed, list):
             raise ValueError(f"Campo '{field_name}' deve ser uma lista JSON.")
-        return json.dumps(parsed, ensure_ascii=False)
-    raise ValueError(f"Campo '{field_name}' deve ser list[str] ou string JSON.")
+        items = parsed
+    else:
+        raise ValueError(f"Campo '{field_name}' deve ser list[str] ou string JSON.")
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"Campo '{field_name}': itens de lista JSON devem ser strings.")
+        text = item.strip()
+        if text:
+            cleaned.append(text)
+    return json.dumps(cleaned, ensure_ascii=False)
 
 
 class ProjectDbWriteAdapter:
@@ -94,9 +103,9 @@ class ProjectDbWriteAdapter:
         )
         return {"id": gid, "status": st, "blocking": bool(blk), "updated_at": now}
 
-    def upsert_meta(self, workspace: str | Path, key: str, value: str) -> dict[str, Any]:
+    def upsert_meta(self, workspace: str | Path, key: str, value: str, *, export: bool = True) -> dict[str, Any]:
         k, v, now = validate_non_empty(key, "key"), str(value), _utc_now()
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=export) as conn:
             conn.execute(
                 "INSERT INTO project_meta (key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at;",
@@ -104,11 +113,11 @@ class ProjectDbWriteAdapter:
             )
         return {"ok": True, "key": k, "value": v, "updated_at": now, "sql_path": self._export(workspace)}
 
-    def upsert_vision(self, workspace: str | Path, *, item_id: str, milestone: str, domain: str, title: str, description: str = "", status: str = "planned") -> dict[str, Any]:
+    def upsert_vision(self, workspace: str | Path, *, item_id: str, milestone: str, domain: str, title: str, description: str = "", status: str = "planned", export: bool = True) -> dict[str, Any]:
         vid, ms = validate_non_empty(item_id, "item_id"), validate_non_empty(milestone, "milestone")
         dom, ttl = validate_non_empty(domain, "domain"), validate_non_empty(title, "title")
         st, now = validate_enum(status, VALID_VISION_STATUSES, "status"), _utc_now()
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=export) as conn:
             conn.execute(
                 "INSERT INTO vision_items (id, milestone, domain, title, description, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET milestone=excluded.milestone, domain=excluded.domain, title=excluded.title, "
@@ -117,11 +126,11 @@ class ProjectDbWriteAdapter:
             )
         return {"ok": True, "id": vid, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
 
-    def upsert_spec(self, workspace: str | Path, *, spec_id: str, title: str, milestone: str = "", scope_kind: str = "user_facing", proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft") -> dict[str, Any]:
+    def upsert_spec(self, workspace: str | Path, *, spec_id: str, title: str, milestone: str = "", scope_kind: str = "user_facing", proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft", export: bool = True) -> dict[str, Any]:
         sid, ttl = validate_non_empty(spec_id, "spec_id"), validate_non_empty(title, "title")
         scope, st = validate_enum(scope_kind, VALID_SPEC_SCOPES, "scope_kind"), validate_enum(status, VALID_SPEC_STATUSES, "status")
         rej_json, now = _serialize_json_list(rejected_alternatives, "rejected_alternatives"), _utc_now()
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=export) as conn:
             conn.execute(
                 "INSERT INTO specs (id, title, milestone, scope_kind, proposal, tech_notes, rejected_alternatives, status, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, milestone=excluded.milestone, "
@@ -131,23 +140,27 @@ class ProjectDbWriteAdapter:
             )
         return {"ok": True, "id": sid, "scope_kind": scope, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
 
-    def upsert_criterion(self, workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str, status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None) -> dict[str, Any]:
+    def upsert_criterion(self, workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str, status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, export: bool = True) -> dict[str, Any]:
         cid, sid = validate_non_empty(criterion_id, "criterion_id"), validate_non_empty(spec_id, "spec_id")
         gwt, st, now = validate_non_empty(given_when_then, "given_when_then"), validate_enum(status, VALID_CRITERION_STATUSES, "status"), _utc_now()
-        with self._write_tx(workspace) as conn:
+        clean_ep, clean_ev = str(entry_point or "").strip(), str(e2e_evidence or "").strip()
+        if st == "verified_e2e" and (not clean_ep or not clean_ev):
+            missing = [f for f, v in (("entry_point", clean_ep), ("e2e_evidence", clean_ev)) if not v]
+            raise ValueError(f"Critério '{cid}' com status='verified_e2e' exige {', '.join(missing)} não-vazio.")
+        with self._write_tx(workspace, export=export) as conn:
             conn.execute(
                 "INSERT INTO acceptance_criteria (id, spec_id, given_when_then, status, entry_point, e2e_evidence, vision_item_id, updated_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET spec_id=excluded.spec_id, given_when_then=excluded.given_when_then, "
                 "status=excluded.status, entry_point=excluded.entry_point, e2e_evidence=excluded.e2e_evidence, "
                 "vision_item_id=excluded.vision_item_id, updated_at=excluded.updated_at;",
-                (cid, sid, gwt, st, str(entry_point).strip(), str(e2e_evidence).strip(), _opt_id(vision_item_id), now),
+                (cid, sid, gwt, st, clean_ep, clean_ev, _opt_id(vision_item_id), now),
             )
         return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
 
-    def record_decision(self, workspace: str | Path, *, decision_id: str, title: str, rationale: str, status: str = "decided", approved_by_human: bool = False, superseded_by: str | None = None) -> dict[str, Any]:
+    def record_decision(self, workspace: str | Path, *, decision_id: str, title: str, rationale: str, status: str = "decided", approved_by_human: bool = False, superseded_by: str | None = None, export: bool = True) -> dict[str, Any]:
         did, ttl, rat = validate_non_empty(decision_id, "decision_id"), validate_non_empty(title, "title"), validate_non_empty(rationale, "rationale")
         st, approved_int, now = validate_enum(status, VALID_DECISION_STATUSES, "status"), 1 if bool(approved_by_human) else 0, _utc_now()
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=export) as conn:
             row = conn.execute("SELECT status FROM decisions WHERE id = ?;", (did,)).fetchone()
             # Trava física: impede sobrescrever decisão congelada ('decided') sem aprovação humana explícita.
             allowed, reason = validate_decision_mutation(str(row["status"]) if row is not None else None, bool(approved_by_human))
@@ -161,12 +174,12 @@ class ProjectDbWriteAdapter:
             )
         return {"ok": True, "id": did, "status": st, "approved_by_human": bool(approved_int), "updated_at": now, "sql_path": self._export(workspace)}
 
-    def upsert_gap(self, workspace: str | Path, *, gap_id: str, title: str, detail: str = "", spec_id: str | None = None, criterion_id: str | None = None, vision_item_id: str | None = None, blocking: bool = True, target_milestone: str = "", status: str = "open") -> dict[str, Any]:
-        with self._write_tx(workspace) as conn:
+    def upsert_gap(self, workspace: str | Path, *, gap_id: str, title: str, detail: str = "", spec_id: str | None = None, criterion_id: str | None = None, vision_item_id: str | None = None, blocking: bool = True, target_milestone: str = "", status: str = "open", export: bool = True) -> dict[str, Any]:
+        with self._write_tx(workspace, export=export) as conn:
             res = self._upsert_gap_in_tx(conn, gap_id=gap_id, title=title, detail=detail, spec_id=spec_id, criterion_id=criterion_id, vision_item_id=vision_item_id, blocking=blocking, target_milestone=target_milestone, status=status, now=_utc_now())
         return {"ok": True, **res, "sql_path": self._export(workspace)}
 
-    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None) -> dict[str, Any]:
+    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None, *, export: bool = True) -> dict[str, Any]:
         now = _utc_now()
         norm_summaries = {k.replace("\\", "/").strip(): str(v).strip() for k, v in (summaries or {}).items()}
         disk_entries: list[tuple[str, str, int, str | None]] = []
@@ -194,17 +207,17 @@ class ProjectDbWriteAdapter:
             for stale_path in removed:
                 changed = True
                 conn.execute("DELETE FROM modules WHERE path = ?;", (stale_path,))
-            if changed:
+            if changed and export:
                 conn.execute("COMMIT;")
                 self.core.export_deterministic_sql(workspace, conn=conn)
         sql_path = str(self.core.project_sql_path(workspace))
         return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": sql_path}
 
-    def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium") -> dict[str, Any]:
+    def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium", export: bool = True) -> dict[str, Any]:
         nid, knd = validate_non_empty(note_id, "note_id"), validate_enum(kind, VALID_NOTE_KINDS, "kind")
         top, txt = validate_non_empty(topic, "topic"), validate_non_empty(body, "body")
         prio, now = validate_enum(priority, VALID_NOTE_PRIORITIES, "priority"), _utc_now()
-        with self._write_tx(workspace) as conn:
+        with self._write_tx(workspace, export=export) as conn:
             conn.execute(
                 "INSERT INTO knowledge_notes (id, kind, priority, topic, body, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, priority=excluded.priority, topic=excluded.topic, "
@@ -216,10 +229,16 @@ class ProjectDbWriteAdapter:
     def read_gate_snapshot(self, workspace: str | Path) -> dict[str, Any]:
         try:
             with closing(self.core.connect_ro(workspace)) as conn:
-                active_specs = [dict(r) for r in conn.execute("SELECT id, title, milestone, scope_kind, status FROM specs WHERE status = 'active' ORDER BY id;").fetchall()]
+                active_specs = [dict(r) for r in conn.execute("SELECT id, title, milestone, scope_kind, rejected_alternatives, status FROM specs WHERE status = 'active' ORDER BY id;").fetchall()]
                 criteria = [dict(r) for r in conn.execute("SELECT id, spec_id, given_when_then, status, entry_point, e2e_evidence, vision_item_id FROM acceptance_criteria ORDER BY spec_id, id;").fetchall()]
                 open_gaps = [dict(r) for r in conn.execute("SELECT id, spec_id, criterion_id, vision_item_id, title, detail, blocking, target_milestone, status FROM reachability_gaps WHERE status = 'open' ORDER BY id;").fetchall()]
                 db_modules = {str(r["path"]) for r in conn.execute("SELECT path FROM modules WHERE status = 'active' ORDER BY path;").fetchall()}
+                spec_vision_links: dict[str, list[str]] = {}
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spec_vision_links';").fetchone() is not None:
+                    for row in conn.execute("SELECT spec_id, vision_item_id FROM spec_vision_links ORDER BY spec_id, vision_item_id;").fetchall():
+                        sid, vid = str(row["spec_id"] or "").strip(), str(row["vision_item_id"] or "").strip()
+                        if sid and vid:
+                            spec_vision_links.setdefault(sid, []).append(vid)
         except sqlite3.Error as exc:
             raise ValueError(f"Erro SQLite ao ler snapshot de portões: {exc}") from exc
-        return {"active_specs": active_specs, "criteria": criteria, "open_gaps": open_gaps, "db_modules": db_modules}
+        return {"active_specs": active_specs, "criteria": criteria, "open_gaps": open_gaps, "db_modules": db_modules, "spec_vision_links": spec_vision_links}

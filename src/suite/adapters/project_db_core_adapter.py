@@ -13,6 +13,7 @@ from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_SCHEMA_S
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
+_PROJECT_DB_USER_VERSION = 11
 _MTIME_EPSILON_SEC, _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 0.01, 5, 0.02
 _LOCK_STALE_SEC, _LOCK_TIMEOUT_SEC, _LOCK_POLL_SEC = 30.0, 5.0, 0.02
 _DbStatKey = tuple[str, int, int, int, int]
@@ -104,22 +105,19 @@ def _load_schema_and_sql(conn: sqlite3.Connection, sql_path: Path | None, label:
     conn.execute("PRAGMA foreign_keys = OFF;"); conn.executescript(PROJECT_SCHEMA_SQL)
     if sql_path is not None and sql_path.is_file():
         if (sql_body := sql_path.read_text(encoding="utf-8")).strip(): conn.executescript(sql_body)
-    _ensure_v11_schema(conn); conn.execute("PRAGMA foreign_keys = ON;")
+    _ensure_v11_schema(conn); conn.execute(f"PRAGMA user_version = {_PROJECT_DB_USER_VERSION};"); conn.execute("PRAGMA foreign_keys = ON;")
     if fk_issues := conn.execute("PRAGMA foreign_key_check;").fetchall():
         raise sqlite3.IntegrityError(f"Violações de chave estrangeira ao carregar '{label}': {len(fk_issues)}")
 
 def _open_memory_ro(sql_path: Path | None) -> sqlite3.Connection:
-    """Carrega esquema e opcionalmente project.sql em :memory: sem escrever no workspace."""
     conn = sqlite3.connect(":memory:")
     try:
         conn.row_factory = sqlite3.Row
         _load_schema_and_sql(conn, sql_path, sql_path.name if sql_path else ":memory:")
         conn.execute("PRAGMA query_only = ON;"); return conn
-    except Exception:
-        conn.close(); raise
+    except Exception: conn.close(); raise
 
 def _rebuild_db_atomically(db_path: Path, sql_path: Path) -> None:
-    """Reconstrói .agents/project.db atomicamente a partir de PROJECT_SCHEMA_SQL + project.sql."""
     with _project_store_lock(db_path.parent):
         fd, tmp_name = tempfile.mkstemp(prefix=".project_rebuild_", suffix=".db", dir=str(db_path.parent))
         os.close(fd); tmp_path, replaced = Path(tmp_name), False
@@ -137,14 +135,18 @@ def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_path))
         try: return _configure_rw_connection(conn)
         except Exception: conn.close(); raise
+    existed = db_path.is_file()
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
-        _configure_rw_connection(conn, init_wal=True); conn.executescript(PROJECT_SCHEMA_SQL)
-        _ensure_v11_schema(conn); conn.execute("PRAGMA foreign_keys = ON;"); conn.commit()
+        _configure_rw_connection(conn, init_wal=not existed)
+        if existed and int(conn.execute("PRAGMA user_version;").fetchone()[0]) >= _PROJECT_DB_USER_VERSION:
+            _mark_db_initialized(db_path); return conn
+        if existed: conn.execute("PRAGMA journal_mode = WAL;")
+        conn.executescript(PROJECT_SCHEMA_SQL); _ensure_v11_schema(conn)
+        conn.execute(f"PRAGMA user_version = {_PROJECT_DB_USER_VERSION};"); conn.execute("PRAGMA foreign_keys = ON;"); conn.commit()
         _mark_db_initialized(db_path); return conn
-    except Exception:
-        conn.close(); raise
+    except Exception: conn.close(); raise
 
 def _sql_is_newer(db_path: Path, sql_path: Path) -> bool:
     return sql_path.is_file() and (not db_path.is_file() or sql_path.stat().st_mtime > db_path.stat().st_mtime + _MTIME_EPSILON_SEC)

@@ -16,6 +16,7 @@ if str(SRC_DIR) not in sys.path:
 
 from suite import PLUGIN_NAME, SUITE_VERSION
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
+from suite.services.hook_ipc_service import start_mcp_hook_ipc_server, stop_mcp_hook_ipc_server
 from suite.services.presence_service import PresenceCoordService
 from suite.services.project_db_service import dispatch_project_tool
 from suite.services.review_certification_service import (
@@ -65,7 +66,10 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "gate_status":
         return get_tree_gate_status(str(args.get("workspace", ".")), str(args.get("conv_id", "default")))
     if name == "run_mutation_check":
-        return run_incremental_mutation_check(str(args["target_file"]), str(args["test_command"]), max_mutants=int(args.get("max_mutants", 12)))
+        mut_kwargs: dict[str, Any] = {"max_mutants": int(args.get("max_mutants", 12))}
+        if "fast" in inspect.signature(run_incremental_mutation_check).parameters:
+            mut_kwargs["fast"] = bool(args.get("fast", False))
+        return run_incremental_mutation_check(str(args["target_file"]), str(args["test_command"]), **mut_kwargs)
     if name == "telemetry_scan":
         return telemetry_scan(str(args.get("project_dir", ".")))
     if name == "telemetry_migrate_jsonl":
@@ -198,10 +202,19 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8", errors="replace")
-    if not (argv and "--fallback-jsonrpc" in argv) and importlib.util.find_spec("mcp.server") is not None:
-        asyncio.run(_serve_with_official_mcp_sdk())
-        return 0
-    return _serve_fallback_stdio()
+    ipc_srv: Any = None
+    try:
+        ipc_srv = start_mcp_hook_ipc_server()
+    except OSError as exc:
+        sys.stderr.write(f"[mcp_server] Listener IPC de hooks indisponível: {exc}\n")
+    try:
+        if not (argv and "--fallback-jsonrpc" in argv) and importlib.util.find_spec("mcp.server") is not None:
+            asyncio.run(_serve_with_official_mcp_sdk())
+            return 0
+        return _serve_fallback_stdio()
+    finally:
+        if ipc_srv is not None:
+            stop_mcp_hook_ipc_server(ipc_srv)
 
 
 if __name__ == "__main__":

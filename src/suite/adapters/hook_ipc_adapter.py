@@ -1,0 +1,244 @@
+# Role: adapter
+"""Servidor TCP loopback autenticado e cliente fino para despacho de hooks sem cold-start."""
+
+from __future__ import annotations
+
+import atexit
+import hmac
+import json
+import os
+import secrets
+import socket
+import socketserver
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+from suite.adapters.plugin_data_paths import append_diagnostic_log, resolve_plugin_data_dir
+
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+_SERVER_SOCKET_TIMEOUT_SEC = 2.0
+_MAX_CONCURRENT_CONNS = 16
+
+
+def hook_ipc_descriptor_path() -> Path:
+    """Retorna o caminho do descritor JSON do listener IPC de hooks em $PLUGIN_DATA."""
+    return resolve_plugin_data_dir() / "hook_ipc.json"
+
+
+class _HookIpcTcpServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        handler: Callable[[str, dict[str, Any]], dict[str, Any]],
+        token: str,
+        descriptor_path: Path,
+        pid: int,
+    ) -> None:
+        self.hook_handler = handler
+        self.auth_token = token
+        self.descriptor_path = descriptor_path
+        self.owner_pid = pid
+        self.stopped = False
+        self._stop_lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNS)
+        self._thread: threading.Thread | None = None
+        super().__init__(("127.0.0.1", 0), _HookIpcRequestHandler)
+
+
+class _HookIpcRequestHandler(socketserver.StreamRequestHandler):
+    def handle(self) -> None:
+        srv = self.server
+        if not isinstance(srv, _HookIpcTcpServer):
+            self._send_json({"ipc_ok": False, "error": "invalid_request"})
+            return
+        if not srv._conn_sem.acquire(blocking=False):
+            self._send_json({"ipc_ok": False, "error": "too_busy"})
+            return
+        try:
+            self._dispatch_request(srv)
+        finally:
+            srv._conn_sem.release()
+
+    def _dispatch_request(self, srv: _HookIpcTcpServer) -> None:
+        self.connection.settimeout(_SERVER_SOCKET_TIMEOUT_SEC)
+        try:
+            raw = self.rfile.readline(_MAX_LINE_BYTES + 1)
+        except OSError as exc:
+            append_diagnostic_log("hook_ipc_server", f"Leitura interrompida: {exc}")
+            return
+        if not raw or len(raw) > _MAX_LINE_BYTES or not raw.endswith(b"\n"):
+            self._send_json({"ipc_ok": False, "error": "invalid_request"})
+            return
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            self._send_json({"ipc_ok": False, "error": "invalid_json"})
+            return
+        if not isinstance(req, dict):
+            self._send_json({"ipc_ok": False, "error": "invalid_request"})
+            return
+        if not hmac.compare_digest(str(req.get("token") or ""), srv.auth_token):
+            self._send_json({"ipc_ok": False, "error": "unauthorized"})
+            return
+        event_name = str(req.get("event") or "")
+        payload = req["payload"] if isinstance(req.get("payload"), dict) else {}
+        try:
+            result = srv.hook_handler(event_name, payload)
+        except Exception as exc:
+            self._send_json({"ipc_ok": False, "error": str(exc)})
+            return
+        if not isinstance(result, dict):
+            self._send_json({"ipc_ok": False, "error": "invalid_result"})
+            return
+        self._send_json({"ipc_ok": True, "result": result})
+
+    def _send_json(self, body: dict[str, Any]) -> None:
+        try:
+            self.wfile.write((json.dumps(body, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+        except OSError as exc:
+            append_diagnostic_log("hook_ipc_server", f"Envio interrompido: {exc}")
+
+
+def _remove_descriptor_if_owned(desc_path: Path, expected_pid: int, expected_token: str) -> None:
+    try:
+        if not desc_path.is_file():
+            return
+        data = json.loads(desc_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        raw_pid = data.get("pid")
+        pid_ok = isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid == expected_pid
+        if pid_ok and hmac.compare_digest(str(data.get("token", "")), expected_token):
+            desc_path.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        append_diagnostic_log("hook_ipc_server", f"Cleanup de descritor ignorado: {exc}")
+
+
+def _write_private_descriptor_atomic(desc_path: Path, descriptor_text: str) -> None:
+    """Grava hook_ipc.json via arquivo temporário 0o600 criado antes de escrever o token."""
+    desc_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = desc_path.parent / f".hook_ipc.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    fd: int | None = None
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        raw_fd, fd = fd, None
+        with os.fdopen(raw_fd, "wb") as handle:
+            handle.write(descriptor_text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(tmp_path), str(desc_path))
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError as close_exc:
+                append_diagnostic_log("hook_ipc_server", f"Fechamento de fd ignorado: {close_exc}")
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError as unlink_exc:
+            append_diagnostic_log("hook_ipc_server", f"Limpeza de temp IPC ignorada: {unlink_exc}")
+        raise
+
+
+def start_hook_ipc_server(handler: Callable[[str, dict[str, Any]], dict[str, Any]]) -> _HookIpcTcpServer:
+    """Inicia listener loopback autenticado em thread daemon e grava hook_ipc.json atomicamente."""
+    token = secrets.token_hex(32)
+    pid = os.getpid()
+    desc_path = hook_ipc_descriptor_path()
+    server = _HookIpcTcpServer(handler, token, desc_path, pid)
+    port = int(server.server_address[1])
+    _write_private_descriptor_atomic(desc_path, json.dumps({"port": port, "token": token, "pid": pid}, ensure_ascii=False))
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    server._thread = thread
+    thread.start()
+    atexit.register(stop_hook_ipc_server, server)
+    return server
+
+
+def stop_hook_ipc_server(server: Any) -> None:
+    """Encerra listener TCP e remove hook_ipc.json somente se ainda pertencer a este PID e token."""
+    if not isinstance(server, _HookIpcTcpServer):
+        return
+    with server._stop_lock:
+        if server.stopped:
+            return
+        server.stopped = True
+    try:
+        server.shutdown()
+    except OSError as exc:
+        append_diagnostic_log("hook_ipc_server", f"Shutdown IPC com erro: {exc}")
+    finally:
+        try:
+            server.server_close()
+        except OSError as exc:
+            append_diagnostic_log("hook_ipc_server", f"Fechamento de socket IPC com erro: {exc}")
+        if server._thread is not None and server._thread.is_alive():
+            server._thread.join(timeout=1.0)
+        _remove_descriptor_if_owned(server.descriptor_path, server.owner_pid, server.auth_token)
+
+
+def _read_ipc_descriptor() -> tuple[int, str] | None:
+    desc_path = hook_ipc_descriptor_path()
+    if not desc_path.is_file():
+        return None
+    try:
+        meta = json.loads(desc_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        append_diagnostic_log("hook_ipc_client", f"Descritor IPC ilegível: {exc}")
+        return None
+    if not isinstance(meta, dict):
+        return None
+    raw_port = meta.get("port")
+    token = str(meta.get("token") or "").strip()
+    if not isinstance(raw_port, int) or isinstance(raw_port, bool) or not (1 <= raw_port <= 65535) or not token:
+        return None
+    return raw_port, token
+
+
+def try_dispatch_via_ipc(
+    event_name: str, payload: dict[str, Any], timeout_sec: float = 0.15
+) -> dict[str, Any] | None:
+    """Envia evento de hook ao listener IPC ativo; retorna None em qualquer falha para fallback local."""
+    desc = _read_ipc_descriptor()
+    if desc is None:
+        return None
+    port, token = desc
+    req_bytes = (
+        json.dumps({"token": token, "event": event_name, "payload": payload}, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout_sec) as sock:
+            sock.settimeout(max(timeout_sec, 5.0))
+            sock.sendall(req_bytes)
+            chunks: list[bytes] = []
+            total = 0
+            found_newline = False
+            while total < _MAX_LINE_BYTES:
+                part = sock.recv(min(65536, _MAX_LINE_BYTES - total))
+                if not part:
+                    break
+                chunks.append(part)
+                total += len(part)
+                if b"\n" in part:
+                    found_newline = True
+                    break
+        if not found_newline:
+            return None
+        raw_payload = b"".join(chunks)
+        nl_idx = raw_payload.find(b"\n")
+        if nl_idx < 0 or nl_idx + 1 > _MAX_LINE_BYTES:
+            return None
+        raw_line = raw_payload[:nl_idx].strip()
+        resp = json.loads(raw_line.decode("utf-8")) if raw_line else None
+        if isinstance(resp, dict) and resp.get("ipc_ok") is True and isinstance(resp.get("result"), dict):
+            return resp["result"]
+        return None
+    except (OSError, TimeoutError, ValueError, UnicodeDecodeError) as exc:
+        append_diagnostic_log("hook_ipc_client", f"Fallback local ativado para '{event_name}': {exc}")
+        return None

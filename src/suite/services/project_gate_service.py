@@ -182,6 +182,7 @@ def validate_and_record_project_review(
             math_ok, failures = evaluate_project_math_gates(
                 active_specs=active_specs, criteria=snapshot.get("criteria") or [],
                 open_gaps=combined_gaps, disk_modules=disk_modules, db_modules=set(snapshot.get("db_modules") or set()),
+                spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
             )
             target_spec_id, resolve_err, has_any_spec = _resolve_verification_spec_id(core, workspace, snapshot, spec_id)
             failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs, target_spec_id))
@@ -217,6 +218,7 @@ def evaluate_project_stop_gate(workspace: str) -> tuple[bool, list[str]]:
         active_specs=active_specs, criteria=snapshot.get("criteria") or [],
         open_gaps=snapshot.get("open_gaps") or [], disk_modules=disk_modules,
         db_modules=set(snapshot.get("db_modules") or set()),
+        spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
     )
     failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
     require_all_active = _has_any_approved_audit_or_verif(core, workspace)

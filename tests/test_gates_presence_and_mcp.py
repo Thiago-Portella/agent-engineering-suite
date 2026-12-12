@@ -43,7 +43,10 @@ def test_scenario_4_pre_tool_gate_catches_python_and_polyglot_violations() -> No
     assert len(ts_prod_errs) >= 2
 
 
-def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_subsets(tmp_path: Path) -> None:
+def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_subsets(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from suite.controllers.mcp_server import dispatch_mcp_tool
     from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
     from suite.services.lifecycle_service import dispatch_hook_event
 
@@ -60,9 +63,11 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
 
     rust_ws = tmp_path / "rust_proj"
     (rust_ws / "src").mkdir(parents=True)
+    (rust_ws / "tests").mkdir(parents=True)
     (rust_ws / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     rs_file = rust_ws / "src" / "pricing_policy.rs"
     content = "// Role: policy\npub fn add(a: i32, b: i32) -> i32 { a + b }\n"
+    (rust_ws / "tests" / "pricing_test.rs").write_text("// covers pricing_policy\n", encoding="utf-8")
 
     res_edit = dispatch_hook_event(
         "pre-tool",
@@ -80,15 +85,27 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
     assert stop_partial["decision"] == "continue"
 
     dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
-    # PreToolUse sozinho não limpa mais dirty_code antes da confirmação sem erro no PostToolUse
+    # PreToolUse e PostToolUse de run_command solto não limpam dirty_code (Spec 0012)
     assert dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
     dispatch_hook_event("post-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "cargo test"}}})
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(rust_ws), "conv_id": "conv-rust-1"})["dirty_code"] is True
+    assert dispatch_hook_event("stop", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
+
+    # Somente verify_full_suite (ou suite-cli verify) limpa dirty_code e destrava para a etapa de revisões
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
+    monkeypatch.setattr(
+        "suite.adapters.verification_state_adapter.run_silent",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="test result: ok. 1 passed; 0 failed\n", stderr=""),
+    )
+    ver_res = dispatch_mcp_tool("verify_full_suite", {"workspace": str(rust_ws), "conv_id": "conv-rust-1"})
+    assert ver_res["ok"] is True
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(rust_ws), "conv_id": "conv-rust-1"})["dirty_code"] is False
+
     # Como rs_file é novo módulo de produção, exige revisão independente assinada por subagentes revisores antes do allow
     spec_ev = {"reachability": ["src/pricing_policy.rs -> cargo test"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "cargo test full workspace pass"}
     for rev_role, sub_id in (("spec-reviewer", "sub-rust-spec"), ("security-reviewer", "sub-rust-sec")):
         dispatch_hook_event("pre-tool", {"conversationId": "conv-rust-1", "workspacePaths": [str(rust_ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})
         dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": [str(rust_ws)], "lastUserInput": ""})
-        from suite.controllers.mcp_server import dispatch_mcp_tool
         payload = {"workspace": str(rust_ws), "conv_id": sub_id, "reviewer_role": rev_role, "verdict": "APPROVED", "summary": "Rust OK"}
         if rev_role == "spec-reviewer":
             payload["evidence"] = spec_ev

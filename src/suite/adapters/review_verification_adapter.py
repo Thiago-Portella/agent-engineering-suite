@@ -34,15 +34,24 @@ def _opt_id(value: str | None) -> str | None: return (str(value).strip() or None
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", (table_name,)).fetchone() is not None
 
-def _serialize_json_list(raw: list[str] | str, field_name: str) -> str:
-    if isinstance(raw, list):
-        return json.dumps([str(item).strip() for item in raw if str(item).strip()], ensure_ascii=False)
-    if isinstance(raw, str):
+def _serialize_json_list(raw: list[str] | tuple[str, ...] | str, field_name: str) -> str:
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, str):
         parsed = json.loads(raw.strip() or "[]")
         if not isinstance(parsed, list):
             raise ValueError(f"Campo '{field_name}' deve ser uma lista JSON.")
-        return json.dumps(parsed, ensure_ascii=False)
-    raise ValueError(f"Campo '{field_name}' deve ser list[str] ou string JSON.")
+        items = parsed
+    else:
+        raise ValueError(f"Campo '{field_name}' deve ser list[str] ou string JSON.")
+    cleaned: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            raise ValueError(f"Campo '{field_name}': itens de lista JSON devem ser strings.")
+        text = item.strip()
+        if text:
+            cleaned.append(text)
+    return json.dumps(cleaned, ensure_ascii=False)
 
 def ensure_v11_schema_columns(conn: sqlite3.Connection) -> None:
     """Garante idempotentemente coluna specs.domain_scope e tabelas spec_vision_links e review_verifications."""
@@ -131,9 +140,13 @@ def upsert_spec_with_vision_links(workspace: str | Path, *, spec_id: str, title:
     return res
 
 def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str, status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, allow_oversized_decision_id: str = "") -> dict[str, Any]:
-    """Valida teto de coesão e grava acceptance_criteria na mesma transação BEGIN IMMEDIATE (zero TOCTOU)."""
+    """Valida teto de coesão, evidência E2E e grava acceptance_criteria na mesma transação BEGIN IMMEDIATE (zero TOCTOU)."""
     cid, sid = validate_non_empty(criterion_id, "criterion_id"), validate_non_empty(spec_id, "spec_id")
     gwt, st, now = validate_non_empty(given_when_then, "given_when_then"), validate_enum(status, VALID_CRITERION_STATUSES, "status"), _utc_now()
+    clean_ep, clean_ev = str(entry_point or "").strip(), str(e2e_evidence or "").strip()
+    if st == "verified_e2e" and (not clean_ep or not clean_ev):
+        missing = [f for f, v in (("entry_point", clean_ep), ("e2e_evidence", clean_ev)) if not v]
+        raise ValueError(f"Critério '{cid}' com status='verified_e2e' exige {', '.join(missing)} não-vazio.")
     with _write_tx(workspace) as conn:
         existing_ids = {str(r["id"]) for r in conn.execute("SELECT id FROM acceptance_criteria WHERE spec_id = ?;", (sid,)).fetchall()}
         has_override = _spec_override_tx(conn, sid, allow_oversized_decision_id, allow_implicit=False)
@@ -142,7 +155,7 @@ def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id
         conn.execute(
             "INSERT INTO acceptance_criteria (id, spec_id, given_when_then, status, entry_point, e2e_evidence, vision_item_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET spec_id=excluded.spec_id, given_when_then=excluded.given_when_then, status=excluded.status, entry_point=excluded.entry_point, e2e_evidence=excluded.e2e_evidence, vision_item_id=excluded.vision_item_id, updated_at=excluded.updated_at;",
-            (cid, sid, gwt, st, str(entry_point).strip(), str(e2e_evidence).strip(), _opt_id(vision_item_id), now),
+            (cid, sid, gwt, st, clean_ep, clean_ev, _opt_id(vision_item_id), now),
         )
     return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
 

@@ -2,7 +2,7 @@
 """Testes adversariais dos achados das 2 auditorias hostis da Spec 0011 (anti-fachada, coesão, disco e SQLite)."""
 
 from __future__ import annotations
-import os, sqlite3
+import os, shutil, sqlite3
 from contextlib import closing
 from pathlib import Path
 import pytest
@@ -25,25 +25,26 @@ def _make_row(**overrides: object) -> dict[str, object]:
 def _valid_evidence() -> dict[str, object]:
     return {"reachability": ["cli -> src/b.py -> src/a.py::fn"], "orphans_checked": True, "vision_alignment": "Alinhado aos requisitos da Spec 0011.", "e2e_evidence": "pytest tests/test_a.py validou o fluxo completo."}
 
+_ADV_WS_TPL: Path | None = None
 def _seed_ws(tmp_path: Path, name: str) -> Path:
+    global _ADV_WS_TPL
     ws = tmp_path / name
-    (ws / "src").mkdir(parents=True, exist_ok=True); (ws / "tests").mkdir(parents=True, exist_ok=True)
-    (ws / "src" / "a.py").write_text("# Role: policy\ndef fn() -> int:\n    return 1\n\n", encoding="utf-8")
-    (ws / "src" / "b.py").write_text("# Role: service\ndef call_fn() -> int:\n    return 1\n", encoding="utf-8")
-    (ws / "tests" / "test_a.py").write_text("# Role: adapter\ndef test_fn() -> None:\n    assert 1 == 1\n", encoding="utf-8")
-    assert project_init(str(ws), name="adv", stack="python", verify_cmd="pytest")["ok"] is True
-    project_sync_modules(str(ws))
+    if _ADV_WS_TPL is not None and _ADV_WS_TPL.is_dir():
+        shutil.copytree(_ADV_WS_TPL, ws)
+    else:
+        (ws / "src").mkdir(parents=True, exist_ok=True); (ws / "tests").mkdir(parents=True, exist_ok=True)
+        (ws / "src" / "a.py").write_text("# Role: policy\ndef fn() -> int:\n    return 1\n\n", encoding="utf-8")
+        (ws / "src" / "b.py").write_text("# Role: service\ndef call_fn() -> int:\n    return 1\n", encoding="utf-8")
+        (ws / "tests" / "test_a.py").write_text("# Role: adapter\ndef test_fn() -> None:\n    assert 1 == 1\n", encoding="utf-8")
+        assert project_init(str(ws), name="adv", stack="python", verify_cmd="pytest")["ok"] is True
+        project_sync_modules(str(ws))
+        tpl = tmp_path / "_adv_tpl"; shutil.copytree(ws, tpl); _ADV_WS_TPL = tpl
     store = PresenceStoreAdapter()
     store.upsert_session("r-root", str(ws), str(ws), "m", "adv", "ACTIVE", 10.0)
-    store.upsert_session("c-spec", str(ws), str(ws), "m", "", "ACTIVE", 11.0, explicit_role="spec-reviewer")
-    store.upsert_session("c-coder", str(ws), str(ws), "m", "", "ACTIVE", 11.0, explicit_role="coder")
+    store.upsert_session("c-spec", str(ws), str(ws), "m", "", "ACTIVE", 11.0, explicit_role="spec-reviewer"); store.upsert_session("c-coder", str(ws), str(ws), "m", "", "ACTIVE", 11.0, explicit_role="coder")
     vstore = VerificationStoreAdapter(store); target = ws / "src" / "a.py"
-    vstore.mark_tree_dirty("c-coder", str(target), is_new_file=True, repo_root=str(ws))
-    _, digest = vstore.compute_candidate_entries_and_digest([str(target)])
-    vstore.mark_tree_verified("c-coder", "pytest", digest)
+    vstore.mark_tree_dirty("c-coder", str(target), is_new_file=True, repo_root=str(ws)); _, digest = vstore.compute_candidate_entries_and_digest([str(target)]); vstore.mark_tree_verified("c-coder", "pytest", digest)
     return ws
-
-
 @pytest.fixture(scope="module")
 def shared_adv_ws(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _seed_ws(tmp_path_factory.mktemp("adv_shared"), "shared_ws")
@@ -101,19 +102,21 @@ def test_adversarial_nonexistent_spec_id_blocks_approval(tmp_path: Path) -> None
 
 def test_adversarial_cut_authorization_strict_scope_and_canonical_id(tmp_path: Path) -> None:
     ws = _seed_ws(tmp_path, "cut_auth")
+    project_upsert_vision(str(ws), item_id="vis-cut", milestone="M1", domain="review-gate", title="Visao corte controlado", status="partial")
     project_upsert_spec(str(ws), spec_id="sp-outra", title="Spec Outra", domain_scope="billing", status="draft")
-    project_upsert_spec(str(ws), spec_id="sp-1", title="Spec Atual", domain_scope="review-gate", status="active")
+    project_upsert_spec(str(ws), spec_id="sp-1", title="Spec Atual", domain_scope="review-gate", vision_item_ids=["vis-cut"], rejected_alternatives=["Aprovar cortes sem lacuna formal (Rejeitada: mascara pendências)"], status="active")
     project_upsert_criterion(str(ws), criterion_id="c1", spec_id="sp-1", given_when_then="G W T", status="verified_e2e", entry_point="cli:a", e2e_evidence="ok")
     project_upsert_gap(str(ws), gap_id="gap-outra", title="Atualiza Spec", detail="Cita sp-1 mas pertence a outra spec", spec_id="sp-outra", blocking=False, status="open")
     project_upsert_gap(str(ws), gap_id="gap-global", title="Geral c1", detail="Gap global sem spec_id nem criterion_id", spec_id=None, blocking=False, status="open")
     project_record_decision(str(ws), decision_id="dec-outra", title="Atualiza Spec", rationale="Decisao de outra spec", status="decided", approved_by_human=True)
-    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Atualiza Spec mantendo fluxo simplificado.")])["ok"] is False
-    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Referencia indevida a gap-outra e dec-outra.")])["ok"] is False
-    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Tentando usar gap-global sem vínculo formal.")])["ok"] is False
+    vis_row = _make_row(kind="vision", target_id="vis-cut", writer_ref="src/a.py:3", consumer_ref="src/b.py:3")
+    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Atualiza Spec mantendo fluxo simplificado."), vis_row])["ok"] is False
+    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Referencia indevida a gap-outra e dec-outra."), vis_row])["ok"] is False
+    assert submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Tentando usar gap-global sem vínculo formal."), vis_row])["ok"] is False
     project_upsert_gap(str(ws), gap_id="gap-sp1", title="Corte controlado c1", spec_id="sp-1", criterion_id="c1", blocking=False, status="open")
     project_record_decision(str(ws), decision_id="dec-prom-cut", title="Corte aprovado sp-1 prom-ui", rationale="cut_approved na sp-1 para prom-ui", status="decided", approved_by_human=True)
-    res_ok = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Autorizado formalmente via gap-sp1 aberto."), _make_row(kind="promise", target_id="prom-ui", outcome="simplified_with_cut", notes="Promessa simplificada via dec-prom-cut.")])
-    assert res_ok["ok"] is True and res_ok["verifications_recorded"] == 2
+    res_ok = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1", evidence=_valid_evidence(), verifications=[_make_row(outcome="simplified_with_cut", notes="Autorizado formalmente via gap-sp1 aberto."), _make_row(kind="promise", target_id="prom-ui", outcome="simplified_with_cut", notes="Promessa simplificada via dec-prom-cut."), vis_row])
+    assert res_ok["ok"] is True and res_ok["verifications_recorded"] == 3
     partial_errs = evaluate_verification_completeness(normalized_rows=[{"kind": "criterion", "target_id": "c1", "outcome": "simplified_with_cut", "notes": "Citando gap-sp10 sem match exato."}], required_criteria_ids={"c1"}, linked_vision_ids=set(), open_gap_targets={"gap-sp1", "   ", 123}, human_approved_cut_ids=set(), disk_ref_errors=[])  # type: ignore[arg-type] -- valida descarte de item não-string e espaços em open_gap_targets
     assert len(partial_errs) == 1
 
@@ -156,13 +159,16 @@ def test_adversarial_domain_scope_consumer_atomicity_and_fk_cascade(tmp_path: Pa
     with pytest.raises(ValueError, match="múltiplos domínios"):
         project_upsert_spec(str(ws), spec_id="sp-multi", title="Multi", domain_scope="economia, combate, audio", status="active")
     assert project_query(str(ws), sql="SELECT id FROM specs WHERE id = ?", params=["sp-multi"])["rows"] == []
-    assert project_upsert_spec(str(ws), spec_id="sp-ok", title="Sem Domínio", scope_kind="user_facing", domain_scope="", status="active")["ok"] is True
+    project_upsert_vision(str(ws), item_id="vis-dom", milestone="M1", domain="review-gate", title="Visao dominio unico", status="partial")
+    rej_dom = ["Permitir múltiplos domínios por spec (Rejeitada: destrói coesão)"]
+    assert project_upsert_spec(str(ws), spec_id="sp-ok", title="Sem Domínio", scope_kind="user_facing", domain_scope="", vision_item_ids=["vis-dom"], rejected_alternatives=rej_dom, status="active")["ok"] is True
     project_upsert_criterion(str(ws), criterion_id="c1", spec_id="sp-ok", given_when_then="G W T", status="verified_e2e", entry_point="cli:ok", e2e_evidence="ok")
-    res_no_dom = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-ok", evidence=_valid_evidence(), verifications=[_make_row()])
+    vis_dom_row = _make_row(kind="vision", target_id="vis-dom", writer_ref="src/a.py:3", consumer_ref="src/b.py:3")
+    res_no_dom = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-ok", evidence=_valid_evidence(), verifications=[_make_row(), vis_dom_row])
     assert res_no_dom["ok"] is False and "domain_scope ausente" in str(res_no_dom.get("error", ""))
     ok_empty, errs_empty = evaluate_project_stop_gate(str(ws))
     assert ok_empty is False and any("domain_scope ausente" in e for e in errs_empty)
-    assert project_upsert_spec(str(ws), spec_id="sp-ok", title="Coesa", scope_kind="user_facing", domain_scope="review-gate", status="active")["ok"] is True
+    assert project_upsert_spec(str(ws), spec_id="sp-ok", title="Coesa", scope_kind="user_facing", domain_scope="review-gate", vision_item_ids=["vis-dom"], rejected_alternatives=rej_dom, status="active")["ok"] is True
     assert evaluate_project_stop_gate(str(ws))[0] is True
     res_val_err = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "REJECTED", "falha", spec_id="sp-ok", gaps=[{"gap_id": "", "title": ""}])
     assert res_val_err["ok"] is False and "error" in res_val_err
@@ -171,8 +177,8 @@ def test_adversarial_domain_scope_consumer_atomicity_and_fk_cascade(tmp_path: Pa
     assert project_query(str(ws), sql="SELECT id FROM specs WHERE id = ?", params=["sp-rollback"])["rows"] == []
     with pytest.raises(ValueError):
         record_review_audit_and_verifications_atomic(str(ws), spec_id="spec-fantasma", target_spec_id="spec-fantasma", files_digest="dig", reviewer_role="spec-reviewer", reviewer_conv_id="c-spec", verdict="APPROVED", evidence=_valid_evidence(), summary="ok", verified_rows=[dict(_make_row())])  # type: ignore[list-item] -- valida rejeição FK de spec inexistente
-    _, rec_cnt = record_review_audit_and_verifications_atomic(str(ws), spec_id="sp-ok", target_spec_id="sp-ok", files_digest="dig", reviewer_role="spec-reviewer", reviewer_conv_id="c-spec", verdict="APPROVED", evidence=_valid_evidence(), summary="ok", verified_rows=[dict(_make_row())])  # type: ignore[list-item] -- dict compatível com linhas normalizadas
-    assert rec_cnt == 1
+    _, rec_cnt = record_review_audit_and_verifications_atomic(str(ws), spec_id="sp-ok", target_spec_id="sp-ok", files_digest="dig", reviewer_role="spec-reviewer", reviewer_conv_id="c-spec", verdict="APPROVED", evidence=_valid_evidence(), summary="ok", verified_rows=[dict(_make_row()), dict(vis_dom_row)])  # type: ignore[list-item] -- dict compatível com linhas normalizadas
+    assert rec_cnt == 2
     conn = ProjectDbCoreAdapter().connect_rw(ws)
     try:
         conn.execute("DELETE FROM specs WHERE id = 'sp-ok';")
@@ -203,7 +209,7 @@ def test_adversarial_round3_hardlink_devices_utf8_test_refs_cohesion_cut_audit_a
     with pytest.raises(ValueError, match="lista"):
         project_upsert_spec(str(ws), spec_id="sp-bad-vis", title="Bad Vis", domain_scope="review-gate", vision_item_ids="vis-1", status="draft")  # type: ignore[arg-type] -- valida rejeição de string em vision_item_ids
     project_upsert_vision(str(ws), item_id="vis-1", milestone="M1", domain="qa", title="Visao 1", status="partial")
-    project_upsert_spec(str(ws), spec_id="sp-r3", title="Spec R3", domain_scope="review-gate", vision_item_ids=["vis-1"], status="active")
+    project_upsert_spec(str(ws), spec_id="sp-r3", title="Spec R3", domain_scope="review-gate", vision_item_ids=["vis-1"], rejected_alternatives=["Ignorar hardlinks/dispositivos (Rejeitada: permite bypass em disco)"], status="active")
     project_record_decision(str(ws), decision_id="dec-lim", title="Define limite de timeout para sp-r3", rationale="Apenas limite tecnico de sp-r3", status="decided", approved_by_human=True)
     for idx in range(1, MAX_CRITERIA_PER_SPEC + 1):
         project_upsert_criterion(str(ws), criterion_id=f"c{idx}", spec_id="sp-r3", given_when_then=f"G {idx}", status="verified_e2e", entry_point="cli:a", e2e_evidence="ok")
@@ -235,11 +241,9 @@ def test_adversarial_round3_hardlink_devices_utf8_test_refs_cohesion_cut_audit_a
         conn_dir.commit()
     res_direct9 = submit_review_verdict(str(ws), "c-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-direct9", evidence=_valid_evidence(), verifications=[_make_row(kind="criterion", target_id=f"d{i}") for i in range(1, 10)])
     assert res_direct9["ok"] is False and "Limite de coesão" in str(res_direct9.get("error", ""))
-
     db_path = ProjectDbCoreAdapter.project_db_path(ws)
     ProjectDbCoreAdapter.project_sql_path(ws).unlink(missing_ok=True); db_path.unlink(missing_ok=True)
     with closing(sqlite3.connect(str(db_path))) as leg:
-        leg.executescript("CREATE TABLE vision_items (id TEXT PRIMARY KEY, milestone TEXT, domain TEXT, title TEXT, description TEXT, status TEXT, updated_at TEXT); CREATE TABLE specs (id TEXT PRIMARY KEY, title TEXT, milestone TEXT, scope_kind TEXT, proposal TEXT, tech_notes TEXT, rejected_alternatives TEXT, status TEXT, updated_at TEXT);")
-        leg.commit()
+        leg.executescript("CREATE TABLE vision_items (id TEXT PRIMARY KEY, milestone TEXT, domain TEXT, title TEXT, description TEXT, status TEXT, updated_at TEXT); CREATE TABLE specs (id TEXT PRIMARY KEY, title TEXT, milestone TEXT, scope_kind TEXT, proposal TEXT, tech_notes TEXT, rejected_alternatives TEXT, status TEXT, updated_at TEXT);"); leg.commit()
     with closing(ProjectDbCoreAdapter.connect_rw(ws)) as conn_mig:
         assert "domain_scope" in {str(r[1]) for r in conn_mig.execute("PRAGMA table_info(specs);").fetchall()}

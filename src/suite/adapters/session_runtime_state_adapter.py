@@ -10,11 +10,23 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
-from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.presence_store_adapter import PRESENCE_SCHEMA_VERSION, PresenceStoreAdapter
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.session_bundle_policy import SAFE_SESSION_ID_RE, validate_session_id
 
-_INITIALIZED_FLAG_DBS: set[tuple[str, int]] = set()
+_DbStatKey = tuple[str, int, int, int, int]
+_INITIALIZED_FLAG_DBS: set[_DbStatKey] = set()
+
+
+def _flag_db_stat_key(db_path: Path) -> _DbStatKey | None:
+    try:
+        st = db_path.stat()
+    except OSError as exc:
+        append_diagnostic_log("session_runtime_state", f"Falha transitória ao inspecionar '{db_path.name}': {exc}")
+        return None
+    if st.st_ino == 0:
+        return None
+    return (str(db_path.resolve(strict=False)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 _FLAG_COLUMNS: tuple[str, ...] = (
     "explicit_orchestrator",
     "has_spawned_subagent",
@@ -92,18 +104,21 @@ class SessionRuntimeStateAdapter:
 
     def _ensure_schema(self) -> None:
         db_path = self.store.db_path
-        resolved = os.path.abspath(str(db_path))
-        if db_path.is_file() and (resolved, db_path.stat().st_ctime_ns) in _INITIALIZED_FLAG_DBS:
+        if db_path.is_file() and (key := _flag_db_stat_key(db_path)) is not None and key in _INITIALIZED_FLAG_DBS:
             return
         with closing(self.store.connect()) as conn:
-            conn.executescript(FLAGS_SCHEMA_SQL)
-            existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(session_runtime_flags)").fetchall()}
-            for col_name, col_def in _MIGRATION_COLUMNS:
-                if col_name not in existing:
-                    conn.execute(f"ALTER TABLE session_runtime_flags ADD COLUMN {col_name} {col_def}")
-            conn.commit()
-        if db_path.is_file():
-            _INITIALIZED_FLAG_DBS.add((resolved, db_path.stat().st_ctime_ns))
+            ver_row = conn.execute("PRAGMA user_version;").fetchone()
+            if ver_row is None or int(ver_row[0]) < PRESENCE_SCHEMA_VERSION:
+                conn.executescript(FLAGS_SCHEMA_SQL)
+                existing = {str(r["name"]) for r in conn.execute("PRAGMA table_info(session_runtime_flags)").fetchall()}
+                for col_name, col_def in _MIGRATION_COLUMNS:
+                    if col_name not in existing:
+                        conn.execute(f"ALTER TABLE session_runtime_flags ADD COLUMN {col_name} {col_def}")
+                conn.commit()
+        if db_path.is_file() and (key := _flag_db_stat_key(db_path)) is not None:
+            if len(_INITIALIZED_FLAG_DBS) >= 256:
+                _INITIALIZED_FLAG_DBS.clear()
+            _INITIALIZED_FLAG_DBS.add(key)
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Connection]:

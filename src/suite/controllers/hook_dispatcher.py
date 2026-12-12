@@ -10,7 +10,14 @@ SRC_DIR = Path(__file__).resolve().parents[2]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from suite.services.lifecycle_service import dispatch_hook_event
+from suite.services.hook_ipc_service import try_remote_hook_dispatch
+
+
+def dispatch_hook_event(event_name: str, payload: dict) -> dict:
+    """Importa lifecycle_service sob demanda somente no fallback local (zero cold-start no caminho IPC)."""
+    from suite.services.lifecycle_service import dispatch_hook_event as local_dispatch
+
+    return local_dispatch(event_name, payload)
 
 
 def _read_stdin_payload() -> dict:
@@ -43,6 +50,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         payload = _read_stdin_payload()
+        remote = try_remote_hook_dispatch(event_name, payload)
+        if isinstance(remote, dict):
+            sys.stdout.write(json.dumps(remote, ensure_ascii=True))
+            sys.stdout.flush()
+            return 0
         result = dispatch_hook_event(event_name, payload)
     except Exception as exc:
         sys.stderr.write(f"[hook_dispatcher] Erro inesperado em {event_name}: {exc}\n")

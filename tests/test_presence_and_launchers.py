@@ -80,7 +80,9 @@ def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path:
     assert os.path.normcase(str(Path(match_data["active_python"]))) == os.path.normcase(str(venv_py))
 
 
-def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(tmp_path: Path) -> None:
+def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
+    tmp_path: Path, monkeypatch
+) -> None:
     ws = tmp_path / "ws_peer"
     (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
 
@@ -136,12 +138,23 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
 
     # Chat A conclui verificação + revisores do arquivo novo e tenta encerrar (Stop) após Chat B ter entrado -> Stop pede aviso a Chat B primeiro
     (ws / "src").mkdir(parents=True, exist_ok=True)
+    (ws / "tests").mkdir(parents=True, exist_ok=True)
     (ws / "src" / "order_policy.py").write_text("# Role: policy\ndef a() -> int:\n    return 2\n", encoding="utf-8")
+    (ws / "tests" / "test_order_policy.py").write_text("import pytest\ndef test_order_policy() -> None:\n    assert 2 == 2\n", encoding="utf-8")
     dispatch_hook_event(
         "post-tool",
         {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
     )
     from suite.controllers.mcp_server import dispatch_mcp_tool
+    # PostToolUse de pytest solto mantém dirty_code=True; somente verify_full_suite limpa
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "chat-A"})["dirty_code"] is True
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
+    monkeypatch.setattr(
+        "suite.adapters.verification_state_adapter.run_silent",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="1 passed in 0.01s\n", stderr=""),
+    )
+    assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "chat-A"})["ok"] is True
+    assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "chat-A"})["dirty_code"] is False
     spec_ev = {"reachability": ["src/order_policy.py -> pytest"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "pytest full workspace pass"}
     for rev_role, sub_rev in (("spec-reviewer", "sub-A-spec"), ("security-reviewer", "sub-A-sec")):
         dispatch_hook_event("pre-tool", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": rev_role}}})

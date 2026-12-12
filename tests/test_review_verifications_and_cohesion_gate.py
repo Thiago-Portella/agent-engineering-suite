@@ -1,7 +1,7 @@
 # Role: adapter
 """Testes completos da política de auditoria linha a linha, trava anti-fachada, teto de coesão e migração v11."""
 
-import json, sqlite3
+import json, shutil, sqlite3
 from pathlib import Path
 
 import pytest
@@ -44,15 +44,20 @@ def _seed_presence(ws: Path) -> None:
     vstore.mark_tree_verified("c-coder", "pytest", digest)
 
 
+_COH_WS_TPL: Path | None = None
 def _seed_ws(tmp_path: Path, name: str = "ws") -> Path:
+    global _COH_WS_TPL
     ws = tmp_path / name
-    (ws / "src").mkdir(parents=True, exist_ok=True)
-    (ws / "tests").mkdir(parents=True, exist_ok=True)
-    (ws / "src" / "writer.py").write_text("# Role: policy\ndef write_val() -> int:\n    return 7\n\n", encoding="utf-8")
-    (ws / "src" / "consumer.py").write_text("# Role: service\ndef read_val() -> int:\n    return 7\n", encoding="utf-8")
-    (ws / "tests" / "test_effect.py").write_text("# Role: adapter\ndef test_fx() -> None:\n    assert 7 == 7\n", encoding="utf-8")
-    assert project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")["ok"] is True
-    project_sync_modules(str(ws))
+    if _COH_WS_TPL is not None and _COH_WS_TPL.is_dir():
+        shutil.copytree(_COH_WS_TPL, ws)
+    else:
+        (ws / "src").mkdir(parents=True, exist_ok=True); (ws / "tests").mkdir(parents=True, exist_ok=True)
+        (ws / "src" / "writer.py").write_text("# Role: policy\ndef write_val() -> int:\n    return 7\n\n", encoding="utf-8")
+        (ws / "src" / "consumer.py").write_text("# Role: service\ndef read_val() -> int:\n    return 7\n", encoding="utf-8")
+        (ws / "tests" / "test_effect.py").write_text("# Role: adapter\ndef test_fx() -> None:\n    assert 7 == 7\n", encoding="utf-8")
+        assert project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")["ok"] is True
+        project_sync_modules(str(ws))
+        tpl = tmp_path / "_coh_tpl"; shutil.copytree(ws, tpl); _COH_WS_TPL = tpl
     _seed_presence(ws)
     return ws
 
@@ -127,7 +132,10 @@ def test_parse_code_ref_and_normalize_rows_positive_negative_and_boundaries() ->
 def test_disk_verification_and_completeness_rules_end_to_end(tmp_path: Path) -> None:
     ws = _seed_ws(tmp_path, "disk_ws")
     project_upsert_vision(str(ws), item_id="v-1", milestone="M1", domain="qa", title="Anti fachada", status="partial")
-    project_upsert_spec(str(ws), spec_id="sp-11", title="Spec 11", domain_scope="review-gate", vision_item_ids=["v-1"], status="active")
+    project_upsert_spec(
+        str(ws), spec_id="sp-11", title="Spec 11", domain_scope="review-gate", vision_item_ids=["v-1"],
+        rejected_alternatives=["Validar apenas por regex solto (Rejeitada: frágil sem disco)"], status="active",
+    )
     project_upsert_criterion(str(ws), criterion_id="c1", spec_id="sp-11", given_when_then="G W T 1", status="verified_e2e", entry_point="cli:a", e2e_evidence="ok")
     project_upsert_criterion(str(ws), criterion_id="c2", spec_id="sp-11", given_when_then="G W T 2", status="verified_e2e", entry_point="cli:b", e2e_evidence="ok")
 
@@ -227,7 +235,12 @@ def test_v11_migration_cli_mcp_parity_and_bool_limit_rejection(tmp_path: Path, s
         project_query(str(ws), sql="SELECT 1", limit=True)  # type: ignore[arg-type] -- valida rejeição explícita de bool em limit
 
     assert _call_mcp("project_upsert_vision", {"workspace": str(ws), "id": "vis-a", "milestone": "M1", "domain": "qa", "title": "V A"})["ok"] is True
-    rc_spec, cli_spec = _run_cli(["project", "upsert-spec", "--workspace", str(ws), "--id", "sp-cli", "--title", "Spec CLI", "--domain-scope", "qa-gate", "--vision-item-ids", "vis-a", "--status", "active"], capsys)
+    rc_spec, cli_spec = _run_cli([
+        "project", "upsert-spec", "--workspace", str(ws), "--id", "sp-cli", "--title", "Spec CLI",
+        "--domain-scope", "qa-gate", "--vision-item-ids", "vis-a",
+        "--rejected-alternatives-json", json.dumps(["Manter apenas CLI sem MCP (Rejeitada: quebra paridade)"]),
+        "--status", "active",
+    ], capsys)
     assert rc_spec == 0 and cli_spec["domain_scope"] == "qa-gate" and cli_spec["vision_item_ids"] == ["vis-a"]
     assert project_upsert_criterion(str(ws), criterion_id="crit-1", spec_id="sp-cli", given_when_then="G W T", status="verified_e2e", entry_point="cli:x", e2e_evidence="ok")["ok"] is True
 

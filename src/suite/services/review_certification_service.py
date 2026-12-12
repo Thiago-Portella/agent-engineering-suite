@@ -75,9 +75,20 @@ def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> di
         new_prod_files=list(tstate.get("new_prod_files") or []),
     )
     _, digest = vstore.compute_candidate_entries_and_digest(candidates)
-    if res["ok"]:
-        vstore.mark_tree_verified(conv_id, res["command"], digest)
-    return {**res, "root_session_id": root_id, "files_digest": digest}
+    if res.get("ok") is True:
+        vstore.mark_tree_verified(
+            conv_id,
+            str(res.get("command") or ""),
+            digest,
+            mutants_survived=int(res.get("mutants_survived", 0)),
+        )
+    return {
+        **res,
+        "command": str(res.get("command") or ""),
+        "error": str(res.get("error") or ""),
+        "root_session_id": root_id,
+        "files_digest": digest,
+    }
 
 
 def submit_review_verdict(
@@ -140,11 +151,18 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         "pending_reviews": missing_rev,
         "touched_files": tstate["touched_files"],
         "new_prod_files": tstate["new_prod_files"],
+        "verify_receipt": {
+            "valid": (not tstate["dirty_code"]) and bool(tstate["last_verified_digest"]) and (tstate["last_verified_digest"] == digest),
+            "verified_at": tstate["last_verified_ts"],
+            "command": tstate["last_verified_cmd"],
+            "files_digest": tstate["last_verified_digest"],
+            "mutants_survived": int(tstate.get("last_verified_mutants_survived", 0)),
+        },
     }
 
 
 def run_incremental_mutation_check(
-    target_file: str, test_command: str, max_mutants: int = 12, timeout_sec: int = 20
+    target_file: str, test_command: str, max_mutants: int = 12, timeout_sec: int = 20, fast: bool = False
 ) -> dict[str, Any]:
     """Delega ao adaptador a execução segura de mutação AST na raiz do repositório."""
     return execute_mutation_trial(
@@ -152,4 +170,5 @@ def run_incremental_mutation_check(
         test_command=test_command,
         max_mutants=max_mutants,
         timeout_sec=timeout_sec,
+        fast=fast,
     )

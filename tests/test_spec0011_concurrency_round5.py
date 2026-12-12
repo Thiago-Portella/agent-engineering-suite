@@ -80,7 +80,10 @@ def test_atomic_review_recheck_blocks_missing_vision_blocking_gap_pending_criter
     ws.mkdir()
     assert project_init(str(ws), name="tx-recheck")["ok"] is True
     project_upsert_vision(str(ws), item_id="vis-1", milestone="M1", domain="sec", title="Visao obrigatoria", status="partial")
-    project_upsert_spec(str(ws), spec_id="sp-tx", title="Spec TX", domain_scope="security", vision_item_ids=["vis-1"], status="active")
+    project_upsert_spec(
+        str(ws), spec_id="sp-tx", title="Spec TX", domain_scope="security", vision_item_ids=["vis-1"],
+        rejected_alternatives=["Validar fora de BEGIN IMMEDIATE (Rejeitada: vulnerável a TOCTOU)"], status="active",
+    )
     project_upsert_criterion(str(ws), criterion_id="c1", spec_id="sp-tx", given_when_then="G W T", status="verified_e2e", entry_point="cli:a", e2e_evidence="ok")
 
     # 1. Falta cobertura de spec_vision_links (vis-1) -> rollback automático dentro do BEGIN IMMEDIATE
@@ -155,13 +158,16 @@ def test_round6_blocks_inactive_spec_bypass_gap_downgrade_and_invalid_gaps_type(
     (ws / "src" / "b.py").write_text("# Role: service\nUSE = 2\n", encoding="utf-8")
     (ws / "tests" / "test_a.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
     assert project_init(str(ws), name="r6")["ok"] is True
-    project_upsert_spec(str(ws), spec_id="sp-act", title="Ativa", domain_scope="security", status="active")
+    project_upsert_vision(str(ws), item_id="vis-r6", milestone="M1", domain="security", title="Visao R6", status="partial")
+    rej_r6 = ["Permitir aprovação em spec inativa (Rejeitada: permite bypass de revisão)"]
+    project_upsert_spec(str(ws), spec_id="sp-act", title="Ativa", domain_scope="security", vision_item_ids=["vis-r6"], rejected_alternatives=rej_r6, status="active")
     project_upsert_spec(str(ws), spec_id="sp-old", title="Antiga", domain_scope="security", status="completed")
     project_upsert_spec(str(ws), spec_id="sp-draft", title="Rascunho", domain_scope="security", status="draft")
     project_upsert_criterion(str(ws), criterion_id="c1", spec_id="sp-act", given_when_then="G W T", status="verified_e2e", entry_point="cli:a", e2e_evidence="ok")
     project_upsert_criterion(str(ws), criterion_id="c2", spec_id="sp-old", given_when_then="G W T", status="verified_e2e", entry_point="cli:b", e2e_evidence="ok")
     from suite.services.project_db_service import project_sync_modules
     project_sync_modules(str(ws))
+    vis_r6_row = _row("vision", "vis-r6")
 
     # 1) Aprovar spec completed ou draft enquanto existe spec active -> BLOQUEADO
     ok_old, msg_old, _ = validate_and_record_project_review(
@@ -183,7 +189,7 @@ def test_round6_blocks_inactive_spec_bypass_gap_downgrade_and_invalid_gaps_type(
         workspace=str(ws), spec_id="sp-act", files_digest="d1", reviewer_role="spec-reviewer",
         reviewer_conv_id="c-r6", verdict="APPROVED", evidence=_valid_ev(),
         gaps=[{"id": "g-block", "title": "Tentativa", "blocking": False, "status": "resolved"}],
-        summary="ok", verifications=[_row("criterion", "c1")],
+        summary="ok", verifications=[_row("criterion", "c1"), vis_r6_row],
     )
     assert ok_down is False and "rebaixar ou resolver lacuna bloqueante aberta" in msg_down
 
@@ -195,7 +201,7 @@ def test_round6_blocks_inactive_spec_bypass_gap_downgrade_and_invalid_gaps_type(
         res_bad = submit_review_verdict(
             str(ws), "conv-spec-r6", "spec-reviewer", "APPROVED", "ok",
             spec_id="sp-act", evidence=_valid_ev(), gaps=bad_gaps,  # type: ignore[arg-type]
-            verifications=[_row("criterion", "c1")],
+            verifications=[_row("criterion", "c1"), vis_r6_row],
         )
         assert res_bad["ok"] is False and "lista de objetos JSON" in res_bad["error"]
 
@@ -204,10 +210,13 @@ def test_round6_blocks_inactive_spec_bypass_gap_downgrade_and_invalid_gaps_type(
     ok_ap, _, _ = validate_and_record_project_review(
         workspace=str(ws), spec_id="sp-act", files_digest="d1", reviewer_role="spec-reviewer",
         reviewer_conv_id="c-r6", verdict="APPROVED", evidence=_valid_ev(), gaps=None, summary="ok",
-        verifications=[_row("criterion", "c1")],
+        verifications=[_row("criterion", "c1"), vis_r6_row],
     )
     assert ok_ap is True
-    project_upsert_spec(str(ws), spec_id="sp-act2", title="Segunda Ativa", domain_scope="audit", status="active")
+    project_upsert_spec(
+        str(ws), spec_id="sp-act2", title="Segunda Ativa", domain_scope="audit",
+        vision_item_ids=["vis-r6"], rejected_alternatives=rej_r6, status="active",
+    )
     project_upsert_criterion(str(ws), criterion_id="c3", spec_id="sp-act2", given_when_then="G W T", status="verified_e2e", entry_point="cli:c", e2e_evidence="ok")
     stop_ok, stop_errs = evaluate_project_stop_gate(str(ws))
     assert stop_ok is False and any("sp-act2" in e for e in stop_errs)

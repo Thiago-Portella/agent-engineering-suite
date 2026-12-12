@@ -107,8 +107,26 @@ def _merge_open_gaps(
     return [merged[gid] for gid in order if str(merged[gid].get("status", "")).strip().lower() == "open"]
 
 
+def _load_vision_links_by_spec(conn: sqlite3.Connection, spec_ids: set[str]) -> dict[str, set[str]]:
+    links: dict[str, set[str]] = {sid: set() for sid in spec_ids if sid}
+    if not links or not _table_exists(conn, "spec_vision_links"):
+        return links
+    placeholders = ", ".join("?" for _ in links)
+    for row in conn.execute(
+        f"SELECT spec_id, vision_item_id FROM spec_vision_links WHERE spec_id IN ({placeholders});",
+        tuple(sorted(links)),
+    ).fetchall():
+        sid, vid = str(row["spec_id"] or "").strip(), str(row["vision_item_id"] or "").strip()
+        if sid in links and vid:
+            links[sid].add(vid)
+    return links
+
+
 def _check_target_criteria_status(
-    target_row: dict[str, Any], target_criteria: list[dict[str, Any]], open_gaps: list[dict[str, Any]],
+    target_row: dict[str, Any],
+    target_criteria: list[dict[str, Any]],
+    open_gaps: list[dict[str, Any]],
+    spec_vision_links_by_spec: dict[str, set[str]],
 ) -> list[str]:
     """Revalida critérios da target_spec_id mesmo que ainda não esteja com status='active'."""
     if str(target_row.get("status") or "").strip().lower() == "active":
@@ -119,6 +137,7 @@ def _check_target_criteria_status(
         open_gaps=open_gaps,
         disk_modules=set(),
         db_modules=set(),
+        spec_vision_links_by_spec=spec_vision_links_by_spec,
     )
     return errs
 
@@ -132,19 +151,21 @@ def recheck_spec_approval_tx(
     """Revalida specs ativas, critérios, lacunas, visão vinculada e cortes dentro de BEGIN IMMEDIATE."""
     if not target_spec_id:
         return
-    target_row = conn.execute("SELECT id, scope_kind, domain_scope, status FROM specs WHERE id = ?;", (target_spec_id,)).fetchone()
+    target_row = conn.execute("SELECT id, scope_kind, domain_scope, rejected_alternatives, status FROM specs WHERE id = ?;", (target_spec_id,)).fetchone()
     if target_row is None:
         raise ValueError(f"Spec '{target_spec_id}' não encontrada em specs.")
-    active_specs = [dict(r) for r in conn.execute("SELECT id, scope_kind, domain_scope, status FROM specs WHERE status = 'active' ORDER BY id;").fetchall()]
+    active_specs = [dict(r) for r in conn.execute("SELECT id, scope_kind, domain_scope, rejected_alternatives, status FROM specs WHERE status = 'active' ORDER BY id;").fetchall()]
     active_ids = {str(s["id"]).strip() for s in active_specs if str(s.get("id") or "").strip()}
     if active_ids and target_spec_id not in active_ids:
         raise ValueError(f"Spec '{target_spec_id}' não está ativa; aprove uma spec ativa.")
-    all_criteria = [dict(r) for r in conn.execute("SELECT id, spec_id, status, entry_point FROM acceptance_criteria ORDER BY id;").fetchall()]
+    all_criteria = [dict(r) for r in conn.execute("SELECT id, spec_id, status, entry_point, e2e_evidence FROM acceptance_criteria ORDER BY id;").fetchall()]
     db_open_gaps = [dict(r) for r in conn.execute("SELECT id, spec_id, criterion_id, vision_item_id, title, detail, blocking, target_milestone, status FROM reachability_gaps WHERE status = 'open';").fetchall()]
     dec_rows = conn.execute("SELECT id, title, rationale FROM decisions WHERE status = 'decided' AND approved_by_human = 1;").fetchall()
+    vision_links_by_spec = _load_vision_links_by_spec(conn, active_ids | {target_spec_id})
     live_open_gaps = _merge_open_gaps(db_open_gaps, incoming_gaps, target_spec_id, forbid_blocking_downgrade=True)
     _, failures = evaluate_project_math_gates(
-        active_specs=active_specs, criteria=all_criteria, open_gaps=live_open_gaps, disk_modules=set(), db_modules=set(),
+        active_specs=active_specs, criteria=all_criteria, open_gaps=live_open_gaps,
+        disk_modules=set(), db_modules=set(), spec_vision_links_by_spec=vision_links_by_spec,
     )
     counts_by_spec: dict[str, int] = {}
     for crit in all_criteria:
@@ -170,13 +191,9 @@ def recheck_spec_approval_tx(
     target_criteria = [c for c in all_criteria if str(c.get("spec_id") or "").strip() == target_spec_id]
     if str(target_row["status"] or "").strip().lower() != "active":
         use_gaps = live_open_gaps if str(target_row["scope_kind"] or "").strip().lower() == FOUNDATION_SCOPE else [g for g in live_open_gaps if not (g.get("blocking") == 1 or g.get("blocking") is True)]
-        failures.extend(e for e in _check_target_criteria_status(dict(target_row), target_criteria, use_gaps) if not e.startswith("Lacunas abertas bloqueantes"))
+        failures.extend(e for e in _check_target_criteria_status(dict(target_row), target_criteria, use_gaps, vision_links_by_spec) if not e.startswith("Lacunas abertas bloqueantes"))
     criteria_ids = {str(c["id"]).strip() for c in target_criteria if str(c.get("id") or "").strip()}
-    linked_vision_ids = (
-        {str(r["vision_item_id"]).strip() for r in conn.execute("SELECT vision_item_id FROM spec_vision_links WHERE spec_id = ?;", (target_spec_id,)).fetchall() if str(r["vision_item_id"] or "").strip()}
-        if _table_exists(conn, "spec_vision_links")
-        else set()
-    )
+    linked_vision_ids = set(vision_links_by_spec.get(target_spec_id, set()))
     rows_norm = list(verified_rows or [])
     extra_targets = {str(r.get("target_id") or "").strip() for r in rows_norm if str(r.get("target_id") or "").strip()}
     all_targets = sorted(criteria_ids | linked_vision_ids | extra_targets)

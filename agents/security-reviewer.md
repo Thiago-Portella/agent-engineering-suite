@@ -18,6 +18,7 @@ inheritMcp: true
 
 ## 1. Inspeção Somente-Leitura (`.agents/project.db` & Código)
 - Use `project_query` (SQL estritamente somente-leitura `SELECT`/`WITH`/`PRAGMA`) para auditar specs, decisões `**Decided**` e a tabela `modules` em `.agents/project.db`, além de `read_file` e inspeção segura em `run_command` (`git diff`, `git status`, `rg`, `Select-String`, `Get-ChildItem`).
+- **Recibo Criptográfico Primeiro (`verify_receipt`):** Consulte `gate_status` (`suite-cli gate-status`) antes de executar testes. Quando `verify_receipt.valid == true`, `verify_receipt.files_digest` coincidir com `files_digest` atual e `verify_receipt.mutants_survived == 0`, confie no recibo e dispense a reexecução redundante de `tools/dev.py check` ou da suíte completa (execute testes apenas se o recibo estiver inválido/ausente ou houver suspeita pontual).
 - **Proibição Absoluta de Escrita:** Nunca tente gravar em `.agents/project.db`, executar `project_upsert_*`/`project_init`/`project_sync_modules` ou comandos mutáveis — todas as escritas são bloqueadas fisicamente pelo Harness.
 
 ## 2. Checklist Obrigatório

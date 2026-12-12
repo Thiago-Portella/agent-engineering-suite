@@ -4,6 +4,7 @@
 import argparse, json, os, re, sqlite3, sys, tempfile, time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
@@ -25,24 +26,50 @@ from suite.services.task_workspace_service import audit_markdown_links
 
 VALID_ROLES = {"entity", "value", "policy", "port", "adapter", "service", "controller"}
 FORBIDDEN_STEMS = {"utils", "util", "helpers", "helper", "common", "shared", "misc"}
+SKIP_WALK_DIRS = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".hypothesis", ".tmp"}
+FORBIDDEN_TREE_DIRS = {".hypothesis", ".pytest_cache", ".ruff_cache", "state", "logs"}
+ALLOWED_REPO_DBS = {".agents/project.db", ".agents/project.db-wal", ".agents/project.db-shm"}
 ROLE_RE = re.compile(r"^\s*#\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
 PURE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(os|sys|subprocess|sqlite3|pathlib|shutil|tempfile|socket|urllib)\b")
 SERVICE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(sqlite3|subprocess|pathlib|shutil|tempfile)\b")
 CONTROLLER_ADAPTER_RE = re.compile(r"^\s*(?:import|from)\s+suite\.adapters\b")
 
 
-def _tracked_py_files() -> list[Path]:
-    return [p for d in ("src", "tools") if (ROOT / d).exists() for p in sorted((ROOT / d).rglob("*.py"))]
+def _collect_repo_snapshot() -> dict[str, Any]:
+    """Percorre a árvore do repositório uma única vez e lê cada .py de src/, tools/ e tests/ em memória."""
+    tracked: dict[str, tuple[Path, str]] = {}
+    prod_map, test_map = {}, {}
+    all_py, forbidden_dirs, forbidden_dbs = [], [], []
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        base = Path(dirpath)
+        rel_dir = "" if base == ROOT else base.relative_to(ROOT).as_posix()
+        forbidden_dirs.extend(f"{rel_dir}/{d}" if rel_dir else d for d in dirnames if d in FORBIDDEN_TREE_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_WALK_DIRS)
+        for fname in sorted(filenames):
+            rel, low = (f"{rel_dir}/{fname}" if rel_dir else fname), fname.lower()
+            if low.endswith((".db", ".sqlite", ".db-wal", ".db-shm")) and rel not in ALLOWED_REPO_DBS:
+                forbidden_dbs.append(rel)
+            if not low.endswith(".py"):
+                continue
+            fpath = base / fname
+            all_py.append((rel, fpath.stem.lower()))
+            if rel.startswith(("src/", "tools/")):
+                text = fpath.read_text(encoding="utf-8")
+                tracked[rel] = (fpath, text)
+                if rel.startswith("src/"):
+                    prod_map[fpath.as_posix()] = text
+            elif rel_dir == "tests":
+                test_map[fpath.as_posix()] = fpath.read_text(encoding="utf-8")
+    return {"tracked": tracked, "prod_map": prod_map, "test_map": test_map, "all_py": all_py, "forbidden_dirs": forbidden_dirs, "forbidden_dbs": forbidden_dbs}
 
 
-def check_roles() -> list[str]:
+def check_roles(snapshot: dict[str, Any] | None = None) -> list[str]:
+    snap = snapshot or _collect_repo_snapshot()
     errors: list[str] = []
-    for f in _tracked_py_files():
-        text = f.read_text(encoding="utf-8")
+    for rel, (_, text) in sorted(snap["tracked"].items()):
         lines = text.splitlines()
         matches = [m.group(1).lower() for line in lines[:5] if (m := ROLE_RE.match(line))]
         role = matches[0] if matches else None
-        rel = f.relative_to(ROOT).as_posix()
         if role not in VALID_ROLES:
             errors.append(f"{rel}: '# Role:' ausente nas primeiras 5 linhas ou inválido ({role}).")
             continue
@@ -57,40 +84,34 @@ def check_roles() -> list[str]:
     return errors
 
 
-def check_line_limits() -> list[str]:
-    test_files = sorted((ROOT / "tests").glob("*.py")) if (ROOT / "tests").is_dir() else []
-    return [
-        f"{f.relative_to(ROOT).as_posix()}: {n} linhas excede o teto de 250."
-        for f in [*_tracked_py_files(), *test_files]
-        if (n := len(f.read_text(encoding="utf-8").splitlines())) > 250
+def check_line_limits(snapshot: dict[str, Any] | None = None) -> list[str]:
+    snap = snapshot or _collect_repo_snapshot()
+    pairs = [(rel, txt) for rel, (_, txt) in sorted(snap["tracked"].items())] + [
+        (Path(fp).relative_to(ROOT).as_posix(), txt) for fp, txt in sorted(snap["test_map"].items())
     ]
+    return [f"{rel}: {n} linhas excede o teto de 250." for rel, txt in pairs if (n := len(txt.splitlines())) > 250]
 
 
-def check_forbidden_filenames() -> list[str]:
-    return [
-        f"{f.relative_to(ROOT).as_posix()}: nome de gaveta semântica proibido."
-        for f in ROOT.rglob("*.py")
-        if not any(p in f.parts for p in (".venv", "venv", ".git", "__pycache__")) and f.stem.lower() in FORBIDDEN_STEMS
-    ]
+def check_forbidden_filenames(snapshot: dict[str, Any] | None = None) -> list[str]:
+    snap = snapshot or _collect_repo_snapshot()
+    return [f"{rel}: nome de gaveta semântica proibido." for rel, stem in snap["all_py"] if stem in FORBIDDEN_STEMS]
 
 
-def check_architecture_map() -> list[str]:
-    actual = {f.relative_to(ROOT).as_posix() for f in _tracked_py_files()}
+def check_architecture_map(snapshot: dict[str, Any] | None = None) -> list[str]:
+    actual = set((snapshot or _collect_repo_snapshot())["tracked"].keys())
     core = ProjectDbCoreAdapter()
     if core.has_project_store(ROOT):
         core.ensure_db(ROOT)
-        res = project_query(str(ROOT), sql="SELECT path FROM modules WHERE status = 'active'", limit=1000)
-        mapped = {str(row["path"]) for row in res["rows"]}
-        errors = [f"Ausente de .agents/project.sql (modules): {m}" for m in sorted(actual - mapped)]
-        errors.extend(f"Órfão em .agents/project.sql (modules): {o}" for o in sorted(mapped - actual))
-        return errors
+        mapped = {str(row["path"]) for row in project_query(str(ROOT), sql="SELECT path FROM modules WHERE status = 'active'", limit=1000)["rows"]}
+        return [f"Ausente de .agents/project.sql (modules): {m}" for m in sorted(actual - mapped)] + [
+            f"Órfão em .agents/project.sql (modules): {o}" for o in sorted(mapped - actual)
+        ]
     arch, tech = ROOT / "docs" / "ARCHITECTURE.md", ROOT / "specs" / "0001-tech.md"
     if not arch.is_file() or not tech.is_file():
         return ["Nenhum .agents/project.sql/.db encontrado (execute project_init ou project_migrate_legacy) e docs/ARCHITECTURE.md ou specs/0001-tech.md ausente."]
     arch_text, tech_text = arch.read_text(encoding="utf-8"), tech.read_text(encoding="utf-8")
     errors = ["docs/ARCHITECTURE.md sem seção textual acessível."] if "Descrição Textual da Arquitetura" not in arch_text else []
-    mapped_arch = set(re.findall(r"`((?:src|tools)/[^`]+\.py)`", arch_text))
-    mapped_tech = set(re.findall(r"\|\s*`((?:src|tools)/[^`]+\.py)`\s*\|", tech_text))
+    mapped_arch, mapped_tech = set(re.findall(r"`((?:src|tools)/[^`]+\.py)`", arch_text)), set(re.findall(r"\|\s*`((?:src|tools)/[^`]+\.py)`\s*\|", tech_text))
     errors.extend(f"Ausente de docs/ARCHITECTURE.md: {m}" for m in sorted(actual - mapped_arch))
     errors.extend(f"Órfão em docs/ARCHITECTURE.md: {o}" for o in sorted(mapped_arch - actual))
     if mapped_arch != mapped_tech:
@@ -98,33 +119,28 @@ def check_architecture_map() -> list[str]:
     return errors
 
 
-def check_manual_and_rigor() -> list[str]:
-    errors: list[str] = []
+def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
+    snap = snapshot or _collect_repo_snapshot()
+    prod_map, test_map, errors = snap["prod_map"], snap["test_map"], []
     rules = ROOT / "rules" / "AGENTS.md"
     if not rules.is_file():
         return ["rules/AGENTS.md ausente."]
     rtext = rules.read_text(encoding="utf-8")
-    for token in ("**Decided**", "Role:", "primeiras 5 linhas", "250", "tools/dev.py check", "PRESENCE-MESH"):
-        if token not in rtext:
-            errors.append(f"rules/AGENTS.md não documenta '{token}'.")
+    errors.extend(f"rules/AGENTS.md não documenta '{t}'." for t in ("**Decided**", "Role:", "primeiras 5 linhas", "250", "tools/dev.py check", "PRESENCE-MESH") if t not in rtext)
     if "Idioma Obrigatório do Raciocínio Interno" in rtext:
         errors.append("rules/AGENTS.md não deve impor idioma global de thinking.")
-
-    prod_map = {f.as_posix(): f.read_text(encoding="utf-8") for f in (ROOT / "src").rglob("*.py")}
     for p_rel, p_src in prod_map.items():
         if "DETACHED_PROCESS" in p_src:
             errors.append(f"{p_rel}: uso proibido de DETACHED_PROCESS (abre janela no Windows).")
         if not p_rel.endswith("silent_subprocess_adapter.py") and re.search(r"^\s*(?:import|from)\s+subprocess\b", p_src, re.M):
             errors.append(f"{p_rel}: deve usar silent_subprocess_adapter em vez de subprocess direto.")
-    test_map = {f.as_posix(): f.read_text(encoding="utf-8") for f in (ROOT / "tests").glob("*.py")}
     errors.extend(audit_test_suite_rigor(test_map, prod_map))
     errors.extend(audit_test_speed_antipatterns(test_map))
     req_sha_file = ROOT / "requirements.sha256"
     expected_sha = compute_requirements_digest((ROOT / "requirements.txt").read_text(encoding="utf-8"))
     if not req_sha_file.is_file() or req_sha_file.read_text(encoding="utf-8").strip() != expected_sha:
         errors.append("requirements.sha256 ausente ou dessincronizado com requirements.txt.")
-    for item in audit_markdown_links(str(ROOT))["broken_links"]:
-        errors.append(f"Link Markdown quebrado em {item['file']}:{item['line']} -> {item['target']}")
+    errors.extend(f"Link Markdown quebrado em {i['file']}:{i['line']} -> {i['target']}" for i in audit_markdown_links(str(ROOT))["broken_links"])
     agents = {p.stem for p in (ROOT / "agents").glob("*.md")} if (ROOT / "agents").is_dir() else set()
     skills = {p.name for p in (ROOT / "skills").iterdir() if p.is_dir()} if (ROOT / "skills").is_dir() else set()
     orch_txt = (ROOT / "agents" / "orchestrator.md").read_text(encoding="utf-8") if (ROOT / "agents" / "orchestrator.md").is_file() else ""
@@ -138,19 +154,11 @@ def check_manual_and_rigor() -> list[str]:
     return errors
 
 
-def check_clean_tree_and_sqlite() -> list[str]:
-    errors: list[str] = []
-    forbidden_dirs = {".hypothesis", ".pytest_cache", ".ruff_cache", "state", "logs"}
-    allowed_db = {".agents/project.db", ".agents/project.db-wal", ".agents/project.db-shm"}
-    for sub in ROOT.rglob("*"):
-        if ".git" in sub.parts:
-            continue
-        rel = sub.relative_to(ROOT).as_posix()
-        if sub.is_dir() and sub.name in forbidden_dirs:
-            errors.append(f"Diretório mutável/cache proibido no repo: {rel}")
-        if sub.is_file() and (sub.suffix.lower() in {".db", ".sqlite"} or rel.endswith((".db-wal", ".db-shm"))) and rel not in allowed_db:
-            errors.append(f"Banco SQLite proibido dentro da árvore Git: {rel}")
-
+def check_clean_tree_and_sqlite(snapshot: dict[str, Any] | None = None) -> list[str]:
+    snap = snapshot or _collect_repo_snapshot()
+    errors = [f"Diretório mutável/cache proibido no repo: {rel}" for rel in snap["forbidden_dirs"]] + [
+        f"Banco SQLite proibido dentro da árvore Git: {rel}" for rel in snap["forbidden_dbs"]
+    ]
     core = ProjectDbCoreAdapter()
     if core.project_db_path(ROOT).is_file():
         integ = core.check_integrity(ROOT)
@@ -172,8 +180,7 @@ def check_clean_tree_and_sqlite() -> list[str]:
 def run_all_tests() -> int:
     run_tmp = Path(os.environ.get("SUITE_DATA_DIR") or tempfile.gettempdir()) / "suite_test_runner"
     run_tmp.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.update({"HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+    env = {**os.environ, "HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     t0 = time.time()
     cmd = [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"]
     proc = run_silent(cmd, cwd=run_tmp, env=env, timeout=300.0)
@@ -190,16 +197,12 @@ def run_all_tests() -> int:
     return 1 if speed_errs else 0
 
 
-def cmd_doctor() -> int:
-    errors: list[str] = []
-    if sys.version_info < (3, 11):
-        errors.append(f"Python >= 3.11 requerido; atual: {sys.version}")
+def cmd_doctor(snapshot: dict[str, Any] | None = None) -> int:
+    errors: list[str] = [f"Python >= 3.11 requerido; atual: {sys.version}"] if sys.version_info < (3, 11) else []
     with closing(sqlite3.connect(":memory:")) as mem:
-        ok = mem.execute("PRAGMA integrity_check;").fetchall()
-        fk = mem.execute("PRAGMA foreign_key_check;").fetchall()
-    if ok != [("ok",)] or fk != []:
-        errors.append("Falha de sanidade do motor SQLite local.")
-    errors.extend(check_clean_tree_and_sqlite())
+        if mem.execute("PRAGMA integrity_check;").fetchall() != [("ok",)] or mem.execute("PRAGMA foreign_key_check;").fetchall() != []:
+            errors.append("Falha de sanidade do motor SQLite local.")
+    errors.extend(check_clean_tree_and_sqlite(snapshot))
     if errors:
         for e in errors:
             print(f"[DOCTOR FAIL] {e}")
@@ -209,9 +212,10 @@ def cmd_doctor() -> int:
 
 
 def cmd_check() -> int:
-    if cmd_doctor() != 0:
+    snap = _collect_repo_snapshot()
+    if cmd_doctor(snap) != 0:
         return 1
-    errors = check_roles() + check_line_limits() + check_forbidden_filenames() + check_architecture_map() + check_manual_and_rigor()
+    errors = check_roles(snap) + check_line_limits(snap) + check_forbidden_filenames(snap) + check_architecture_map(snap) + check_manual_and_rigor(snap)
     if errors:
         for err in errors:
             print(f"[CHECK FAIL] {err}")

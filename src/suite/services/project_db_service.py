@@ -34,12 +34,20 @@ def project_init(
     """Inicializa ou reconstrói .agents/project.db, grava metadados e exporta .agents/project.sql."""
     db_path = _CORE.ensure_db(workspace, force_rebuild_from_sql=bool(rebuild_from_sql))
     updated_meta: dict[str, str] = {}
-    for key, val in (("name", name), ("stack", stack), ("verify_cmd", verify_cmd), ("summary", summary)):
-        cleaned = str(val).strip()
-        if cleaned:
-            _WRITER.upsert_meta(workspace, key, cleaned)
-            updated_meta[key] = cleaned
-    sql_path = _CORE.export_deterministic_sql(workspace)
+    wrote = False
+    exported = False
+    try:
+        for key, val in (("name", name), ("stack", stack), ("verify_cmd", verify_cmd), ("summary", summary)):
+            cleaned = str(val).strip()
+            if cleaned:
+                _WRITER.upsert_meta(workspace, key, cleaned, export=False)
+                wrote = True
+                updated_meta[key] = cleaned
+        sql_path = _CORE.export_deterministic_sql(workspace)
+        exported = True
+    finally:
+        if wrote and not exported:
+            _CORE.export_deterministic_sql(workspace)
     integrity = _CORE.check_integrity(workspace)
     return {
         "ok": bool(integrity["ok"]),
@@ -137,25 +145,33 @@ def project_migrate_legacy(workspace: str = ".", *, retire_legacy_files: bool = 
     disk_modules = scan_disk_modules(workspace)
     _CORE.ensure_db(workspace)
     ws_name = str(artifacts.get("workspace_name") or "project")
-    _WRITER.upsert_meta(workspace, "name", ws_name)
-    _WRITER.upsert_meta(workspace, "migrated_from_legacy", "true")
-    for item in artifacts["vision_items"]:
-        _WRITER.upsert_vision(workspace, item_id=item["id"], milestone=item["milestone"], domain=item["domain"], title=item["title"], description=item.get("description", ""), status=item.get("status", "planned"))
-    for spec in artifacts["specs"]:
-        _WRITER.upsert_spec(workspace, spec_id=spec["id"], title=spec["title"], proposal=spec.get("proposal", ""), tech_notes=spec.get("tech_notes", ""), status=spec.get("status", "draft"))
-    for crit in artifacts["acceptance_criteria"]:
-        _WRITER.upsert_criterion(workspace, criterion_id=crit["id"], spec_id=crit["spec_id"], given_when_then=crit["given_when_then"], status=crit.get("status", "pending"))
-    for dec in artifacts["decisions"]:
-        _WRITER.record_decision(workspace, decision_id=dec["id"], title=dec["title"], rationale=dec["rationale"], status=dec.get("status", "decided"), approved_by_human=bool(dec.get("approved_by_human", True)))
-    mod_result = _WRITER.sync_modules(workspace, disk_modules, summaries=artifacts["module_summaries"])
-    for note in artifacts["knowledge_notes"]:
-        _WRITER.upsert_note(workspace, note_id=note["id"], kind=note["kind"], topic=note["topic"], body=note["body"], priority=note.get("priority", "medium"))
+    wrote = False
+    exported = False
     migrated_tasks = 0
-    for feature_slug, subtasks in sorted(artifacts.get("legacy_tasks", {}).items()):
-        saved = save_feature_tasks(workspace, feature_slug, subtasks)
-        if saved.get("ok"):
-            migrated_tasks += int(saved.get("upserted_count", 0))
-    sql_path = _CORE.export_deterministic_sql(workspace)
+    try:
+        _WRITER.upsert_meta(workspace, "name", ws_name, export=False)
+        wrote = True
+        _WRITER.upsert_meta(workspace, "migrated_from_legacy", "true", export=False)
+        for item in artifacts["vision_items"]:
+            _WRITER.upsert_vision(workspace, item_id=item["id"], milestone=item["milestone"], domain=item["domain"], title=item["title"], description=item.get("description", ""), status=item.get("status", "planned"), export=False)
+        for spec in artifacts["specs"]:
+            _WRITER.upsert_spec(workspace, spec_id=spec["id"], title=spec["title"], proposal=spec.get("proposal", ""), tech_notes=spec.get("tech_notes", ""), status=spec.get("status", "draft"), export=False)
+        for crit in artifacts["acceptance_criteria"]:
+            _WRITER.upsert_criterion(workspace, criterion_id=crit["id"], spec_id=crit["spec_id"], given_when_then=crit["given_when_then"], status=crit.get("status", "pending"), export=False)
+        for dec in artifacts["decisions"]:
+            _WRITER.record_decision(workspace, decision_id=dec["id"], title=dec["title"], rationale=dec["rationale"], status=dec.get("status", "decided"), approved_by_human=bool(dec.get("approved_by_human", True)), export=False)
+        mod_result = _WRITER.sync_modules(workspace, disk_modules, summaries=artifacts["module_summaries"], export=False)
+        for note in artifacts["knowledge_notes"]:
+            _WRITER.upsert_note(workspace, note_id=note["id"], kind=note["kind"], topic=note["topic"], body=note["body"], priority=note.get("priority", "medium"), export=False)
+        for feature_slug, subtasks in sorted(artifacts.get("legacy_tasks", {}).items()):
+            saved = save_feature_tasks(workspace, feature_slug, subtasks)
+            if saved.get("ok"):
+                migrated_tasks += int(saved.get("upserted_count", 0))
+        sql_path = _CORE.export_deterministic_sql(workspace)
+        exported = True
+    finally:
+        if wrote and not exported:
+            _CORE.export_deterministic_sql(workspace)
     retired = retire_legacy_paths(workspace, artifacts["legacy_paths"]) if retire_legacy_files else []
     return {
         "ok": True,

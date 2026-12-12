@@ -1,6 +1,7 @@
 # Role: adapter
 """Testes de rigor matemático de revisão, anti-assinatura-cruzada, sandbox read-only e Stop Gate SQLite."""
 
+import shutil
 from pathlib import Path
 
 from hypothesis import given, strategies as st
@@ -16,28 +17,32 @@ from suite.policies.review_evidence_policy import (
 )
 from suite.services.project_db_service import (
     project_init, project_query, project_sync_modules,
-    project_upsert_criterion, project_upsert_gap, project_upsert_spec,
+    project_upsert_criterion, project_upsert_gap, project_upsert_spec, project_upsert_vision,
 )
 from suite.services.project_gate_service import evaluate_project_stop_gate
 from suite.services.review_certification_service import submit_review_verdict
 from suite.services.verification_service import evaluate_stop_gate, process_pre_tool_gate
 
 
+_REV_WS_TPL: Path | None = None
 def _seed_workspace_and_tree(tmp_path: Path) -> tuple[Path, Path, str]:
+    global _REV_WS_TPL
     ws = tmp_path / "proj"
-    src_mod, cons_mod, test_mod = ws / "src" / "core_policy.py", ws / "src" / "core_service.py", ws / "tests" / "test_e2e.py"
-    src_mod.parent.mkdir(parents=True, exist_ok=True)
-    test_mod.parent.mkdir(parents=True, exist_ok=True)
-    src_mod.write_text("# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
-    cons_mod.write_text("# Role: service\ndef run_calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
-    test_mod.write_text("# Role: adapter\ndef test_calc() -> None:\n    assert True\n", encoding="utf-8")
-    assert project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")["ok"] is True
-
+    src_mod = ws / "src" / "core_policy.py"
+    if _REV_WS_TPL is not None and _REV_WS_TPL.is_dir():
+        shutil.copytree(_REV_WS_TPL, ws)
+    else:
+        cons_mod, test_mod = ws / "src" / "core_service.py", ws / "tests" / "test_e2e.py"
+        src_mod.parent.mkdir(parents=True, exist_ok=True); test_mod.parent.mkdir(parents=True, exist_ok=True)
+        src_mod.write_text("# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        cons_mod.write_text("# Role: service\ndef run_calc(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+        test_mod.write_text("# Role: adapter\ndef test_calc() -> None:\n    assert True\n", encoding="utf-8")
+        assert project_init(str(ws), name="demo", stack="python", verify_cmd="pytest")["ok"] is True
+        tpl = tmp_path / "_rev_tpl"; shutil.copytree(ws, tpl); _REV_WS_TPL = tpl
     store, root_id = PresenceStoreAdapter(), "root-orch"
     store.upsert_session(root_id, str(ws), str(ws), "m", "feature", "ACTIVE", 100.0)
     for cid, role in (("child-spec", "spec-reviewer"), ("child-sec", "security-reviewer"), ("child-coder", "coder")):
         store.upsert_session(cid, str(ws), str(ws), "m", "", "ACTIVE", 101.0, explicit_role=role)
-
     vstore = VerificationStoreAdapter(store)
     vstore.mark_tree_dirty("child-coder", str(src_mod), is_new_file=True, repo_root=str(ws))
     _, digest = vstore.compute_candidate_entries_and_digest([str(src_mod)])
@@ -53,22 +58,19 @@ def _valid_evidence() -> dict[str, object]:
     }
 
 
-def _valid_verifs(target_id: str) -> list[dict[str, str]]:
-    return [{
-        "kind": "criterion", "target_id": target_id, "writer_ref": "src/core_policy.py:2",
-        "consumer_ref": "src/core_service.py:2", "test_ref": "tests/test_e2e.py:2",
-        "outcome": "fulfilled_full", "notes": "Verificado escritor, consumidor e teste real em disco.",
-    }]
+def _valid_verifs(target_id: str, vision_id: str | None = None) -> list[dict[str, str]]:
+    rows = [{"kind": "criterion", "target_id": target_id, "writer_ref": "src/core_policy.py:2", "consumer_ref": "src/core_service.py:2", "test_ref": "tests/test_e2e.py:2", "outcome": "fulfilled_full", "notes": "Verificado escritor, consumidor e teste real em disco."}]
+    if vision_id:
+        rows.append({"kind": "vision", "target_id": vision_id, "writer_ref": "src/core_policy.py:2-3", "consumer_ref": "src/core_service.py:2-3", "test_ref": "tests/test_e2e.py:2-3", "outcome": "fulfilled_full", "notes": "Item de visão coberto no fluxo real verificado em disco."})
+    return rows
 
 
 def test_spec_reviewer_evidence_gate_blocks_missing_and_invalid(tmp_path: Path) -> None:
     ws, _, _ = _seed_workspace_and_tree(tmp_path)
     project_sync_modules(str(ws))
-    project_upsert_spec(str(ws), spec_id="sp-1", title="Fluxo CLI", scope_kind="user_facing", domain_scope="core-cli", status="active")
-    project_upsert_criterion(
-        str(ws), criterion_id="ac-1", spec_id="sp-1", given_when_then="Given x When calc Then x+1",
-        status="verified_e2e", entry_point="cli:calc", e2e_evidence="teste e2e verde",
-    )
+    project_upsert_vision(str(ws), item_id="vis-1", milestone="M1", domain="core-cli", title="Fluxo CLI completo", status="partial")
+    project_upsert_spec(str(ws), spec_id="sp-1", title="Fluxo CLI", scope_kind="user_facing", domain_scope="core-cli", vision_item_ids=["vis-1"], rejected_alternatives=["Script solto sem política pura (Rejeitada: acopla IO)"], status="active")
+    project_upsert_criterion(str(ws), criterion_id="ac-1", spec_id="sp-1", given_when_then="Given x When calc Then x+1", status="verified_e2e", entry_point="cli:calc", e2e_evidence="teste e2e verde")
 
     no_ev = submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "ok", spec_id="sp-1")
     assert no_ev["ok"] is False and "ausente" in no_ev["error"].lower()
@@ -82,10 +84,7 @@ def test_spec_reviewer_evidence_gate_blocks_missing_and_invalid(tmp_path: Path) 
     assert r_short["ok"] is False
     assert all(k in r_short["error"] for k in ("reachability", "vision_alignment", "e2e_evidence"))
 
-    ok_res = submit_review_verdict(
-        str(ws), "child-spec", "spec-reviewer", "APPROVED", "Revisão validada E2E",
-        spec_id="sp-1", evidence=_valid_evidence(), verifications=_valid_verifs("ac-1"),
-    )
+    ok_res = submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "Revisão validada E2E", spec_id="sp-1", evidence=_valid_evidence(), verifications=_valid_verifs("ac-1", "vis-1"))
     assert ok_res["ok"] is True and ok_res["project_store"] is True
 
     audits = project_query(str(ws), sql="SELECT spec_id, reviewer_role, verdict, orphans_checked FROM review_audits;")
@@ -164,7 +163,9 @@ def test_readonly_sandbox_allows_project_query_and_blocks_project_mutations(tmp_
 
 def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
     ws, _, root_id = _seed_workspace_and_tree(tmp_path)
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", status="active")
+    project_upsert_vision(str(ws), item_id="vis-uf", milestone="M1", domain="core-cli", title="Feature de visão", status="partial")
+    rej_alts = ["Implementar sem portão estrutural (Rejeitada: permite falso-verde)"]
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", vision_item_ids=["vis-uf"], rejected_alternatives=rej_alts, status="active")
     project_upsert_criterion(str(ws), criterion_id="c-1", spec_id="uf-1", given_when_then="G W T", status="pending")
 
     ok, fails = evaluate_project_stop_gate(str(ws))
@@ -175,7 +176,7 @@ def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
     ok_def_uf, fails_def_uf = evaluate_project_stop_gate(str(ws))
     assert not ok_def_uf and any("verified_e2e" in f for f in fails_def_uf)
 
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="foundation_scope", domain_scope="core-cli", status="active")
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="foundation_scope", domain_scope="core-cli", vision_item_ids=["vis-uf"], rejected_alternatives=rej_alts, status="active")
     ok_no_gap, fails_no_gap = evaluate_project_stop_gate(str(ws))
     assert not ok_no_gap and any("sem lacuna aberta vinculada" in f for f in fails_no_gap)
 
@@ -189,12 +190,9 @@ def test_project_stop_gate_math_rules_end_to_end(tmp_path: Path) -> None:
 
     # Fecha bloqueio, promove para user_facing + verified_e2e e valida Stop Gate completo.
     project_upsert_gap(str(ws), gap_id="g-blk", title="Resolvido", spec_id="uf-1", blocking=True, status="resolved")
-    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", status="active")
-    project_upsert_criterion(
-        str(ws), criterion_id="c-1", spec_id="uf-1", given_when_then="G W T",
-        status="verified_e2e", entry_point="cli:calc", e2e_evidence="pytest verde",
-    )
-    assert submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "ok", spec_id="uf-1", evidence=_valid_evidence(), verifications=_valid_verifs("c-1"))["ok"]
+    project_upsert_spec(str(ws), spec_id="uf-1", title="Feature", scope_kind="user_facing", domain_scope="core-cli", vision_item_ids=["vis-uf"], rejected_alternatives=rej_alts, status="active")
+    project_upsert_criterion(str(ws), criterion_id="c-1", spec_id="uf-1", given_when_then="G W T", status="verified_e2e", entry_point="cli:calc", e2e_evidence="pytest verde")
+    assert submit_review_verdict(str(ws), "child-spec", "spec-reviewer", "APPROVED", "ok", spec_id="uf-1", evidence=_valid_evidence(), verifications=_valid_verifs("c-1", "vis-uf"))["ok"]
     assert submit_review_verdict(str(ws), "child-sec", "security-reviewer", "APPROVED", "ok")["ok"]
 
     # Novo módulo em disco não sincronizado bloqueia evaluate_stop_gate até project_sync_modules.

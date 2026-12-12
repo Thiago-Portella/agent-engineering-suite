@@ -5,6 +5,7 @@ import math
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
@@ -26,7 +27,7 @@ ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "sw
 FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm", "schedule"})
 
 
-def on_pre_invocation_gate(payload: dict[str, Any]) -> None:
+def on_pre_invocation_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> None:
     """Desarma espera reativa apenas na abertura real de um novo turno (invocationNum <= 1)."""
     raw_inv = payload.get("invocationNum", 1)
     is_num = (isinstance(raw_inv, int) and not isinstance(raw_inv, bool)) or (isinstance(raw_inv, float) and math.isfinite(raw_inv))
@@ -34,7 +35,7 @@ def on_pre_invocation_gate(payload: dict[str, Any]) -> None:
     if inv_num > 1:
         return
     conv_id = str(payload.get("conversationId") or "default")
-    vstore = VerificationStoreAdapter()
+    vstore = VerificationStoreAdapter(store=store or PresenceStoreAdapter())
     root_id, _ = vstore.resolve_tree_identity(conv_id)
     if conv_id == root_id:
         vstore.set_async_wait(conv_id, armed=False)
@@ -52,12 +53,12 @@ def check_file_gates(file_path: str, content: str | None = None, is_new_file: bo
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations}
 
 
-def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
+def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> dict[str, Any]:
     """Aplica Sandbox Somente-Leitura, Gate U7/AST e captura snapshot pré-comando sem limpar dirty_code."""
     conv_id = str(payload.get("conversationId") or "default")
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
     repo_root, _ = resolve_repo_root(workspaces)
-    vstore = VerificationStoreAdapter()
+    vstore = VerificationStoreAdapter(store=store or PresenceStoreAdapter())
     root_id, agent_role = vstore.resolve_tree_identity(conv_id)
 
     tool_call = payload.get("toolCall") or {}
@@ -128,59 +129,53 @@ def process_pre_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
     return {"decision": "allow"}
 
 
-def process_post_tool_gate(payload: dict[str, Any]) -> dict[str, Any]:
-    """Detecta edições de código via shell e só limpa dirty_code quando a suíte completa passou sem erro."""
+def process_post_tool_gate(
+    payload: dict[str, Any], store: PresenceStoreAdapter | None = None, touched_signal: list[bool] | None = None
+) -> dict[str, Any]:
+    """Detecta edições de código via shell sem limpar dirty_code (exclusivo de verify_full_suite / suite-cli verify)."""
+    tool_call = payload.get("toolCall") or {}
+    if str(tool_call.get("name") or "").lower() != "run_command":
+        return {}
     conv_id = str(payload.get("conversationId") or "default")
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
-    repo_root, _ = resolve_repo_root(workspaces)
-    tool_call = payload.get("toolCall") or {}
-    tool_name = str(tool_call.get("name") or "").lower()
-    args = tool_call.get("args") or {}
-    if tool_name != "run_command":
-        return {}
-
-    vstore = VerificationStoreAdapter()
+    vstore = VerificationStoreAdapter(store=store or PresenceStoreAdapter())
     root_id, _ = vstore.resolve_tree_identity(conv_id)
     tstate = vstore.get_tree_state(root_id)
     raw_snap = list(tstate.get("pre_cmd_snapshot") or [])
     has_armed_snap = any(k == "__armed__" for k, _ in raw_snap)
-    pre_map = {k: v for k, v in raw_snap if k != "__armed__"}
-    if has_armed_snap:
-        vstore.save_pre_command_snapshot(conv_id, [])
-    post_entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
-    shell_changed_code = False
-    post_violations: list[str] = []
-    if has_armed_snap:
-        git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)} if (not tstate["dirty_code"] and tstate["touched_files"] and repo_root) else None
-        for fpath, fhash in post_entries:
-            if pre_map.get(fpath) != fhash and not vstore.is_recent_peer_write(root_id, repo_root, fpath):
-                shell_changed_code = True
-                is_new_sh = fpath not in pre_map
-                vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root, git_dirty_paths=git_dirty)
-                git_dirty = None
-                _, sh_txt = read_target_file_snapshot(fpath)
-                sh_syn = summarize_polyglot_syntax(fpath, sh_txt)
-                post_violations.extend(validate_code_hygiene(fpath, sh_txt, is_new_file=is_new_sh, syntax_summary=sh_syn))
+    if not has_armed_snap:
+        return {}
 
-    cmd_line = str(args.get("CommandLine") or args.get("command") or "")
-    has_error = bool(str(payload.get("error") or "").strip())
-    if not has_error and not shell_changed_code and not post_violations and is_full_verification_command(cmd_line):
-        refreshed = vstore.get_tree_state(root_id)
-        _, verified_digest = vstore.compute_candidate_entries_and_digest(collect_candidate_code_files(refreshed))
-        vstore.mark_tree_verified(conv_id, cmd_line, verified_digest)
+    pre_map = {k: v for k, v in raw_snap if k != "__armed__"}
+    vstore.save_pre_command_snapshot(conv_id, [])
+    repo_root, _ = resolve_repo_root(workspaces)
+    post_entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
+    post_violations: list[str] = []
+    git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)} if (not tstate["dirty_code"] and tstate["touched_files"] and repo_root) else None
+    changed = False
+    for fpath, fhash in post_entries:
+        if pre_map.get(fpath) != fhash and not vstore.is_recent_peer_write(root_id, repo_root, fpath):
+            is_new_sh = fpath not in pre_map
+            vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root, git_dirty_paths=git_dirty)
+            git_dirty, changed = None, True
+            _, sh_txt = read_target_file_snapshot(fpath)
+            sh_syn = summarize_polyglot_syntax(fpath, sh_txt)
+            post_violations.extend(validate_code_hygiene(fpath, sh_txt, is_new_file=is_new_sh, syntax_summary=sh_syn))
+    if touched_signal is not None:
+        touched_signal.append(changed)
     if post_violations:
         append_diagnostic_log("post_tool_gate", "Violações em escrita via shell: " + " | ".join(post_violations[:5]))
     return {}
 
 
-def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
+def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> dict[str, Any]:
     """Bloqueia NO_TOOL_CALL sem válvula de escape se houver violação, teste pendente ou revisão faltando."""
     if str(payload.get("terminationReason") or "") != "NO_TOOL_CALL":
         return {"decision": "allow"}
 
     conv_id = str(payload.get("conversationId") or "default")
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
-    vstore = VerificationStoreAdapter()
+    vstore = VerificationStoreAdapter(store=store or PresenceStoreAdapter())
     root_id, agent_role = vstore.resolve_tree_identity(conv_id)
     if is_readonly_agent_role(agent_role):
         return {"decision": "allow"}
@@ -220,7 +215,12 @@ def evaluate_stop_gate(payload: dict[str, Any]) -> dict[str, Any]:
         suggested = suggest_verification_command(stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py")
         return {
             "decision": "continue",
-            "reason": f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\nCódigo alterado aguarda suíte completa com exit 0 (ou verify_full_suite / suite-cli verify):\n  {suggested}",
+            "reason": (
+                f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\n"
+                "Execute verify_full_suite (MCP) ou bin/suite-cli verify para limpar este portão "
+                "(comandos diretos via run_command como pytest, npm test ou cargo test NÃO limpam dirty_code).\n"
+                f"Referência da stack: {suggested}"
+            ),
         }
 
     if requires_independent_reviews(touched, new_prod):

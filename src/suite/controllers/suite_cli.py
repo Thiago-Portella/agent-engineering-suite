@@ -84,6 +84,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mut.add_argument("--target-file", required=True)
     p_mut.add_argument("--test-command", required=True)
     p_mut.add_argument("--max-mutants", type=int, default=12)
+    p_mut.add_argument("--fast", action="store_true", help="Interrompe no primeiro mutante sobrevivente com corte rápido")
 
     p_tel = sub.add_parser("telemetry", help="Utilitários do arquiteto de telemetria MCP")
     tel_sub = p_tel.add_subparsers(dest="tel_cmd", required=True)
@@ -174,7 +175,10 @@ def main(argv: list[str] | None = None) -> int:
         _emit(get_tree_gate_status(workspace=args.workspace, conv_id=args.conv_id))
         return 0
     if args.cmd == "mutation-check":
-        return _emit_status(run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants), ok_key="success")
+        return _emit_status(
+            run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants, fast=args.fast),
+            ok_key="success",
+        )
     if args.cmd == "project":
         try:
             res = dispatch_project_cli(args)

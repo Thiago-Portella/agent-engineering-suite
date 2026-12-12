@@ -67,8 +67,9 @@ class VerificationStoreAdapter:
                 "root_session_id": root_id, "repo_root": "", "dirty_code": False,
                 "new_prod_files": [], "touched_files": [], "pre_cmd_snapshot": [],
                 "last_edit_ts": 0.0, "last_verified_ts": 0.0, "last_verified_cmd": "",
-                "last_verified_digest": "", "async_wait_ts": 0.0, "verdicts": vmap,
+                "last_verified_digest": "", "last_verified_mutants_survived": 0, "async_wait_ts": 0.0, "verdicts": vmap,
             }
+        has_mut_col = "last_verified_mutants_survived" in row.keys()
         return {
             "root_session_id": root_id, "repo_root": row["repo_root"], "dirty_code": bool(row["dirty_code"]),
             "new_prod_files": json.loads(row["new_prod_files_json"] or "[]"),
@@ -76,6 +77,7 @@ class VerificationStoreAdapter:
             "pre_cmd_snapshot": json.loads(row["pre_cmd_snapshot_json"] or "[]"),
             "last_edit_ts": float(row["last_edit_ts"] or 0.0), "last_verified_ts": float(row["last_verified_ts"] or 0.0),
             "last_verified_cmd": row["last_verified_cmd"], "last_verified_digest": row["last_verified_digest"],
+            "last_verified_mutants_survived": int(row["last_verified_mutants_survived"] or 0) if has_mut_col else 0,
             "async_wait_ts": float(row["async_wait_ts"] or 0.0), "verdicts": vmap,
         }
 
@@ -187,16 +189,16 @@ class VerificationStoreAdapter:
                 (root_id, json.dumps(entries, ensure_ascii=False)),
             )
 
-    def mark_tree_verified(self, conv_id: str, command: str, files_digest: str) -> None:
+    def mark_tree_verified(self, conv_id: str, command: str, files_digest: str, mutants_survived: int = 0) -> None:
         """Limpa dirty_code apenas após execução confirmada com exit 0 e assina o digest verificado."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         now = time.time()
         with self._immediate_tx() as conn:
             conn.execute(
-                "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
-                "VALUES (?, 0, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
-                "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest",
-                (root_id, now, command[:300], files_digest),
+                "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, last_verified_mutants_survived, async_wait_ts) "
+                "VALUES (?, 0, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
+                "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest, last_verified_mutants_survived = excluded.last_verified_mutants_survived",
+                (root_id, now, command[:300], files_digest, int(mutants_survived)),
             )
 
     def compute_candidate_entries_and_digest(

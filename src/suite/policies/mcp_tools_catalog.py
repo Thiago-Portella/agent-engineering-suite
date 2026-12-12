@@ -101,6 +101,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "target_file": {"type": "string"},
                 "test_command": {"type": "string"},
                 "max_mutants": {"type": "integer", "default": 12},
+                "fast": {"type": "boolean", "default": False},
             },
             "required": ["target_file", "test_command"],
         },
