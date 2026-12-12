@@ -101,11 +101,36 @@ def is_artifact_path(file_path: str, artifact_dir: str) -> bool:
     return is_canonical_subpath(canonicalize_fs_path(file_path), canonicalize_fs_path(artifact_dir))
 
 
+_NVGT_SKIP_DIRS = frozenset({".git", ".venv", "venv", ".tmp", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"})
+_NVGT_PRIORITY_DIRS = frozenset({"core", "src", "audio", "sim", "tests"})
+
+
+def _has_nvgt_source_files(roots: list[Path], max_dirs: int = 128) -> bool:
+    """Verifica rapidamente se há arquivos .nvgt no workspace respeitando teto de diretórios."""
+    visited = 0
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for _, dirnames, filenames in os.walk(root):
+            visited += 1
+            if any(name.lower().endswith(".nvgt") for name in filenames):
+                return True
+            if visited >= max_dirs:
+                return False
+            dirnames[:] = sorted(
+                (d for d in dirnames if d not in _NVGT_SKIP_DIRS),
+                key=lambda d: (0 if d.lower() in _NVGT_PRIORITY_DIRS else 1, d.lower()),
+            )
+    return False
+
+
 def detect_workspace_stack(workspace_paths: list[str], touched_files: list[str]) -> tuple[str, Path | None]:
     """Detecta a stack predominante e se há tools/dev.py na raiz."""
     roots = [Path(ws) for ws in workspace_paths if ws]
+    base_root = roots[0] if roots else None
     for fpath in touched_files:
-        p = Path(fpath).resolve(strict=False)
+        raw_p = Path(fpath)
+        p = (base_root / raw_p if (base_root is not None and not raw_p.is_absolute()) else raw_p).resolve(strict=False)
         for parent in [p.parent, *p.parents]:
             if (parent / "tools" / "dev.py").is_file():
                 return "python", parent / "tools" / "dev.py"
@@ -137,4 +162,9 @@ def detect_workspace_stack(workspace_paths: list[str], touched_files: list[str])
             return "dotnet", None
         if suf in {".ts", ".tsx", ".js", ".jsx"}:
             return "node", None
+        if suf == ".nvgt":
+            return "nvgt", None
+
+    if _has_nvgt_source_files(roots):
+        return "nvgt", None
     return "python", None

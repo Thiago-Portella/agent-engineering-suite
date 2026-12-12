@@ -12,7 +12,7 @@ from suite.policies.polyglot_ast_guard import validate_polyglot_guard
 from suite.policies.python_ast_guard import validate_python_ast_guard
 
 VALID_ROLES = frozenset({"entity", "value", "policy", "port", "adapter", "service", "controller"})
-CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".cpp", ".h"})
+CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".cpp", ".h", ".nvgt"})
 FORBIDDEN_MODULE_STEMS = frozenset({"utils", "util", "helpers", "helper", "common", "shared", "misc"})
 EXEMPT_PATH_PARTS = frozenset(
     {"tests", "test", "__tests__", "scratch", "tools", "node_modules", ".git", "__pycache__", "migrations"}
@@ -70,11 +70,20 @@ def validate_code_hygiene(
     is_new_file: bool = True,
     existing_content: str = "",
     syntax_summary: dict[str, Any] | None = None,
+    existing_syntax_summary: dict[str, Any] | None = None,
 ) -> list[str]:
     """Valida Gate U7 + AST Python + AST Poliglota sem realizar nenhum I/O."""
     violations: list[str] = []
     violations.extend(validate_python_ast_guard(file_path, content, existing_content=existing_content))
-    violations.extend(validate_polyglot_guard(file_path, content, syntax_summary=syntax_summary))
+    violations.extend(
+        validate_polyglot_guard(
+            file_path,
+            content,
+            syntax_summary=syntax_summary,
+            existing_content=existing_content,
+            existing_syntax_summary=existing_syntax_summary,
+        )
+    )
 
     if not is_production_code_file(file_path):
         return violations

@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.policies.polyglot_test_lock_policy import validate_polyglot_tests
 
 POLYGLOT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs"})
 PURE_ROLES = frozenset({"policy", "value"})
@@ -78,6 +79,8 @@ def validate_polyglot_guard(
     file_path: str,
     content: str,
     syntax_summary: dict[str, Any] | None = None,
+    existing_content: str = "",
+    existing_syntax_summary: dict[str, Any] | None = None,
 ) -> list[str]:
     """Valida regras anti-trapaça e pureza de Role em TS/JS, Rust, Go e C#."""
     stem, suffix, parts = extract_stem_and_suffix(file_path)
@@ -111,6 +114,16 @@ def validate_polyglot_guard(
                 violations.append(
                     f"Proibido pular/ignorar testes via '{found_skip.group(0).strip()}' em '{file_name}' (anti-reward-hacking)."
                 )
+        violations.extend(
+            validate_polyglot_tests(
+                file_path,
+                content,
+                fam,
+                existing_content=existing_content,
+                syntax_summary=syntax_summary,
+                existing_syntax_summary=existing_syntax_summary,
+            )
+        )
         return violations
 
     role = _declared_role(content)

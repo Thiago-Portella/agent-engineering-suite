@@ -18,8 +18,25 @@ COMPOUND_OR_FAKE_RE = re.compile(
 )
 
 
+NVGT_CMD_RE = re.compile(
+    r'^(?:"[^"]*[/\\]?nvgt(?:\.exe)?"|\'[^\']*[/\\]?nvgt(?:\.exe)?\'|(?:[^\s"\']*[/\\])?nvgt(?:\.exe)?)\s+(.+)$'
+)
+NVGT_SUITE_SCRIPT_RE = re.compile(
+    r'(?:^|[\s"\'/\\])(?:(?:run_all_tests|test_suite)\.nvgt|tests[/\\][^"\'\s]*\.nvgt)(?:["\'\s]|$)'
+)
+NVGT_HEADLESS_RE = re.compile(r"(?:^|\s)--headless(?:\s|$)")
+
+
 def _has_partial_filter(cmd_low: str) -> bool:
     return any(pat.search(cmd_low) for pat in PARTIAL_FILTER_PATTERNS)
+
+
+def _is_nvgt_headless_suite(cmd_low: str) -> bool:
+    match = NVGT_CMD_RE.match(cmd_low)
+    if not match:
+        return False
+    tail = match.group(1)
+    return bool(NVGT_HEADLESS_RE.search(tail) and NVGT_SUITE_SCRIPT_RE.search(tail))
 
 
 def is_full_verification_command(cmd_line: str) -> bool:
@@ -66,6 +83,10 @@ def is_full_verification_command(cmd_line: str) -> bool:
     if low.startswith("dotnet test"):
         return True
 
+    # NVGT: executável nvgt/nvgt.exe rodando suíte de teste com --headless
+    if _is_nvgt_headless_suite(low):
+        return True
+
     return False
 
 
@@ -79,5 +100,6 @@ def suggest_verification_command(stack_id: str, has_dev_py: bool = False, dev_py
         "rust": "cargo test",
         "go": "go test ./...",
         "dotnet": "dotnet test",
+        "nvgt": "nvgt tests/run_all_tests.nvgt --headless",
     }
     return mapping.get(stack_id.lower(), "python -m pytest")

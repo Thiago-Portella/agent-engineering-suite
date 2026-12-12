@@ -156,6 +156,11 @@ def execute_full_workspace_verification(
         argv, cmd_label = custom_argv, " ".join(custom_argv)
     elif dev_py is not None:
         argv, cmd_label = [py_exe, "-B", str(dev_py), "check"], f'"{py_exe}" "{dev_py}" check'
+    elif stack_id == "nvgt":
+        nvgt_suite = next((rel for rel in ("tests/run_all_tests.nvgt", "tests/test_suite.nvgt") if (ws_root / rel).is_file()), "")
+        if not nvgt_suite:
+            return {"ok": False, "command": "nvgt", "mutants_survived": 0, "error": "Projeto NVGT sem verify_cmd configurado nem tests/run_all_tests.nvgt encontrado; defina project_meta.verify_cmd."}
+        argv, cmd_label = ["nvgt", nvgt_suite, "--headless"], f"nvgt {nvgt_suite} --headless"
     elif stack_id in {"rust", "go", "dotnet", "node"}:
         argv, cmd_label = {
             "rust": (["cargo", "test"], "cargo test"),

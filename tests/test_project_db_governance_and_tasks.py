@@ -143,13 +143,16 @@ def test_sync_modules_python_and_intmud_detects_removed_files(tmp_path: Path) ->
     assert rows == [{"path": "src/pkg/rules.py", "role": "policy", "summary": "Regras puras", "status": "active"}]
 
     mud_ws = tmp_path / "mud_repo"
-    (mud_ws / "mud" / "aiye").mkdir(parents=True)
+    for sub in ("mud/aiye", "apps/api/src", "apps/api/tests"):
+        (mud_ws / sub).mkdir(parents=True)
     (mud_ws / "mud" / "aiye" / "combat.int").write_text("// Role: service\nclasse combat\n", encoding="utf-8")
     project_init(str(mud_ws), name="mud-repo", stack="intmud")
-    mud_sync = project_sync_modules(str(mud_ws))
-    assert mud_sync["synced"] == 1
-    mud_rows = project_query(str(mud_ws), sql="SELECT path, role FROM modules")["rows"]
-    assert mud_rows == [{"path": "mud/aiye/combat.int", "role": "service"}]
+    assert project_sync_modules(str(mud_ws))["synced"] == 0
+    (mud_ws / "apps" / "api" / "src" / "orders.ts").write_text("// Role: service\nexport const ok = 1;\n", encoding="utf-8")
+    (mud_ws / "apps" / "api" / "tests" / "orders.test.ts").write_text("test('x', () => expect(1).toBe(1));\n", encoding="utf-8")
+    project_init(str(mud_ws), source_roots=["apps/api/src"], test_roots=["apps/api/tests"])
+    assert project_sync_modules(str(mud_ws))["synced"] == 1
+    assert project_query(str(mud_ws), sql="SELECT path, role FROM modules")["rows"] == [{"path": "apps/api/src/orders.ts", "role": "service"}]
 
 
 def test_project_migrate_legacy_imports_retires_and_preserves_readme(tmp_path: Path) -> None:

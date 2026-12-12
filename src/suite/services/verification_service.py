@@ -47,8 +47,9 @@ def check_file_gates(file_path: str, content: str | None = None, is_new_file: bo
     effective_text = disk_text if content is None else content
     new_flag = (not exists) if is_new_file is None else is_new_file
     syntax_summary = summarize_polyglot_syntax(file_path, effective_text)
+    old_syn = summarize_polyglot_syntax(file_path, disk_text) if exists and disk_text else None
     violations = validate_code_hygiene(
-        file_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "", syntax_summary=syntax_summary
+        file_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "", syntax_summary=syntax_summary, existing_syntax_summary=old_syn
     )
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations}
 
@@ -111,12 +112,10 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
     is_new = not file_exists
     proposed_content = simulate_proposed_edit(existing_text, args)
     syntax_summary = summarize_polyglot_syntax(file_path, proposed_content)
+    old_syn = summarize_polyglot_syntax(file_path, existing_text) if file_exists and existing_text else None
     violations = validate_code_hygiene(
-        file_path,
-        proposed_content,
-        is_new_file=is_new,
-        existing_content=existing_text if file_exists else "",
-        syntax_summary=syntax_summary,
+        file_path, proposed_content, is_new_file=is_new, existing_content=existing_text if file_exists else "",
+        syntax_summary=syntax_summary, existing_syntax_summary=old_syn,
     )
     if violations:
         return {"decision": "deny", "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations)}

@@ -11,20 +11,19 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-from suite.policies.project_sql_policy import VALID_MODULE_ROLES
+from suite.adapters.module_scanner_adapter import scan_disk_modules
 
 _LOGGER = logging.getLogger(__name__)
-_SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache"})
-_ROLE_RE = re.compile(r"^\s*(?:#|//)\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
 _FLAT_SPEC_RE = re.compile(r"^([A-Za-z0-9_.-]+)-(proposal|behaviour|behavior|tech)\.md$", re.IGNORECASE)
 _DECISION_ID_RE = re.compile(r"\b(DEC-\d+[A-Za-z0-9_-]*)\b", re.IGNORECASE)
 _DECIDED_BULLET_RE = re.compile(r"^\s*[-*]\s*\*\*Decided(?:\s*\(([^)]+)\))?[:\s*]*\*\*\s*(.*)$", re.IGNORECASE)
 _ARCH_ROW_RE = re.compile(r"^\|\s*([^|]+?)\s*\|\s*`([^`]+)`\s*\|\s*`?([^|`]+?)`?\s*\|\s*([^|]+?)\s*\|$")
 _VISION_CANDIDATES = ("docs/VISAO_E_DESIGN.md", "docs/VISION.md", "PRD.md")
-_PROTECTED_PREFIXES = ("src/", "tools/", "tests/", "mud/", "bin/", "agents/", "skills/", "rules/", "assets/")
+_PROTECTED_PREFIXES = ("src/", "tools/", "tests/", "bin/", "agents/", "skills/", "rules/", "assets/")
 _PROTECTED_FILES = frozenset({"README.md", "LICENSE", "plugin.json", "hooks.json", "mcp_config.json"})
 _ALLOWED_RETIRE_PATHS = frozenset({"specs", "docs/ARCHITECTURE.md", ".agents/context", ".oac.json", *_VISION_CANDIDATES})
 _STATUS_MAP = {"accepted": "completed", "done": "completed", "completed": "completed", "active": "active", "in_progress": "active", "archived": "archived", "draft": "draft"}
+__all__ = ["collect_legacy_project_artifacts", "retire_legacy_paths", "scan_disk_modules"]
 
 
 def _read_text_safe(path: Path) -> str:
@@ -40,26 +39,6 @@ def _read_json_safe(path: Path) -> Any:
         return None
 def _is_safe_file(path: Path, root: Path) -> bool:
     return not path.is_symlink() and path.is_file() and path.resolve().is_relative_to(root)
-def _extract_role(lines: list[str]) -> str:
-    return next((m.group(1).lower() for ln in lines[:8] if (m := _ROLE_RE.match(ln)) and m.group(1).lower() in VALID_MODULE_ROLES), "service")
-def _iter_disk_files(root: Path) -> list[Path]:
-    found: dict[str, Path] = {}
-    if (root / "src").is_dir():
-        for folder in ("src", "tools"):
-            base = root / folder
-            for item in (base.rglob("*.py") if base.is_dir() else ()):
-                if not any(part in _SKIP_DIRS for part in item.relative_to(root).parts) and _is_safe_file(item, root):
-                    found[item.relative_to(root).as_posix()] = item
-    if (mud_dir := root / "mud").is_dir():
-        for pattern in ("aiye/*.int", "areas/aiye/*.int", "testes_aiye/*.int", "mud_telnet_teste.int", "test_suite.int", "test_cacador.int"):
-            for item in mud_dir.glob(pattern):
-                if _is_safe_file(item, root):
-                    found[item.relative_to(root).as_posix()] = item
-    return [found[key] for key in sorted(found)]
-def scan_disk_modules(workspace: str | Path) -> list[dict[str, Any]]:
-    """Varre módulos reais no disco em múltiplas stacks e devolve papel e contagem de linhas."""
-    root = Path(workspace).resolve()
-    return [] if not root.is_dir() else [{"path": p.relative_to(root).as_posix(), "role": _extract_role(lines), "line_count": len(lines)} for p in _iter_disk_files(root) if (lines := _read_text_safe(p).splitlines()) is not None]
 def _slugify(text: str, limit: int = 36) -> str:
     return re.sub(r"[^a-z0-9]+", "-", unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii").lower()).strip("-")[:limit] or "item"
 def _extract_title(text: str, fallback: str) -> str:

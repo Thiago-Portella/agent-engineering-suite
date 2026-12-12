@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.policies.polyglot_test_lock_policy import extract_polyglot_test_metrics
 
 SUFFIX_TO_TS_LANG = {
     ".ts": "typescript",
@@ -15,6 +16,14 @@ SUFFIX_TO_TS_LANG = {
     ".rs": "rust",
     ".go": "go",
     ".cs": "csharp",
+}
+TS_LANG_TO_FAMILY = {
+    "typescript": "js_ts",
+    "tsx": "js_ts",
+    "javascript": "js_ts",
+    "rust": "rust",
+    "go": "go",
+    "csharp": "csharp",
 }
 
 _TS_AVAILABLE: bool | None = None
@@ -88,6 +97,9 @@ def summarize_polyglot_syntax(file_path: str, content: str) -> dict[str, Any] | 
                 skipped_tests.append(txt[:40])
         stack.extend(node.children)
 
+    family = TS_LANG_TO_FAMILY.get(lang_name, "")
+    tests, tautologies = extract_polyglot_test_metrics(content, family) if family else ({}, [])
+
     return {
         "language": lang_name,
         "has_syntax_error": has_error,
@@ -95,4 +107,6 @@ def summarize_polyglot_syntax(file_path: str, content: str) -> dict[str, Any] | 
         "has_empty_catch": has_empty_catch,
         "imports": imports,
         "skipped_tests": skipped_tests,
+        "tests": tests,
+        "tautologies": tautologies,
     }

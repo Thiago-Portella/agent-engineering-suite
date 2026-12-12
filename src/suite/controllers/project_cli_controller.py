@@ -62,6 +62,13 @@ def _parse_str_list_arg(raw: str | None, *, flag: str) -> list[str] | None:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+def _parse_roots_arg(raw: str | None, *, flag: str) -> list[Any] | None:
+    text = "" if raw is None else str(raw).strip()
+    if not text:
+        return None
+    return parse_json_arg(text, flag=flag, expected_type=list) if text.startswith(("[", "@")) else [p.strip() for p in text.split(",") if p.strip()]
+
+
 def _parse_bool_flag(raw: str) -> bool:
     norm = raw.strip().lower()
     if norm in ("1", "true", "yes", "sim", "on"):
@@ -86,6 +93,8 @@ def register_project_subparser(subparsers: argparse._SubParsersAction) -> None:
     p_init.add_argument("--stack", default="")
     p_init.add_argument("--verify-cmd", default="")
     p_init.add_argument("--summary", default="")
+    p_init.add_argument("--source-roots", default=None)
+    p_init.add_argument("--test-roots", default=None)
     p_init.add_argument("--rebuild-from-sql", action="store_true")
 
     p_qry = psub.add_parser("query", help="Executa consulta SQL somente-leitura")
@@ -211,7 +220,9 @@ def dispatch_project_cli(args: argparse.Namespace) -> dict[str, Any]:
     payload: dict[str, Any] = {"workspace": getattr(args, "workspace", ".")}
 
     if action == "init":
-        payload.update(name=args.name, stack=args.stack, verify_cmd=args.verify_cmd, summary=args.summary, rebuild_from_sql=bool(args.rebuild_from_sql))
+        src_roots = _parse_roots_arg(getattr(args, "source_roots", None), flag="--source-roots")
+        tst_roots = _parse_roots_arg(getattr(args, "test_roots", None), flag="--test-roots")
+        payload.update(name=args.name, stack=args.stack, verify_cmd=args.verify_cmd, summary=args.summary, source_roots=src_roots, test_roots=tst_roots, rebuild_from_sql=bool(args.rebuild_from_sql))
     elif action == "query":
         payload.update(sql=args.sql, params=parse_json_arg(args.params_json, flag="--params-json", expected_type=list), limit=args.limit)
     elif action == "upsert-vision":
