@@ -4,6 +4,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
+from suite.adapters.gate_telemetry_adapter import read_gate_telemetry_summary
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.tmp_workspace_adapter import collect_tmp_entries
 from suite.adapters.workspace_session_adapter import (
@@ -154,6 +155,7 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
         "tmp_expired": tmp_expired_block,
         "presence_db": presence_db_block,
         "project_db": project_db_block,
+        "gate_telemetry": read_gate_telemetry_summary(workspace),
         "recommendations": recommendations,
     }
 

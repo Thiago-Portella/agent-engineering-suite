@@ -13,7 +13,7 @@ from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_SCHEMA_S
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
-_PROJECT_DB_USER_VERSION = 11
+_PROJECT_DB_USER_VERSION = 12
 _MTIME_EPSILON_SEC, _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 0.01, 5, 0.02
 _LOCK_STALE_SEC, _LOCK_TIMEOUT_SEC, _LOCK_POLL_SEC = 30.0, 5.0, 0.02
 _DbStatKey = tuple[str, int, int, int, int]

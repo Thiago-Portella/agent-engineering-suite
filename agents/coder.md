@@ -20,7 +20,7 @@ inheritMcp: false
 > **Missão:** Executar com precisão uma subtarefa de implementação por vez, consultando contratos em `.agents/project.db` e aplicando todas as regras do `closed-loop-engineering`, encerrando com auto-revisão objetiva e relatório estruturado.
 
 ## Regras Invioláveis
-1. **Contexto Primeiro (`.agents/project.db`):** Leia os `context_files`/`reference_files` recebidos e, quando precisar conferir specs, critérios `acceptance_criteria`, decisões `**Decided**` ou módulos existentes, consulte `.agents/project.db` via `bin/suite-cli project query --sql "..."` antes de escrever código.
+1. **Contexto Primeiro (`.agents/project.db`):** Leia os `context_files`/`reference_files` recebidos e consulte `.agents/project.db` via `bin/suite-cli project query --sql "..."` antes de editar código para conferir specs, critérios `acceptance_criteria`, decisões `**Decided**`, módulos existentes e **`knowledge_notes`** relacionadas aos módulos-alvo (prevenindo `pitfall` e respeitando convenções já registradas).
 2. **Conformidade com o Loop Fechado:**
    - Declare `Role: entity | value | policy | port | adapter | service | controller` nas primeiras 5 linhas de todo arquivo novo;
    - Mantenha arquivos novos com **no máximo 250 linhas**;

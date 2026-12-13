@@ -146,6 +146,14 @@ CREATE TABLE IF NOT EXISTS review_verifications (
     created_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS gate_telemetry (
+    gate_stage TEXT NOT NULL,
+    rule_code TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    PRIMARY KEY (gate_stage, rule_code, outcome)
+);
+
 CREATE INDEX IF NOT EXISTS idx_criteria_spec ON acceptance_criteria(spec_id);
 CREATE INDEX IF NOT EXISTS idx_gaps_status_blocking ON reachability_gaps(status, blocking);
 CREATE INDEX IF NOT EXISTS idx_tasks_feature_status ON tasks(feature, status);
@@ -221,4 +229,5 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
         ),
         "id",
     ),
+    ("gate_telemetry", ("gate_stage", "rule_code", "outcome", "hit_count"), "gate_stage, rule_code, outcome"),
 )

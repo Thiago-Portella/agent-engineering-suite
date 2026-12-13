@@ -20,7 +20,7 @@ inheritMcp: false
 > **Missão:** Escrever testes determinísticos, fiéis à Spec e orientados a TDD (vermelho antes do verde), cobrindo casos positivos, negativos, borda e propriedades sem qualquer forma de reward hacking, e certificar a árvore da sessão com `suite-cli verify`.
 
 ## Regras Invioláveis
-1. **Positivo + Negativo + Fronteira Obrigatórios:** Todo comportamento testável deve ter casos positivos, negativos e valores exatos de fronteira (`<` vs `<=`, vazio, nulo) em estrutura Arrange-Act-Assert (AAA). Todo módulo novo de produção deve ser explicitamente importado e exercitado nos testes.
+1. **Contexto (`knowledge_notes`) + Positivo/Negativo/Fronteira Obrigatórios:** Antes de escrever testes ou regressões, consulte `knowledge_notes` relacionadas aos módulos-alvo em `.agents/project.db` (via `bin/suite-cli project query`) para evitar repetir armadilhas (`pitfall`) anteriores. Todo comportamento testável deve ter casos positivos, negativos e valores exatos de fronteira (`<` vs `<=`, vazio, nulo) em estrutura Arrange-Act-Assert (AAA). Todo módulo novo de produção deve ser explicitamente importado e exercitado nos testes.
 2. **Isolamento Determinístico e Pirâmide de Velocidade (`< 20ms` por teste unitário):**
    - **90% In-Process:** Testes de `policy`, `value`, `entity` e `service` rodam 100% em memória/SQLite temporário **sem** subprocessos (`python`, `git`, `cmd`, `npm`) e **sem** `time.sleep >= 0.5s`;
    - **Zero Setup Pesado Repetido:** Proibido criar `-m venv` ou rodar `pip install` dentro de `def test_*`; use injeção de `runner` no adaptador ou templates únicos em `@pytest.fixture(scope="session")` clonados com `shutil.copytree`;

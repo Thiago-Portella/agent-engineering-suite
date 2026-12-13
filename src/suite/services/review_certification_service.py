@@ -3,6 +3,7 @@
 
 from typing import Any
 
+from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
 from suite.adapters.verification_state_adapter import (
     execute_full_workspace_verification,
     execute_mutation_trial,
@@ -17,6 +18,7 @@ from suite.policies.agent_gate_policy import (
     validate_review_verdict_submission,
 )
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.services.project_gate_service import validate_and_record_project_review
 
@@ -63,6 +65,11 @@ def group_disk_violations(candidate_files: list[str], new_prod_set: set[str], va
     return grouped[:18]
 
 
+def _record_certification_block(workspace: str, gate_stage: str, reason: str, outcome: str) -> None:
+    stage, rule_code, norm_outcome = classify_gate_block(gate_stage, reason, outcome=outcome)
+    record_gate_telemetry_hit(workspace, stage, rule_code, norm_outcome)
+
+
 def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
     """Executa suíte completa na raiz, checa cobertura de novos módulos, mutação em policy/value e grava recibo."""
     vstore = VerificationStoreAdapter()
@@ -82,6 +89,8 @@ def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> di
             digest,
             mutants_survived=int(res.get("mutants_survived", 0)),
         )
+    else:
+        _record_certification_block(workspace, "verify", str(res.get("error", "")), "failed")
     return {
         **res,
         "command": str(res.get("command") or ""),
@@ -111,13 +120,16 @@ def submit_review_verdict(
         claimed_reviewer_role=reviewer_role, verdict=verdict,
     )
     if spoof_err:
+        _record_certification_block(workspace, "review_verdict", spoof_err, "blocked")
         return {"ok": False, "error": spoof_err}
 
     norm_role = normalize_agent_role(reviewer_role)
     tstate = vstore.get_tree_state(root_id)
     for existing_role, rec in (tstate.get("verdicts") or {}).items():
         if existing_role != norm_role and rec.get("reviewer_conv_id") == conv_id:
-            return {"ok": False, "error": f"Anti-Spoofing: conversa '{conv_id}' já assinou como '{existing_role}'."}
+            dup_err = f"Anti-Spoofing: conversa '{conv_id}' já assinou como '{existing_role}'."
+            _record_certification_block(workspace, "review_verdict", dup_err, "blocked")
+            return {"ok": False, "error": dup_err}
 
     candidates = collect_candidate_code_files(tstate, [workspace])
     _, digest = vstore.compute_candidate_entries_and_digest(candidates)
@@ -127,9 +139,12 @@ def submit_review_verdict(
         verifications=verifications,
     )
     if not ok_proj:
+        _record_certification_block(workspace, "review_verdict", proj_msg, "blocked")
         return {"ok": False, "error": proj_msg, **proj_meta}
 
     res = vstore.record_signed_verdict(conv_id, reviewer_role, verdict, digest, summary)
+    if res.get("ok") and str(verdict or "").strip().upper() == "REJECTED":
+        _record_certification_block(workspace, "review_verdict", "verdict_rejected", "rejected")
     return {**res, **proj_meta} if (res.get("ok") and proj_meta) else res
 
 

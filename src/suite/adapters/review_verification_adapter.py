@@ -26,6 +26,7 @@ _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _V11_DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS spec_vision_links (spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE, vision_item_id TEXT NOT NULL REFERENCES vision_items(id) ON DELETE CASCADE, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (spec_id, vision_item_id));",
     "CREATE TABLE IF NOT EXISTS review_verifications (id INTEGER PRIMARY KEY AUTOINCREMENT, spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE, reviewer_conv_id TEXT NOT NULL, reviewer_role TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('criterion', 'vision', 'promise')), target_id TEXT NOT NULL, writer_ref TEXT NOT NULL, consumer_ref TEXT NOT NULL, test_ref TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('fulfilled_full', 'simplified_with_cut', 'not_met')), notes TEXT NOT NULL DEFAULT '', files_digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');",
+    "CREATE TABLE IF NOT EXISTS gate_telemetry (gate_stage TEXT NOT NULL, rule_code TEXT NOT NULL, outcome TEXT NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0), PRIMARY KEY (gate_stage, rule_code, outcome));",
     "CREATE INDEX IF NOT EXISTS idx_review_verifications_spec ON review_verifications(spec_id, reviewer_role);",
 )
 
