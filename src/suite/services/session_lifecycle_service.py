@@ -27,7 +27,7 @@ _EMPTY_FLAGS: dict[str, bool] = {
 MVI_STOP_GUARD_REASON = (
     "[SUITE STOP GATE — BANCO DE PROJETO AUSENTE (AVISO ÚNICO)]\n"
     "Este repositório Git ainda não possui `.agents/project.db`. "
-    "Inicialize `.agents/project.db` via `project_init` / `context-manager` antes de encerrar; na próxima tentativa o encerramento será liberado."
+    "Inicialize `.agents/project.db` via `project_init` / `context-setup` antes de encerrar; na próxima tentativa o encerramento será liberado."
 )
 
 

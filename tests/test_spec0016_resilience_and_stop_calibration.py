@@ -243,7 +243,7 @@ def test_c5_async_wait_disarmed_on_child_stop_and_subsequent_non_wait_tool(tmp_p
 
 def test_c6_legacy_context_hints_point_to_project_db() -> None:
     hint = format_session_start_hint("missing")
-    assert ".agents/project.db" in hint and "context-manager" in hint
+    assert ".agents/project.db" in hint and ("project_init" in hint or "context-setup" in hint) and "context-manager" not in hint
     assert ".agents/context/" not in hint
-    assert ".agents/project.db" in MVI_STOP_GUARD_REASON and "context-manager" in MVI_STOP_GUARD_REASON
+    assert ".agents/project.db" in MVI_STOP_GUARD_REASON and ("project_init" in MVI_STOP_GUARD_REASON or "context-setup" in MVI_STOP_GUARD_REASON) and "context-manager" not in MVI_STOP_GUARD_REASON
     assert ".agents/context/" not in MVI_STOP_GUARD_REASON

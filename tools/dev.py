@@ -14,8 +14,7 @@ if str(SRC_DIR) not in sys.path:
 from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.silent_subprocess_adapter import run_silent
-from suite.adapters.workspace_session_adapter import collect_mvi_workspace
-from suite.policies.context_mvi_policy import audit_plugin_catalog_sync, validate_mvi_context
+from suite.policies.context_mvi_policy import audit_plugin_catalog_sync
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.mutation_policy import audit_test_suite_rigor
 from suite.policies.python_ast_guard import validate_python_ast_guard
@@ -100,23 +99,13 @@ def check_forbidden_filenames(snapshot: dict[str, Any] | None = None) -> list[st
 def check_architecture_map(snapshot: dict[str, Any] | None = None) -> list[str]:
     actual = set((snapshot or _collect_repo_snapshot())["tracked"].keys())
     core = ProjectDbCoreAdapter()
-    if core.has_project_store(ROOT):
-        core.ensure_db(ROOT)
-        mapped = {str(row["path"]) for row in project_query(str(ROOT), sql="SELECT path FROM modules WHERE status = 'active'", limit=1000)["rows"]}
-        return [f"Ausente de .agents/project.sql (modules): {m}" for m in sorted(actual - mapped)] + [
-            f"Órfão em .agents/project.sql (modules): {o}" for o in sorted(mapped - actual)
-        ]
-    arch, tech = ROOT / "docs" / "ARCHITECTURE.md", ROOT / "specs" / "0001-tech.md"
-    if not arch.is_file() or not tech.is_file():
-        return ["Nenhum .agents/project.sql/.db encontrado (execute project_init ou project_migrate_legacy) e docs/ARCHITECTURE.md ou specs/0001-tech.md ausente."]
-    arch_text, tech_text = arch.read_text(encoding="utf-8"), tech.read_text(encoding="utf-8")
-    errors = ["docs/ARCHITECTURE.md sem seção textual acessível."] if "Descrição Textual da Arquitetura" not in arch_text else []
-    mapped_arch, mapped_tech = set(re.findall(r"`((?:src|tools)/[^`]+\.py)`", arch_text)), set(re.findall(r"\|\s*`((?:src|tools)/[^`]+\.py)`\s*\|", tech_text))
-    errors.extend(f"Ausente de docs/ARCHITECTURE.md: {m}" for m in sorted(actual - mapped_arch))
-    errors.extend(f"Órfão em docs/ARCHITECTURE.md: {o}" for o in sorted(mapped_arch - actual))
-    if mapped_arch != mapped_tech:
-        errors.append(f"Divergência entre specs/0001-tech.md e docs/ARCHITECTURE.md: {sorted(mapped_arch ^ mapped_tech)}")
-    return errors
+    if not core.has_project_store(ROOT):
+        return ["Nenhum .agents/project.sql/.db encontrado; execute project_init ou project_migrate_legacy."]
+    core.ensure_db(ROOT)
+    mapped = {str(row["path"]) for row in project_query(str(ROOT), sql="SELECT path FROM modules WHERE status = 'active'", limit=1000)["rows"]}
+    return [f"Ausente de .agents/project.sql (modules): {m}" for m in sorted(actual - mapped)] + [
+        f"Órfão em .agents/project.sql (modules): {o}" for o in sorted(mapped - actual)
+    ]
 
 
 def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
@@ -147,10 +136,6 @@ def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8")) if (ROOT / "plugin.json").is_file() else {}
     readme_txt = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
     errors.extend(audit_plugin_catalog_sync(agents, skills, rtext, orch_txt, manifest, readme_txt, tool_count=len(TOOLS_CATALOG))["violations"])
-    if (ROOT / ".agents" / "context" / "navigation.md").is_file():
-        mvi_present, mvi_files, existing_paths = collect_mvi_workspace(str(ROOT))
-        if mvi_present:
-            errors.extend(v["message"] for v in validate_mvi_context(mvi_files, existing_paths)["violations"])
     return errors
 
 

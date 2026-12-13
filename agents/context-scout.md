@@ -1,6 +1,6 @@
 ---
 name: context-scout
-description: "Explorador somente-leitura que consulta .agents/project.db via project_query, gera Pattern Matrix ou investiga código e causa raiz sem MVI/banco. Use quando: mapear decisões, módulos, padrões locais ou causa raiz antes de planejar/editar. NÃO use para: pesquisar docs de APIs externas (use external-scout), atualizar .agents/project.db (use context-manager) ou modificar código (use coder)."
+description: "Explorador somente-leitura que consulta .agents/project.db via project_query, gera Pattern Matrix ou investiga código e causa raiz sem MVI/banco. Use quando: mapear decisões, módulos, padrões locais ou causa raiz antes de planejar/editar. NÃO use para: pesquisar docs de APIs externas (use external-scout), atualizar .agents/project.db (use orchestrator via MCP project_* / context-setup) ou modificar código (use coder)."
 tools:
     - send_message
     - read_file

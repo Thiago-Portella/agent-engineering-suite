@@ -19,9 +19,11 @@ def test_scenario_1_real_hook_launcher_keeps_plugin_root_git_clean(tmp_path: Pat
     assert presence_store_adapter is not None
     assert presence_graph_adapter is not None
 
+    from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+
     pdata = tmp_path / "ext_pdata"
     ws = fast_git_repo
-    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
+    ProjectDbCoreAdapter.ensure_db(ws)
 
     launcher = ROOT_DIR / ("bin/run-hook.cmd" if os.name == "nt" else "bin/run-hook")
     env = dict(os.environ)
@@ -83,8 +85,10 @@ def test_populated_venv_launcher_selects_venv_only_when_sha256_matches(tmp_path:
 def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
     tmp_path: Path, monkeypatch
 ) -> None:
+    from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+
     ws = tmp_path / "ws_peer"
-    (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
+    ProjectDbCoreAdapter.ensure_db(ws)
 
     # Chat A inicia e edita order_policy.py
     assert dispatch_hook_event("session-start", {"conversationId": "chat-A", "workspacePaths": [str(ws)], "lastUserInput": "Order"}) == {}
@@ -146,6 +150,7 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
         {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},
     )
     from suite.controllers.mcp_server import dispatch_mcp_tool
+    assert dispatch_mcp_tool("project_sync_modules", {"workspace": str(ws)})["ok"] is True
     # PostToolUse de pytest solto mantém dirty_code=True; somente verify_full_suite limpa
     assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "chat-A"})["dirty_code"] is True
     monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)

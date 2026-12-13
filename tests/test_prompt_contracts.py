@@ -18,7 +18,7 @@ def test_prompt_budget_across_all_agents_skills_and_rules() -> None:
     agent_files = sorted((ROOT / "agents").glob("*.md"))
     skill_files = sorted((ROOT / "skills").glob("*/SKILL.md"))
 
-    assert len(agent_files) == 11
+    assert len(agent_files) == 10
     assert len(skill_files) == 15
 
     for path in agent_files:
@@ -44,7 +44,7 @@ def test_no_ghost_research_subagent_references_in_prompts() -> None:
         ROOT / "rules" / "AGENTS.md",
         *sorted((ROOT / "skills").glob("*/SKILL.md")),
     ]
-    assert len(checked_paths) == 27
+    assert len(checked_paths) == 26
     offenders = [p.relative_to(ROOT).as_posix() for p in checked_paths if "`research`" in p.read_text(encoding="utf-8")]
     assert offenders == [], f"Referência ao subagente fantasma `research` encontrada em: {offenders}"
 
@@ -71,7 +71,8 @@ def test_orchestrator_behavioral_contract() -> None:
     assert ("update" in body_lower or "tmp clean" in body_lower) and ("coder" in body and "test-engineer" in body)
     assert "tmp clean" in body
     assert "`research`" not in body
-    assert ("context-manager" in body and "silencios" in body_lower) or ("mvi" in body_lower and "automátic" in body_lower)
+    assert "context-manager" not in body
+    assert "project_init" in body and ("context-setup" in body or "silencios" in body_lower)
     assert "git push" in body_lower and ("pergunte" in body_lower or "confirma" in body_lower or "aprova" in body_lower)
     assert "workspace_doctor" in body or "tasks_ready" in body
     assert ".tmp/sessions/" in body and "hook" in body_lower
@@ -122,15 +123,14 @@ def test_doc_writer_behavioral_contract() -> None:
 
 
 def test_context_manager_and_setup_skill_contract() -> None:
-    agent_txt = _read("agents/context-manager.md")
+    assert not (ROOT / "agents" / "context-manager.md").exists()
     skill_txt = _read("skills/context-setup/SKILL.md")
-    for name, content in (("context-manager.md", agent_txt), ("context-setup/SKILL.md", skill_txt)):
-        for token in ("init", "harvest", "compress", "decisions-log.md", "living-notes.md", "200"):
-            assert token in content, f"{name} deve conter '{token}'"
-        assert "< 200" in content or "200` linhas" in content or "200 linhas" in content
-    assert len(agent_txt.splitlines()) <= 80
-    for token in ("project-intelligence.md", "Codebase References", "<!-- Context:"):
-        assert token in agent_txt, f"context-manager.md deve conter '{token}'"
+    assert len(skill_txt.splitlines()) <= 120
+    for token in ("init", "harvest", "compress", "project_init", "project_upsert_note", "project_record_decision", "project_sync_modules", "project_migrate_legacy", ".agents/project.db"):
+        assert token in skill_txt, f"context-setup/SKILL.md deve conter '{token}'"
+    assert "< 200" in skill_txt or "200` linhas" in skill_txt or "200 linhas" in skill_txt
+    for forbidden in ("context-manager", "decisions-log.md", "living-notes.md", "project-intelligence.md", "<!-- Context:"):
+        assert forbidden not in skill_txt, f"context-setup/SKILL.md não deve conter legado '{forbidden}'"
 
 
 def test_external_scout_and_research_skill_contract() -> None:
@@ -182,7 +182,7 @@ def test_repository_markdown_links_are_all_valid() -> None:
 
 def test_oac_v2_prompt_patterns_subagent_boundaries_and_templates() -> None:
     subagents = [p for p in sorted((ROOT / "agents").glob("*.md")) if "subagent: true" in p.read_text(encoding="utf-8")]
-    assert len(subagents) == 10
+    assert len(subagents) == 9
     for path in subagents:
         frontmatter = path.read_text(encoding="utf-8").split("---", 2)[1]
         desc_lines = [ln for ln in frontmatter.splitlines() if ln.strip().startswith("description:")]

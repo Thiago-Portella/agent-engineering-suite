@@ -236,7 +236,8 @@ def test_integration_mvi_stop_guard_prompts_once_then_allows_without_loop(fast_g
     stop_pl = {"conversationId": "mvi-guard-01", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
     first_stop = dispatch_hook_event("stop", stop_pl)
     assert first_stop["decision"] == "continue"
-    assert ".agents/context/" in str(first_stop.get("reason", "")) or "context-manager" in str(first_stop.get("reason", ""))
+    reason = str(first_stop.get("reason", ""))
+    assert ".agents/project.db" in reason and ("project_init" in reason or "context-setup" in reason) and "context-manager" not in reason
     second_stop = dispatch_hook_event("stop", stop_pl)
     assert second_stop["decision"] == "allow"
     assert "smart-commit-worktrees" in str(second_stop.get("systemMessage", ""))

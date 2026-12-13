@@ -1,5 +1,5 @@
 # Role: adapter
-"""Adaptador de I/O seguro para contexto MVI, session bundles (.tmp/sessions/) e saúde SQLite."""
+"""Adaptador de I/O seguro para detecção SQLite-first, session bundles (.tmp/sessions/) e saúde SQLite."""
 
 import json
 import os
@@ -11,10 +11,6 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import presence_db_path
 from suite.policies.session_bundle_policy import validate_session_id
-
-IGNORED_WALK_DIRS = frozenset(
-    {".git", ".tmp", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache"}
-)
 
 
 def _assert_safe_within(path: Path, boundary: Path, label: str) -> Path:
@@ -76,50 +72,6 @@ def has_mvi_context_dir(workspace: str) -> bool:
         return True
     oac_file = ws_root / ".oac.json"
     return not oac_file.is_symlink() and oac_file.is_file()
-
-
-def collect_mvi_workspace(workspace: str) -> tuple[bool, dict[str, str], set[str]]:
-    """Coleta arquivos .md em .agents/context/ e todos os caminhos POSIX existentes do workspace."""
-    ws_root = Path(workspace).resolve()
-    agents_dir = ws_root / ".agents"
-    ctx_dir = agents_dir / "context"
-    if (
-        not ws_root.is_dir()
-        or agents_dir.is_symlink()
-        or ctx_dir.is_symlink()
-        or not ctx_dir.is_dir()
-        or not _is_within_boundary(ctx_dir, ws_root)
-    ):
-        return False, {}, set()
-
-    context_files: dict[str, str] = {}
-    for root, dirs, files in os.walk(ctx_dir, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = sorted(d for d in dirs if _is_within_boundary(root_path / d, ctx_dir))
-        for fname in sorted(files):
-            if not fname.lower().endswith(".md"):
-                continue
-            fpath = root_path / fname
-            if not _is_within_boundary(fpath, ctx_dir):
-                continue
-            rel = fpath.relative_to(ws_root).as_posix()
-            context_files[rel] = fpath.read_text(encoding="utf-8", errors="replace")
-
-    existing_paths: set[str] = set()
-    for root, dirs, files in os.walk(ws_root, followlinks=False):
-        root_path = Path(root)
-        dirs[:] = sorted(
-            d for d in dirs if d not in IGNORED_WALK_DIRS and _is_within_boundary(root_path / d, ws_root)
-        )
-        for dname in dirs:
-            existing_paths.add((root_path / dname).relative_to(ws_root).as_posix())
-        for fname in sorted(files):
-            fpath = root_path / fname
-            if not _is_within_boundary(fpath, ws_root):
-                continue
-            existing_paths.add(fpath.relative_to(ws_root).as_posix())
-
-    return True, context_files, existing_paths
 
 
 def read_session_manifest(workspace: str, session_id: str) -> dict[str, Any]:

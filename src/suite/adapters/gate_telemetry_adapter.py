@@ -11,6 +11,7 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.policies.efficacy_telemetry_policy import summarize_efficacy_telemetry
 from suite.policies.gate_telemetry_policy import summarize_gate_telemetry
 from suite.policies.memory_notes_policy import _note_sort_key, normalize_path_globs
 
@@ -176,3 +177,34 @@ def read_gate_telemetry_summary(workspace: str | Path, top_limit: int = 8) -> di
         _LOGGER.debug("Falha defensiva ao ler gate_telemetry em '%s': %s", workspace, exc)
         return summarize_gate_telemetry([], top_limit=top_limit)
     return summarize_gate_telemetry(rows, top_limit=top_limit)
+
+
+def read_efficacy_telemetry_summary(workspace: str | Path) -> dict[str, Any]:
+    """Lê review_audits, reachability_gaps e gate_telemetry em 1 conexão RO e sumariza eficácia."""
+    if not _has_existing_store(workspace):
+        return summarize_efficacy_telemetry([], [], [])
+    try:
+        with closing(ProjectDbCoreAdapter.connect_ro(workspace)) as conn:
+            review_rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, spec_id, reviewer_role, verdict, created_at FROM review_audits;"
+                ).fetchall()
+            ]
+            gap_rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT id, blocking, status FROM reachability_gaps;"
+                ).fetchall()
+            ]
+            gate_rows = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT gate_stage, rule_code, outcome, hit_count FROM gate_telemetry;"
+                ).fetchall()
+            ]
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        _LOGGER.debug("Falha defensiva ao ler efficacy_telemetry em '%s': %s", workspace, exc)
+        append_diagnostic_log("gate_telemetry", f"Falha ao ler efficacy_telemetry em '{workspace}': {exc}")
+        return summarize_efficacy_telemetry([], [], [])
+    return summarize_efficacy_telemetry(review_rows, gap_rows, gate_rows)

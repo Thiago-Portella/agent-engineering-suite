@@ -1,5 +1,5 @@
 # Role: adapter
-"""Testes de sincronia entre manual, catálogo de 11 agents / 15 skills e tools/dev.py."""
+"""Testes de sincronia entre manual, catálogo de 10 agents / 15 skills e tools/dev.py."""
 
 import json
 import os
@@ -14,7 +14,6 @@ EXPECTED_AGENTS = {
     "test-engineer",
     "doc-writer",
     "context-scout",
-    "context-manager",
     "external-scout",
     "task-manager",
     "security-reviewer",
@@ -106,8 +105,8 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         if ag_path.stem == "orchestrator":
             assert "swarm" not in declared_tools
             assert "invoke_subagent" in declared_tools and "run_workflow" in declared_tools
-    assert len(subagents_checked) == 10
-    assert "doc-writer" in subagents_checked
+    assert len(subagents_checked) == 9
+    assert "doc-writer" in subagents_checked and "context-manager" not in subagents_checked
 
     # Zero caminhos locais fixos ou prefixos legados oac- nos nomes
     for md_file in [*(ROOT / "agents").glob("*.md"), *(ROOT / "skills").rglob("*.md"), ROOT / "rules" / "AGENTS.md"]:
@@ -163,13 +162,13 @@ def test_update_plugin_skill_contract() -> None:
     manifest_txt = (ROOT / "plugin.json").read_text(encoding="utf-8")
     rules_txt = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert "15 Skills" in readme_txt and "15 skills" in readme_txt
-    assert "11 Agents" in readme_txt and "11 agentes" in readme_txt
+    assert "10 Agents" in readme_txt and "10 agentes" in readme_txt
     assert "29 Ferramentas" in readme_txt
     assert "`update-plugin`" in readme_txt
     assert "`smart-commit-worktrees`" in readme_txt
     assert "`doc-writer`" in readme_txt
     assert "`parallel-execution`" in readme_txt
-    assert "15 skills" in manifest_txt and "11 agentes" in manifest_txt
+    assert "15 skills" in manifest_txt and "10 agentes" in manifest_txt
     assert "29 ferramentas" in manifest_txt
     assert any("/update-plugin" in p for p in json.loads(manifest_txt)["suggestedPrompts"])
     assert "update-plugin" in rules_txt

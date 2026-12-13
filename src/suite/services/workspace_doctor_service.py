@@ -4,12 +4,14 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from suite.adapters.gate_telemetry_adapter import read_gate_telemetry_summary
+from suite.adapters.gate_telemetry_adapter import (
+    read_efficacy_telemetry_summary,
+    read_gate_telemetry_summary,
+)
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.tmp_workspace_adapter import collect_tmp_entries
 from suite.adapters.workspace_session_adapter import (
     check_presence_db_integrity,
-    collect_mvi_workspace,
     collect_session_entries,
     has_mvi_context_dir,
     has_project_db_store,
@@ -17,7 +19,7 @@ from suite.adapters.workspace_session_adapter import (
     read_session_manifest,
     write_session_manifest,
 )
-from suite.policies.context_mvi_policy import format_session_start_hint, validate_mvi_context
+from suite.policies.context_mvi_policy import format_session_start_hint
 from suite.policies.session_bundle_policy import (
     apply_session_update,
     build_session_manifest,
@@ -72,16 +74,11 @@ def _evaluate_project_db(workspace: str) -> tuple[dict[str, Any], list[str]]:
 
 
 def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
-    """Executa diagnóstico unificado do workspace: mvi, venv, tmp_expired, presence_db e project_db."""
+    """Executa diagnóstico unificado do workspace: project_db, telemetrias, venv, tmp_expired e presence_db."""
     project_db_block, recommendations = _evaluate_project_db(workspace)
-    mvi_present, mvi_files, existing_paths = collect_mvi_workspace(workspace)
-    if mvi_present:
-        mvi_eval = validate_mvi_context(mvi_files, existing_paths, max_lines=200)
-        mvi_status = "ok" if mvi_eval["ok"] else "invalid"
-        mvi_block: dict[str, Any] = {"present": True, "status": mvi_status, **mvi_eval}
-    elif project_db_block["present"]:
+    if project_db_block["present"]:
         # Corte limpo SQLite-first aposenta .agents/context/ sem gerar warning falso-positivo.
-        mvi_block = {
+        mvi_block: dict[str, Any] = {
             "present": True,
             "status": "sqlite_first",
             "ok": True,
@@ -89,6 +86,16 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
             "violations": [],
             "checked_files": [],
         }
+    elif has_mvi_context_dir(workspace):
+        mvi_block = {
+            "present": True,
+            "status": "legacy_unmigrated",
+            "ok": True,
+            "file_count": 0,
+            "violations": [],
+            "checked_files": [],
+        }
+        recommendations.append("Contexto legado detectado sem .agents/project.db; migre via project_migrate_legacy.")
     else:
         mvi_block = {
             "present": False,
@@ -138,10 +145,9 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
     has_error = (
         not presence_db_block["ok"]
         or not venv_block["ok"]
-        or mvi_block["status"] == "invalid"
         or (project_db_block["present"] and not project_db_block["ok"])
     )
-    has_warning = mvi_block["status"] == "missing" or tmp_expired_block["expired_count"] > 0
+    has_warning = mvi_block["status"] in {"missing", "legacy_unmigrated"} or tmp_expired_block["expired_count"] > 0
     severity = "error" if has_error else ("warning" if has_warning else "healthy")
     overall_ok = not has_error
 
@@ -156,6 +162,7 @@ def workspace_doctor(workspace: str = ".") -> dict[str, Any]:
         "presence_db": presence_db_block,
         "project_db": project_db_block,
         "gate_telemetry": read_gate_telemetry_summary(workspace),
+        "efficacy_telemetry": read_efficacy_telemetry_summary(workspace),
         "recommendations": recommendations,
     }
 
@@ -214,7 +221,7 @@ def session_bundle(
 
 
 def build_session_start_workspace_hint(workspace_paths: list[str]) -> str:
-    """Retorna hint de 1 linha se o primeiro workspace válido tiver MVI ausente/inválido ou DB corrompido."""
+    """Retorna hint de 1 linha se o primeiro workspace válido tiver project.db ausente/legado ou DB corrompido."""
     for raw_ws in workspace_paths:
         cleaned = str(raw_ws).strip()
         if not cleaned or not is_existing_workspace_dir(cleaned):
@@ -222,16 +229,10 @@ def build_session_start_workspace_hint(workspace_paths: list[str]) -> str:
         if has_project_db_store(cleaned):
             # Corte limpo SQLite-first (.agents/project.db|.sql) dispensa .agents/context/.
             mvi_status = "ok"
-        elif not has_mvi_context_dir(cleaned):
-            mvi_status = "missing"
+        elif has_mvi_context_dir(cleaned):
+            mvi_status = "legacy_unmigrated"
         else:
-            mvi_present, mvi_files, existing_paths = collect_mvi_workspace(cleaned)
-            if mvi_present:
-                mvi_eval = validate_mvi_context(mvi_files, existing_paths, max_lines=200)
-                mvi_status = "ok" if mvi_eval["ok"] else "invalid"
-            else:
-                # .oac.json presente sem diretório .agents/context/ preserva compatibilidade legada.
-                mvi_status = "ok"
+            mvi_status = "missing"
         presence_db = check_presence_db_integrity()
         return format_session_start_hint(
             mvi_status=mvi_status,

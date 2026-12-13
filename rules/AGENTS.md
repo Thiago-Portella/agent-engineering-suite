@@ -31,7 +31,7 @@ Diretrizes ativas sempre que o plugin `agent-engineering-suite` estiver habilita
 | Necessidade | Subagente / Skill | Quando Acionar |
 | :--- | :--- | :--- |
 | **Descoberta SQLite & exploração sem MVI** | `context-scout` (`context-discovery`) | Consulta `project_query` em `.agents/project.db`, Pattern Matrix e exploração read-only focada sem MVI/banco |
-| **Curadoria do Banco de Projeto** | `context-manager` (`context-setup`) | `project_init`, `project_record_decision`, `project_upsert_note`, `project_sync_modules`, `project_migrate_legacy` (e `init`/`harvest`/`compress`) |
+| **Curadoria do Banco de Projeto** | `orchestrator` via MCP `project_*` (`context-setup`) | `project_init`, `project_record_decision`, `project_upsert_note`, `project_sync_modules`, `project_migrate_legacy` (e `init`/`harvest`/`compress`) |
 | **Docs de APIs externas** | `external-scout` (`external-research`) | Antes de codar contra libs externas (Context7 MCP opcional → `search_web`, cache 7 dias em `.tmp/external-context/`) |
 | **Quebra em subtarefas e fila DAG** | `task-manager` (`task-breakdown`) | Entregas `>= 4` arquivos com DAG SQLite-first (`tasks`/`task_dependencies` em `.agents/project.db`), Lotes de Confiança (`2 → 1 → 1 → 3 → 4 → 9`) e `tasks ready`/`tasks complete` |
 | **Ondas paralelas** | Skill `parallel-execution` | Lotes `tasks ready` (via `task-manager` ou MCP) com arquivos disjuntos, múltiplos `coder`s simultâneos e barreira por onda |

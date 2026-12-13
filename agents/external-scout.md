@@ -1,6 +1,6 @@
 ---
 name: external-scout
-description: "Pesquisador de documentação oficial versionada via Context7 (opcional) ou search_web com cache de 7 dias em .tmp/external-context/. Use quando: consultar APIs, changelogs ou SDKs externos ausentes do contexto local. NÃO use para: explorar código interno do repositório (use context-scout), editar código (use coder) ou gerenciar .agents/context/ (use context-manager)."
+description: "Pesquisador de documentação oficial versionada via Context7 (opcional) ou search_web com cache de 7 dias em .tmp/external-context/. Use quando: consultar APIs, changelogs ou SDKs externos ausentes do contexto local. NÃO use para: explorar código interno do repositório (use context-scout), editar código (use coder) ou curar .agents/project.db (use orchestrator via MCP project_* / context-setup)."
 tools:
     - send_message
     - read_file

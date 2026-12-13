@@ -1,6 +1,6 @@
 ---
 name: doc-writer
-description: "Especialista em documentação pública (README.md e guias acessíveis) com links Markdown válidos sincronizados com o disco e .agents/project.db. Use quando: atualizar README.md, comandos públicos ou guias após mudanças de módulo/contrato. NÃO use para: editar código de produção (use coder), escrever testes (use test-engineer) ou curar .agents/project.db (use context-manager)."
+description: "Especialista em documentação pública (README.md e guias acessíveis) com links Markdown válidos sincronizados com o disco e .agents/project.db. Use quando: atualizar README.md, comandos públicos ou guias após mudanças de módulo/contrato. NÃO use para: editar código de produção (use coder), escrever testes (use test-engineer) ou curar .agents/project.db (use orchestrator via MCP project_* / context-setup)."
 tools:
     - send_message
     - read_file

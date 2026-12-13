@@ -54,11 +54,12 @@ def test_agent_gate_impact_escalation_property(prod_count: int, has_new_prod: bo
 
 
 def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tmp_path: Path, monkeypatch) -> None:
+    from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
     from suite.controllers.mcp_server import dispatch_mcp_tool
     from suite.services.lifecycle_service import dispatch_hook_event
 
     ws = tmp_path / "py_proj"
-    (ws / "src").mkdir(parents=True); (ws / "tests").mkdir(parents=True); (ws / ".agents" / "context").mkdir(parents=True, exist_ok=True)
+    (ws / "src").mkdir(parents=True); (ws / "tests").mkdir(parents=True); ProjectDbCoreAdapter.ensure_db(ws)
     (ws / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
     mod, code = ws / "src" / "tax_policy.py", "# Role: policy\ndef calc_tax(v: int) -> int:\n    return v * 2\n"
     (ws / "tests" / "test_tax_policy.py").write_text("import pytest\nfrom src.tax_policy import calc_tax\ndef test_calc_tax() -> None:\n    assert calc_tax(3) == 6\n", encoding="utf-8")
