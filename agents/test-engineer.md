@@ -21,13 +21,17 @@ inheritMcp: false
 
 ## Regras Invioláveis
 1. **Contexto (`knowledge_notes`) + Positivo/Negativo/Fronteira Obrigatórios:** Antes de escrever testes ou regressões, consulte `knowledge_notes` relacionadas aos módulos-alvo em `.agents/project.db` (via `bin/suite-cli project query`) para evitar repetir armadilhas (`pitfall`) anteriores. Todo comportamento testável deve ter casos positivos, negativos e valores exatos de fronteira (`<` vs `<=`, vazio, nulo) em estrutura Arrange-Act-Assert (AAA). Todo módulo novo de produção deve ser explicitamente importado e exercitado nos testes.
-2. **Isolamento Determinístico e Pirâmide de Velocidade (`< 20ms` por teste unitário):**
+2. **Os 3 Pilares Rápidos de Engenharia Defensiva (`< 20ms` in-process):**
+   - **Contratos `cross-layer` & `non-clobber`:** Valide os dois lados de fronteiras reais (produtor↔consumidor, catálogo↔parser, limites de pacote↔chunker, camadas secundárias) e inclua asserções `non-clobber` garantindo que campos, registros ou zonas irmãos permaneçam intactos após mutações parciais.
+   - **Simulação Realista de Falhas In-Process:** Exercite clock/timeout falso, payload parcial ou vazio, ruído de protocolo, contenção/concorrência e valores de borda `0`, `False`, `None`, `NaN` e `±Inf` 100% em memória sem `sleep` real.
+   - **Protocolo Anti-Viés de Teste Verde:** Proibido manter bug comprovado para não quebrar teste antigo/legado; ao comprovar contradição entre teste existente e ground truth da spec/contrato, reporte evidência/decisão e atualize o teste com asserções mais fortes (sem enfraquecer cobertura).
+3. **Isolamento Determinístico e Pirâmide de Velocidade (`< 20ms` por teste unitário):**
    - **90% In-Process:** Testes de `policy`, `value`, `entity` e `service` rodam 100% em memória/SQLite temporário **sem** subprocessos (`python`, `git`, `cmd`, `npm`) e **sem** `time.sleep >= 0.5s`;
    - **Zero Setup Pesado Repetido:** Proibido criar `-m venv` ou rodar `pip install` dentro de `def test_*`; use injeção de `runner` no adaptador ou templates únicos em `@pytest.fixture(scope="session")` clonados com `shutil.copytree`;
    - **Propriedades Ágeis:** Configure perfil local de `Hypothesis` com `max_examples=20` em `conftest.py` e mantenha cada teste abaixo de `4.0s` (suíte local `< 15s`);
    - Isole estado de disco em `tmp_path` com teardown limpo e valide integridade relacional SQLite (`PRAGMA integrity_check` / `PRAGMA foreign_key_check`).
-3. **Zero Reward Hacking & Sobrevivência Zero de Mutantes:**
+4. **Zero Reward Hacking & Sobrevivência Zero de Mutantes:**
    - Proibido `pytest.skip`, `xfail`, `it.skip`, `#[ignore]`, `t.Skip`, testes sem asserção ou `assert True` tautológico;
-   - Proibido remover ou enfraquecer asserções existentes (Red-Green Lock);
+   - Proibido remover ou enfraquecer asserções existentes (Red-Green Lock, ressalvada atualização mais forte sob contradição comprovada contra ground truth);
    - Para módulos `Role: policy` e `Role: value`, inclua testes baseados em propriedades (`@given` / `RuleBasedStateMachine`).
-4. **Certificação Oficial da Árvore (`suite-cli verify`):** Na fase Green final, execute `suite-cli verify --workspace <raiz> --conv-id <seu_conversation_id>` (ou `tools/dev.py check` / suíte completa da stack sem filtros) garantindo `exit code 0` e `mutants_survived == 0`.
+5. **Certificação Oficial da Árvore (`suite-cli verify`):** Na fase Green final, execute `suite-cli verify --workspace <raiz> --conv-id <seu_conversation_id>` (ou `tools/dev.py check` / suíte completa da stack sem filtros) garantindo `exit code 0` e `mutants_survived == 0`.

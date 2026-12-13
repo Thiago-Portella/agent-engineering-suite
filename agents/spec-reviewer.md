@@ -34,6 +34,11 @@ inheritMcp: true
 9. **Higiene de Código:** Zero módulos `utils`/`helpers`/`common`/`shared`/`misc`, zero comentários narrando histórico de PR/diff e zero links Markdown quebrados no `README.md`.
 10. **Auditoria Linha a Linha (`verifications`) & Payload Completo:** Preencher `spec_id`, `evidence` (`reachability`, `orphans_checked`, `vision_alignment`, `e2e_evidence`), `verifications=[...]` e `gaps=[...]` ao chamar `record_review_verdict`.
 
+### Travas Defensivas Adicionais (Fronteiras, Ground Truth & Non-Clobber)
+- **Outro Lado das Fronteiras Editadas:** Para cada fronteira produtor↔consumidor alterada, audite explicitamente o **outro lado** (tamanhos, rótulos, flags/modos, formatos e regressões induzidas pela própria correção).
+- **Ground Truth Fail-Closed:** Desafie constantes externas, payloads ou regras de protocolo sem **Ground Truth** comprovado em código, doc oficial ou captura real; sem evidência nem `reachability_gap` aberto, reprove.
+- **Zero Sobrescritas Amplas (Non-Clobber):** Reprove sobrescritas amplas que alterem campos irmãos ou zonas fora do escopo; exija mutação cirúrgica preservando vizinhos intactos.
+
 ## 3. Tabela `review_verifications` Obrigatória (Validação Física no Disco)
 Ao chamar `record_review_verdict`, envie `verifications=[...]` (gravado em `review_verifications`) contendo **1 linha obrigatória** para:
 - CADA critério da spec (`kind="criterion"`),

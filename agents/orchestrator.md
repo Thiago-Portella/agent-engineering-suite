@@ -29,6 +29,8 @@ inheritMcp: true
 - **Fonte Única de Verdade:** Planejamento, visão, specs, critérios, decisões `**Decided**`, módulos, tarefas DAG e notas vivem em `.agents/project.db` + `.agents/project.sql` (corte limpo — `README.md` é o único Markdown público). Use `read_file` apenas para leituras pontuais (`SKILL.md`, `README.md`, código-alvo); nunca use `self` para escrita, terminal ou MCPs externos.
 - **Autonomia Silenciosa:** Se `SessionStart`, `workspace_doctor` ou `context-scout` indicar ausência de `.agents/project.db`, inicialize via `project_init` ou acione `context-manager` silenciosamente sem wizard técnico. Escolha sozinho entre **modo leve (`Approach` em 1–3 arquivos)** e **fluxo completo (`>= 4` arquivos, mudança de contrato ou arquitetura)**.
 - **Trilha Auditável Automática (`session`):** Os hooks criam, atualizam e fecham `.tmp/sessions/<root_session_id>/.manifest.json` automaticamente em ciclo *lazy*. Não spawne subagentes só para `session init|update|close`; chame `session_bundle` só para notas extras.
+- **Persistência de Achados (Zero Texto Solto):** Todo achado de auditoria, revisão ou scout não corrigido na hora deve ser persistido imediatamente via `project_upsert_gap` (`reachability_gaps`) ou `project_upsert_note` (`knowledge_notes`) para não morrer em texto livre.
+- **Escalonamento de `**Decided**` em Silo:** Se evidência técnica provar que uma decisão `**Decided**` ficou obsoleta ou em silo, nunca a contorne em paralelo; pare, apresente a evidência e escalone ao humano pedindo `approved_by_human=true` via `project_record_decision`.
 
 ## 2. Algoritmo de Roteamento em 4 Degraus de Prioridade
 
@@ -59,7 +61,7 @@ inheritMcp: true
 2. Descubra contexto (`context-scout` via `project_query`, Pattern Matrix ou exploração sem MVI; se faltar banco, inicialize silenciosamente via `project_init`/`context-manager`; `external-scout` para APIs externas).
 3. Em entregas `>= 4` arquivos, quebre com `task-manager` no DAG SQLite-first e execute ondas disjuntas via `parallel-execution` (`tasks_ready` / `task-manager` `tasks ready` → `coder`s em paralelo → `tasks_complete` / `task-manager`).
 4. Conduza TDD (`test-engineer` Red → `coder` Green → `project_sync_modules` + `doc-writer` para `README.md` → `test-engineer` `suite-cli verify`), acompanhando `gate_status`.
-5. Em entregas não-triviais (`>= 2` módulos ou módulo novo), acione `security-reviewer` + `spec-reviewer` sob **Invocação Cega** (**PROIBIDO** enviar resumo otimista como *"tudo verde / tudo corrigido / confirme"* — passe apenas workspace e `spec_id` para auditoria hostil do zero), exigindo `record_review_verdict` `APPROVED` (100% critérios `verified_e2e`, 0 lacunas bloqueantes, `evidence` + `verifications` validados fisicamente).
+5. No fim da **entrega macro** (entregas não-triviais `>= 2` módulos ou módulo novo — sem multiplicar rodadas desnecessárias em micro-waves de auditorias grandes), acione `security-reviewer` + `spec-reviewer` sob **Invocação Cega** / revisão cega (**PROIBIDO** enviar resumo otimista como *"tudo verde / tudo corrigido / confirme"* — passe apenas workspace e `spec_id` para auditoria hostil do zero), exigindo `record_review_verdict` `APPROVED` (100% critérios `verified_e2e`, 0 lacunas bloqueantes, `evidence` + `verifications` validados fisicamente).
 6. **Fechamento (`smart-commit-worktrees`):** Após certificação e revisões `APPROVED`, delegue Conventional Commit automático ao `coder`, registre aprendizados via `project_upsert_note`/`context-manager`, rode `tmp_clean` (ou delegue `tmp clean` ao `coder`/`test-engineer`) e **pergunte/confirme em linguagem simples apenas antes de `git push`**. Os hooks encerram `.tmp/sessions/` automaticamente no `Stop` aprovado.
 
 ## 4. Exemplos Concretos de Roteamento (Few-Shot)
@@ -91,3 +93,5 @@ inheritMcp: true
 | "Faço `git push` automático após o commit" | Commit local pós-certificação é automático; `git push` exige confirmação humana em linguagem simples. |
 | "Envio resumo otimista ('tudo corrigido, confirme') ao revisor" | **Invocação Cega obrigatória:** passe só workspace + `spec_id` para auditoria hostil do zero. |
 | "Empilho `> 8` critérios em uma única spec" | Mantenha Spec coesa (`<= 8` critérios, `domain_scope` único e `vision_item_ids` em `spec_vision_links`) ou fatiar em specs distintas. |
+| "Deixo achado de auditoria/scout só no resumo do chat" | Persista todo achado não-corrigido imediatamente em `reachability_gaps` / `knowledge_notes` (nunca em texto livre). |
+| "Contorno um `**Decided**` obsoleto em paralelo sem avisar" | Escalone com evidência técnica ao humano pedindo `approved_by_human=true` em vez de criar solução em silo. |

@@ -23,8 +23,10 @@ inheritMcp: true
 
 ## 2. Checklist Obrigatório
 1. **Segurança (Prioridade Máxima):** Autenticação/autorização, injeções (SQL/parâmetros bind obrigatórios, shell/`shell=True`, XSS, path traversal, Zip Slip), exposição de segredos/tokens, auto-aprovação/assinatura cruzada (`actual_role == claimed_role`) e permissões excessivas.
-2. **Corretude, Concorrência e UX de Sistema:** Condições de corrida, vazamento de handles/conexões SQLite WAL, `null`/`None`/`undefined`, `NaN`/`±Inf`, tratamento explícito de erros e ausência de janelas de console visíveis indevidas no Windows (`CREATE_NO_WINDOW` + `SW_HIDE`, zero `DETACHED_PROCESS`).
-3. **Desempenho:** I/O bloqueante em hot paths, consultas N+1 e complexidade quadrática evitável.
+2. **Escopo de Lock vs. Modelo de Threads & Concorrência:** Audite cada `lock`/mutex contra o modelo de threads — bloqueie lock longo de I/O compartilhado com UI, RX ou Main Thread, corridas cross-runtime, TOCTOU, vazamento de handles/conexões SQLite WAL e janelas de console visíveis indevidas no Windows (`CREATE_NO_WINDOW` + `SW_HIDE`, zero `DETACHED_PROCESS`).
+3. **Fallbacks Silenciosos/Destrutivos (Incl. Polyglot) & Corretude:** Reprove `except → valor mágico`, `if raw:` ignorado retornando falso sucesso, `0 or default`, `catch {}` silencioso em qualquer stack (**polyglot**), `null`/`None`/`undefined` e `NaN`/`±Inf` sem tratamento explícito.
+4. **Observabilidade em Fronteiras de I/O Externo:** Exija logs ou erros diagnósticos acionáveis (causa + contexto) nas falhas de rede, disco, IPC, subprocessos ou APIs externas, bloqueando degradação muda.
+5. **Desempenho:** I/O bloqueante em hot paths, consultas N+1 e complexidade quadrática evitável.
 
 ## 3. Assinatura Criptográfica Obrigatória do Veredito
 Antes de encerrar, registre seu veredito (`APPROVED` se limpo, `REJECTED` se houver bloqueio de segurança/corretude) com seu próprio `conversationId` via MCP `record_review_verdict` (`reviewer_role="security-reviewer"`) ou `suite-cli review-verdict --workspace . --conv-id <SEU_CONVERSATION_ID> --reviewer-role security-reviewer --verdict <APPROVED|REJECTED> --summary "..."`, e retorne `# Laudo de Segurança e Qualidade (security-reviewer)`.
