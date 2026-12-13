@@ -1,6 +1,7 @@
 # Role: service
 """Serviço de portões matemáticos e auditoria estruturada de revisões no .agents/project.db."""
 
+import logging
 import re
 from typing import Any
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
@@ -9,6 +10,7 @@ from suite.adapters.project_legacy_scanner_adapter import scan_disk_modules
 from suite.adapters.review_verification_adapter import count_spec_criteria, read_spec_verification_context, record_review_audit_and_verifications_atomic, verify_code_refs_on_disk
 from suite.policies.review_evidence_policy import FOUNDATION_SCOPE, evaluate_project_math_gates, validate_spec_reviewer_evidence
 from suite.policies.review_verification_policy import check_domain_scope_cohesion, evaluate_verification_completeness, normalize_and_validate_verification_rows, parse_code_ref, validate_spec_cohesion_limit
+from suite.policies.sensitive_path_policy import normalize_sensitive_paths
 
 
 def _resolve_active_spec_scope(snapshot: dict[str, Any], spec_id: str | None) -> str:
@@ -81,10 +83,7 @@ def _has_any_approved_audit_or_verif(core: ProjectDbCoreAdapter, workspace: str)
 
 
 def _merge_incoming_gaps_by_target(
-    base_map: dict[str, set[str]],
-    incoming_gaps: list[dict[str, Any]] | None,
-    target_spec_id: str,
-    candidate_targets: set[str],
+    base_map: dict[str, set[str]], incoming_gaps: list[dict[str, Any]] | None, target_spec_id: str, candidate_targets: set[str],
 ) -> dict[str, set[str]]:
     merged: dict[str, set[str]] = {k: set(v) for k, v in base_map.items()}
     for gap in incoming_gaps or []:
@@ -95,15 +94,12 @@ def _merge_incoming_gaps_by_target(
         if not gid or gap_spec not in ("", target_spec_id):
             continue
         crit_id, vis_id = str(gap.get("criterion_id") or "").strip(), str(gap.get("vision_item_id") or "").strip()
-        if crit_id:
-            if crit_id in candidate_targets:
-                merged.setdefault(crit_id, set()).add(gid)
+        if crit_id or vis_id:
+            target = crit_id or vis_id
+            if target in candidate_targets:
+                merged.setdefault(target, set()).add(gid)
             continue
-        if vis_id:
-            if vis_id in candidate_targets:
-                merged.setdefault(vis_id, set()).add(gid)
-            continue
-        if not gap_spec or gap_spec != target_spec_id:
+        if gap_spec != target_spec_id:
             continue
         blob = f"{gid} {gap.get('title') or ''} {gap.get('detail') or ''} {gap.get('target_milestone') or ''}".lower()
         for tid in candidate_targets:
@@ -116,25 +112,18 @@ def _merge_incoming_gaps_by_target(
 def _validate_line_verifications(workspace: str, target_spec_id: str | None, verifications: object, incoming_gaps: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, str]], list[str]]:
     """Valida formato, trava anti-fachada lógica e física em disco e completude contra a Spec."""
     normalized_rows, row_errors = normalize_and_validate_verification_rows(verifications)
-    if row_errors:
-        return [], row_errors
+    if row_errors: return [], row_errors
     parsed_refs, row_triples = _extract_parsed_refs_and_triples(normalized_rows)
     disk_errors = verify_code_refs_on_disk(workspace, parsed_refs, row_triples=row_triples)
-    if not target_spec_id:
-        return normalized_rows, [f"Referência física inválida em disco: {err}" for err in disk_errors]
+    if not target_spec_id: return normalized_rows, [f"Referência física inválida em disco: {err}" for err in disk_errors]
     extra_targets = [r["target_id"] for r in normalized_rows if r.get("target_id")]
     ctx = read_spec_verification_context(workspace, target_spec_id, extra_targets=extra_targets)
     criteria_set, vision_set = set(ctx["criteria_ids"]), set(ctx["linked_vision_ids"])
-    all_targets = criteria_set | vision_set | set(extra_targets)
-    open_gaps_by_target = _merge_incoming_gaps_by_target(
-        ctx.get("open_gaps_by_target") or {}, incoming_gaps, target_spec_id, all_targets
-    )
-    failures = evaluate_verification_completeness(
+    open_gaps_by_target = _merge_incoming_gaps_by_target(ctx.get("open_gaps_by_target") or {}, incoming_gaps, target_spec_id, criteria_set | vision_set | set(extra_targets))
+    return normalized_rows, evaluate_verification_completeness(
         normalized_rows=normalized_rows, required_criteria_ids=criteria_set, linked_vision_ids=vision_set,
-        open_gap_targets=open_gaps_by_target, human_approved_cut_ids=ctx.get("cut_decisions_by_target") or {},
-        disk_ref_errors=disk_errors,
+        open_gap_targets=open_gaps_by_target, human_approved_cut_ids=ctx.get("cut_decisions_by_target") or {}, disk_ref_errors=disk_errors,
     )
-    return normalized_rows, failures
 
 
 def _check_active_specs_cohesion_and_domain(core: ProjectDbCoreAdapter, workspace: str, active_specs: list[dict[str, Any]], extra_spec_id: str | None = None) -> list[str]:
@@ -208,17 +197,43 @@ def validate_and_record_project_review(
         return False, str(exc), {}
 
 
-def evaluate_project_stop_gate(workspace: str) -> tuple[bool, list[str]]:
-    """Avalia portões matemáticos, coesão, domain_scope e cobertura de review_verifications no Stop Gate."""
+_LOGGER = logging.getLogger(__name__)
+
+
+def read_project_sensitive_paths(workspace: str) -> list[str] | None:
+    """Lê project_meta.sensitive_paths em modo RO; retorna None se ausente ou sem banco."""
+    if not workspace or not ProjectDbCoreAdapter.has_project_store(workspace):
+        return None
+    try:
+        rows = ProjectDbCoreAdapter.execute_readonly_query(
+            workspace, "SELECT value FROM project_meta WHERE key = 'sensitive_paths'", limit=1
+        ).get("rows") or []
+        return normalize_sensitive_paths(rows[0].get("value")) if rows else None
+    except (ValueError, OSError) as exc:
+        _LOGGER.debug("Falha ao ler sensitive_paths de '%s': %s", workspace, exc)
+        return None
+
+
+def evaluate_project_stop_gate(
+    workspace: str, *, active_spec_id: str | None = None, check_active_specs: bool = True
+) -> tuple[bool, list[str]]:
+    """Avalia sincronia de módulos e, quando aplicável, portões matemáticos e verifications da spec ativa."""
     core = ProjectDbCoreAdapter()
     if not core.has_project_store(workspace): return True, []
     snapshot = ProjectDbWriteAdapter(core).read_gate_snapshot(workspace)
-    disk_modules, active_specs = {str(item["path"]) for item in scan_disk_modules(workspace)}, snapshot.get("active_specs") or []
+    disk_modules, db_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}, set(snapshot.get("db_modules") or set())
+    if not check_active_specs:
+        _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules)
+        return not failures, failures
+    clean_sid = str(active_spec_id or "").strip()
+    active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
+    if clean_sid and (matched_specs := [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == clean_sid]):
+        active_specs = matched_specs
+        criteria = [c for c in criteria if isinstance(c, dict) and str(c.get("spec_id") or "").strip() == clean_sid]
+        open_gaps = [g for g in open_gaps if isinstance(g, dict) and str(g.get("spec_id") or "").strip() in ("", clean_sid)]
     _, failures = evaluate_project_math_gates(
-        active_specs=active_specs, criteria=snapshot.get("criteria") or [],
-        open_gaps=snapshot.get("open_gaps") or [], disk_modules=disk_modules,
-        db_modules=set(snapshot.get("db_modules") or set()),
-        spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
+        active_specs=active_specs, criteria=criteria, open_gaps=open_gaps,
+        disk_modules=disk_modules, db_modules=db_modules, spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
     )
     failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
     require_all_active = _has_any_approved_audit_or_verif(core, workspace)

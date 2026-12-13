@@ -20,6 +20,10 @@ def dispatch_hook_event(event_name: str, payload: dict) -> dict:
     return local_dispatch(event_name, payload)
 
 
+class _MalformedStdinPayloadError(ValueError):
+    """Sinaliza JSON malformado ou payload não-dict recebido via stdin."""
+
+
 def _read_stdin_payload() -> dict:
     if sys.stdin.isatty():
         return {}
@@ -28,10 +32,13 @@ def _read_stdin_payload() -> dict:
         return {}
     try:
         parsed = json.loads(raw)
-        return parsed if isinstance(parsed, dict) else {}
-    except ValueError as exc:
-        sys.stderr.write(f"[hook_dispatcher] JSON inválido no stdin: {exc}\n")
-        return {}
+    except json.JSONDecodeError as exc:
+        raise _MalformedStdinPayloadError(f"JSON inválido no stdin: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise _MalformedStdinPayloadError(
+            f"Payload JSON do stdin deve ser objeto (dict), recebido {type(parsed).__name__}"
+        )
+    return parsed
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -56,9 +63,16 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
             return 0
         result = dispatch_hook_event(event_name, payload)
+    except _MalformedStdinPayloadError as exc:
+        sys.stderr.write(f"[hook_dispatcher] {exc}\n")
+        result = dict(default_out)
+        result["systemMessage"] = f"[SUITE-HOOK-WARNING] Hook '{event_name}': {str(exc)[:220]}"
     except Exception as exc:
         sys.stderr.write(f"[hook_dispatcher] Erro inesperado em {event_name}: {exc}\n")
-        result = default_out
+        result = dict(default_out)
+        result["systemMessage"] = (
+            f"[SUITE-HOOK-WARNING] Falha interna no hook '{event_name}': {type(exc).__name__}: {str(exc)[:220]}"
+        )
 
     sys.stdout.write(json.dumps(result, ensure_ascii=True))
     sys.stdout.flush()

@@ -8,6 +8,7 @@ import hashlib
 import re
 
 from suite.policies.code_hygiene_policy import is_production_code_file
+from suite.policies.sensitive_path_policy import is_sensitive_production_path
 
 READONLY_AGENT_ROLES = frozenset({"spec-reviewer", "security-reviewer", "context-scout"})
 REQUIRED_REVIEWER_ROLES = ("spec-reviewer", "security-reviewer")
@@ -153,13 +154,20 @@ def is_safe_readonly_command(cmd_line: str) -> bool:
     return False
 
 
-def requires_independent_reviews(touched_files: list[str], new_prod_files: list[str]) -> bool:
-    """Aplica o Gate Escalonado por Impacto: >= 2 arquivos de produção ou qualquer módulo novo."""
+def requires_independent_reviews(
+    touched_files: list[str],
+    new_prod_files: list[str],
+    *,
+    sensitive_paths: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """Aplica o Gate Escalonado por Impacto: >= 2 arquivos de produção, módulo novo ou caminho sensível."""
     unique_new = {p for p in new_prod_files if is_production_code_file(p)}
     if unique_new:
         return True
     unique_prod = {p for p in touched_files if is_production_code_file(p)}
-    return len(unique_prod) >= 2
+    if len(unique_prod) >= 2:
+        return True
+    return any(is_sensitive_production_path(p, sensitive_paths) for p in touched_files)
 
 
 def compute_files_snapshot_digest(file_entries: list[tuple[str, str]]) -> str:

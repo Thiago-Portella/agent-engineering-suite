@@ -20,7 +20,7 @@ from suite.policies.agent_gate_policy import (
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.path_identity_policy import extract_stem_and_suffix
-from suite.services.project_gate_service import validate_and_record_project_review
+from suite.services.project_gate_service import read_project_sensitive_paths, validate_and_record_project_review
 
 
 def collect_candidate_code_files(tree_state: dict[str, Any], _workspace_paths: list[str] | None = None) -> list[str]:
@@ -155,7 +155,8 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
     tstate = vstore.get_tree_state(root_id)
     candidates = collect_candidate_code_files(tstate, [workspace])
     _, digest = vstore.compute_candidate_entries_and_digest(candidates)
-    needs_rev = requires_independent_reviews(tstate["touched_files"], tstate["new_prod_files"])
+    sensitive_paths = read_project_sensitive_paths(workspace)
+    needs_rev = requires_independent_reviews(tstate["touched_files"], tstate["new_prod_files"], sensitive_paths=sensitive_paths)
     missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest) if needs_rev else []
     return {
         "root_session_id": root_id,

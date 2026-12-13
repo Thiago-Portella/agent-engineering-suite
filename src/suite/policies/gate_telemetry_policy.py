@@ -34,7 +34,7 @@ _STAGE_RULES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
         (("dirty", "verify", "verificação", "verificacao", "testes pendentes"), "dirty_or_unverified"),
         (("review", "revisão", "revisao", "spec-reviewer", "security-reviewer", "approved"), "missing_reviews"),
         (("math", "critério", "criterio", "lacuna", "gap", "vision", "verifications", "módulo", "modulo"), "project_math_gates"),
-        (("mvi", "session", "sessão", "sessao", "bundle"), "mvi_stop_guard"),
+        (("mvi", "session", "sessão", "sessao", "bundle", "project.db"), "mvi_stop_guard"),
     ),
     "verify": (
         (("verify_cmd", "comando inválido", "comando invalido", "proibido"), "verify_cmd_invalid"),

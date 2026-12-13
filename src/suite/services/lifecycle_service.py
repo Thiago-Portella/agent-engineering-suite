@@ -1,14 +1,18 @@
 # Role: service
 """Serviço unificado de ciclo de vida que funde Presence Mesh, Zero-Bug Gates e Auto-Update."""
 
+import time
+from contextlib import closing
 from typing import Any
 
 from suite.adapters.gate_telemetry_adapter import read_top_knowledge_notes, record_gate_telemetry_hit
-from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.presence_store_adapter import ACTIVE_HEARTBEAT_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
+from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.agent_gate_policy import is_safe_readonly_command
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.memory_notes_policy import select_and_format_session_notes
+from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import is_canonical_subpath
 from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
@@ -94,6 +98,65 @@ def _record_hook_block(payload: dict[str, Any], gate_stage: str, result: dict[st
             return
 
 
+_SPEC_BINDING_TOOLS = frozenset({"project_upsert_spec", "project_upsert_criterion", "project_upsert_gap", "record_review_verdict"})
+
+
+def _capture_active_spec_from_pre_tool(payload: dict[str, Any], store: PresenceStoreAdapter) -> None:
+    """Auto-vincula active_spec_id na árvore da sessão quando uma ferramenta de spec/revisão é aprovada."""
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return
+    tool_name, raw_args = _extract_post_tool_meta(payload)
+    target_tool, eff_args = tool_name, raw_args
+    if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
+        extracted = extract_mcp_server_and_tool(tool_name, raw_args)
+        if extracted is None:
+            return
+        target_tool = extracted[1].strip().lower()
+        if tool_name == "call_mcp_tool":
+            nested = raw_args.get("Arguments") if isinstance(raw_args.get("Arguments"), dict) else raw_args.get("arguments")
+            eff_args = nested if isinstance(nested, dict) else {}
+    if target_tool not in _SPEC_BINDING_TOOLS:
+        return
+    if target_tool == "project_upsert_spec":
+        raw_status = str(eff_args.get("status") or "").strip().lower()
+        if raw_status and raw_status != "active":
+            return
+    raw_spec = eff_args.get("spec_id") or (eff_args.get("id") if target_tool == "project_upsert_spec" else "")
+    spec_id = str(raw_spec or "").strip()
+    if spec_id:
+        VerificationStoreAdapter(store).set_active_spec(conv_id, spec_id)
+
+
+def _disarm_parent_async_wait_if_no_active_children(payload: dict[str, Any], store: PresenceStoreAdapter) -> None:
+    """Desarma async_wait da raiz quando não restam filhos ativos nem spawns pendentes na árvore."""
+    conv_id = str(payload.get("conversationId") or "").strip()
+    if not conv_id:
+        return
+    root_id, _ = store.get_session_identity(conv_id)
+    if not root_id or conv_id == root_id:
+        return
+    now_ts = time.time()
+    with closing(store.connect()) as conn:
+        other_active = conn.execute(
+            "SELECT 1 FROM agent_sessions "
+            "WHERE root_session_id = ? AND conversation_id != ? AND conversation_id != ? "
+            "AND status = 'ACTIVE' AND last_heartbeat_at >= ? LIMIT 1",
+            (root_id, root_id, conv_id, now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS),
+        ).fetchone()
+        pending_spawn = (
+            conn.execute(
+                "SELECT 1 FROM subagent_spawns "
+                "WHERE (parent_id = ? OR root_session_id = ?) AND remaining_slots > 0 AND spawned_at >= ? LIMIT 1",
+                (root_id, root_id, now_ts - SUBAGENT_GRACE_SECONDS),
+            ).fetchone()
+            if other_active is None
+            else None
+        )
+    if other_active is None and pending_spawn is None:
+        VerificationStoreAdapter(store).set_async_wait(root_id, armed=False)
+
+
 def _format_session_start_notes(workspace_paths: list[Any]) -> str:
     for raw_ws in workspace_paths:
         ws = str(raw_ws or "").strip()
@@ -154,6 +217,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
             _record_hook_block(payload, "pre_tool", gate_res)
             return gate_res
         record_approved_pre_tool_activity(payload, store=store)
+        _capture_active_spec_from_pre_tool(payload, store)
         return gate_res
 
     if ev == "post-tool":
@@ -175,6 +239,8 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         final_res = presence.on_stop(payload)
         if final_res.get("decision") == "continue":
             _record_hook_block(payload, "stop", final_res)
+        elif final_res.get("decision") == "allow":
+            _disarm_parent_async_wait_if_no_active_children(payload, store)
         return finalize_approved_stop_session(payload, final_res, store=store)
 
     return {"decision": "allow"}

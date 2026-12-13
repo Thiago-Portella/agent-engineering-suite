@@ -17,7 +17,7 @@ from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_propose
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
-from suite.services.project_gate_service import evaluate_project_stop_gate
+from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
 from suite.services.review_certification_service import (
     collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
 )
@@ -84,9 +84,12 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
 
     if tool_name == "send_message":
         rec = str(args.get("Recipient") or args.get("recipient") or "").strip()
-        if conv_id == root_id and vstore.is_recipient_in_same_tree(conv_id, rec):
-            vstore.set_async_wait(conv_id, armed=True)
+        if conv_id == root_id:
+            vstore.set_async_wait(conv_id, armed=vstore.is_recipient_in_same_tree(conv_id, rec))
         return {"decision": "allow"}
+
+    if conv_id == root_id:
+        vstore.set_async_wait(conv_id, armed=False)
 
     if tool_name == "run_command":
         cmd_line = str(args.get("CommandLine") or args.get("command") or "")
@@ -222,7 +225,9 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
             ),
         }
 
-    if requires_independent_reviews(touched, new_prod):
+    proj_ws = resolve_repo_root(workspaces)[0] or (workspaces[0] if workspaces else ".")
+    need_reviews = requires_independent_reviews(touched, new_prod, sensitive_paths=read_project_sensitive_paths(proj_ws))
+    if need_reviews:
         missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest)
         if missing:
             return {
@@ -233,8 +238,8 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
                     "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict."
                 ),
             }
-    proj_ws = resolve_repo_root(workspaces)[0] or (workspaces[0] if workspaces else ".")
-    ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws)
+    active_spec = str(tstate.get("active_spec_id") or "").strip() or None
+    ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws, active_spec_id=active_spec, check_active_specs=bool(active_spec or need_reviews))
     if not ok_proj:
         msg = "[SUITE STOP GATE — PORTÕES MATEMÁTICOS DO PROJETO (.agents/project.db)]\n- " + "\n- ".join(proj_failures)
         return {"decision": "continue", "reason": msg, "message": msg}

@@ -9,12 +9,13 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote
 
+from suite.adapters.project_schema_repair_adapter import _sql_is_newer, ensure_schema_synced_with_repair, is_db_divergent_from_sql, record_applied_sql_sha256
 from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_SCHEMA_SQL, PROJECT_SCHEMA_VERSION
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
 _PROJECT_DB_USER_VERSION = 12
-_MTIME_EPSILON_SEC, _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 0.01, 5, 0.02
+_REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 5, 0.02
 _LOCK_STALE_SEC, _LOCK_TIMEOUT_SEC, _LOCK_POLL_SEC = 30.0, 5.0, 0.02
 _DbStatKey = tuple[str, int, int, int, int]
 _INITIALIZED_PROJECT_DBS: set[_DbStatKey] = set()
@@ -117,18 +118,20 @@ def _open_memory_ro(sql_path: Path | None) -> sqlite3.Connection:
         conn.execute("PRAGMA query_only = ON;"); return conn
     except Exception: conn.close(); raise
 
+def _rebuild_db_unlocked(db_path: Path, sql_path: Path) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".project_rebuild_", suffix=".db", dir=str(db_path.parent))
+    os.close(fd); tmp_path, replaced = Path(tmp_name), False
+    try:
+        with closing(sqlite3.connect(str(tmp_path))) as conn:
+            _load_schema_and_sql(conn, sql_path, db_path.name)
+            conn.execute("PRAGMA journal_mode = WAL;"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"); conn.commit()
+        _remove_sidecars(tmp_path); _replace_with_retry(tmp_path, db_path); replaced = True
+        _remove_sidecars(db_path); _mark_db_initialized(db_path); record_applied_sql_sha256(db_path, sql_path)
+    finally:
+        if not replaced: _remove_sidecars(tmp_path); _unlink_best_effort(tmp_path)
+
 def _rebuild_db_atomically(db_path: Path, sql_path: Path) -> None:
-    with _project_store_lock(db_path.parent):
-        fd, tmp_name = tempfile.mkstemp(prefix=".project_rebuild_", suffix=".db", dir=str(db_path.parent))
-        os.close(fd); tmp_path, replaced = Path(tmp_name), False
-        try:
-            with closing(sqlite3.connect(str(tmp_path))) as conn:
-                _load_schema_and_sql(conn, sql_path, db_path.name)
-                conn.execute("PRAGMA journal_mode = WAL;"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"); conn.commit()
-            _remove_sidecars(tmp_path); _replace_with_retry(tmp_path, db_path); replaced = True
-            _remove_sidecars(db_path); _mark_db_initialized(db_path)
-        finally:
-            if not replaced: _remove_sidecars(tmp_path); _unlink_best_effort(tmp_path)
+    with _project_store_lock(db_path.parent): _rebuild_db_unlocked(db_path, sql_path)
 
 def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
     if _is_db_initialized(db_path):
@@ -148,8 +151,6 @@ def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
         _mark_db_initialized(db_path); return conn
     except Exception: conn.close(); raise
 
-def _sql_is_newer(db_path: Path, sql_path: Path) -> bool:
-    return sql_path.is_file() and (not db_path.is_file() or sql_path.stat().st_mtime > db_path.stat().st_mtime + _MTIME_EPSILON_SEC)
 class ProjectDbCoreAdapter:
     """Adaptador central de armazenamento SQLite WAL + dump SQL determinístico por workspace."""
 
@@ -163,16 +164,13 @@ class ProjectDbCoreAdapter:
     @classmethod
     def ensure_db(cls, workspace: str | Path, *, force_rebuild_from_sql: bool = False) -> Path:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        if sql_path.is_file() and (force_rebuild_from_sql or _sql_is_newer(db_path, sql_path)):
-            _rebuild_db_atomically(db_path, sql_path)
-        elif not _is_db_initialized(db_path):
+        if not ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, force=force_rebuild_from_sql, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True) and not _is_db_initialized(db_path):
             _open_initialized_rw(db_path).close()
         return db_path
     @classmethod
     def connect_rw(cls, workspace: str | Path) -> sqlite3.Connection:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        if sql_path.is_file() and _sql_is_newer(db_path, sql_path):
-            _rebuild_db_atomically(db_path, sql_path)
+        if ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True):
             conn = sqlite3.connect(str(db_path))
             try: return _configure_rw_connection(conn)
             except Exception: conn.close(); raise
@@ -180,7 +178,8 @@ class ProjectDbCoreAdapter:
     @classmethod
     def connect_ro(cls, workspace: str | Path) -> sqlite3.Connection:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        return _open_file_ro(db_path) if (db_path.is_file() and not _sql_is_newer(db_path, sql_path)) else _open_memory_ro(sql_path if sql_path.is_file() else None)
+        fresh = db_path.is_file() and not _sql_is_newer(db_path, sql_path) and not is_db_divergent_from_sql(db_path, sql_path, _PROJECT_DB_USER_VERSION)
+        return _open_file_ro(db_path) if fresh else _open_memory_ro(sql_path if sql_path.is_file() else None)
     @classmethod
     def execute_readonly_query(cls, workspace: str | Path, sql: str, params: list[Any] | tuple[Any, ...] = (), limit: int = 200) -> dict[str, Any]:
         is_valid, result_or_err = validate_readonly_sql(sql)
@@ -224,7 +223,7 @@ class ProjectDbCoreAdapter:
                     if st_sql.st_mtime > (db_mtime := db_path.stat().st_mtime):
                         os.utime(sql_path, (db_mtime, db_mtime))
                         st_sql = sql_path.stat()
-                    _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload))
+                    _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
                     return sql_path
             fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
             tmp_path = Path(tmp_name)
@@ -235,7 +234,7 @@ class ProjectDbCoreAdapter:
                 _unlink_best_effort(tmp_path)
             if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime): os.utime(sql_path, (db_mtime, db_mtime))
             st_new = sql_path.stat()
-            _remember_sql_export(sql_key, (st_new.st_size, st_new.st_mtime_ns, payload))
+            _remember_sql_export(sql_key, (st_new.st_size, st_new.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
             return sql_path
     @classmethod
     def mark_initialized(cls, workspace: str | Path) -> None:

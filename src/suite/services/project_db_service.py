@@ -17,6 +17,7 @@ from suite.adapters.review_verification_adapter import (
     upsert_criterion_atomic,
     upsert_spec_with_vision_links,
 )
+from suite.policies.sensitive_path_policy import normalize_sensitive_paths
 from suite.services.task_workspace_service import save_feature_tasks
 
 _CORE = ProjectDbCoreAdapter()
@@ -32,11 +33,13 @@ def project_init(
     summary: str = "",
     source_roots: list[str] | str | None = None,
     test_roots: list[str] | str | None = None,
+    sensitive_paths: list[str] | str | None = None,
     rebuild_from_sql: bool = False,
 ) -> dict[str, Any]:
     """Inicializa ou reconstrói .agents/project.db, grava metadados e exporta .agents/project.sql."""
     norm_source = normalize_project_roots(source_roots, "source_roots") if source_roots is not None else None
     norm_test = normalize_project_roots(test_roots, "test_roots") if test_roots is not None else None
+    norm_sensitive = normalize_sensitive_paths(sensitive_paths) if sensitive_paths is not None else None
     db_path = _CORE.ensure_db(workspace, force_rebuild_from_sql=bool(rebuild_from_sql))
     updated_meta: dict[str, str] = {}
     wrote = False
@@ -48,9 +51,9 @@ def project_init(
                 _WRITER.upsert_meta(workspace, key, cleaned, export=False)
                 wrote = True
                 updated_meta[key] = cleaned
-        for key, roots in (("source_roots", norm_source), ("test_roots", norm_test)):
-            if roots is not None:
-                serialized = json.dumps(roots, ensure_ascii=False)
+        for key, items in (("source_roots", norm_source), ("test_roots", norm_test), ("sensitive_paths", norm_sensitive)):
+            if items is not None:
+                serialized = json.dumps(items, ensure_ascii=False)
                 _WRITER.upsert_meta(workspace, key, serialized, export=False)
                 wrote = True
                 updated_meta[key] = serialized
@@ -206,7 +209,7 @@ def dispatch_project_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Despacha chamadas MCP das 10 ferramentas project_* para a função de serviço correspondente."""
     ws = str(args.get("workspace") or ".")
     if name == "project_init":
-        return project_init(ws, name=args.get("name", ""), stack=args.get("stack", ""), verify_cmd=args.get("verify_cmd", ""), summary=args.get("summary", ""), source_roots=args.get("source_roots"), test_roots=args.get("test_roots"), rebuild_from_sql=bool(args.get("rebuild_from_sql", False)))
+        return project_init(ws, name=args.get("name", ""), stack=args.get("stack", ""), verify_cmd=args.get("verify_cmd", ""), summary=args.get("summary", ""), source_roots=args.get("source_roots"), test_roots=args.get("test_roots"), sensitive_paths=args.get("sensitive_paths"), rebuild_from_sql=bool(args.get("rebuild_from_sql", False)))
     if name == "project_query":
         return project_query(ws, sql=args.get("sql", ""), params=args.get("params"), limit=args.get("limit", 200))
     if name == "project_upsert_vision":

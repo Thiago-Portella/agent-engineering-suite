@@ -12,7 +12,7 @@ from suite.adapters.subagent_binding_adapter import BINDINGS_SCHEMA_SQL, lookup_
 from suite.policies.agent_gate_policy import normalize_agent_role
 
 _LOGGER = logging.getLogger(__name__)
-PRESENCE_SCHEMA_VERSION = 2
+PRESENCE_SCHEMA_VERSION = 3
 ACTIVE_HEARTBEAT_TTL_SECONDS = 180.0
 IDLE_FILE_TTL_SECONDS = 1200.0
 SUBAGENT_GRACE_SECONDS = 120.0
@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS agent_handshakes (sender_id TEXT NOT NULL, recipient_
 CREATE TABLE IF NOT EXISTS agent_file_alignments (sender_root_id TEXT NOT NULL, recipient_root_id TEXT NOT NULL, repo_root TEXT NOT NULL, message_text TEXT NOT NULL, sent_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_alignments_pair ON agent_file_alignments(sender_root_id, recipient_root_id, repo_root);
 CREATE TABLE IF NOT EXISTS subagent_spawns (parent_id TEXT NOT NULL, root_session_id TEXT NOT NULL DEFAULT '', agent_role TEXT NOT NULL DEFAULT 'subagent', remaining_slots INTEGER NOT NULL DEFAULT 1, repo_root TEXT NOT NULL, spawned_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS verification_trees (root_session_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL DEFAULT '', dirty_code INTEGER NOT NULL DEFAULT 0, new_prod_files_json TEXT NOT NULL DEFAULT '[]', touched_files_json TEXT NOT NULL DEFAULT '[]', pre_cmd_snapshot_json TEXT NOT NULL DEFAULT '[]', last_edit_ts REAL NOT NULL DEFAULT 0.0, last_verified_ts REAL NOT NULL DEFAULT 0.0, last_verified_cmd TEXT NOT NULL DEFAULT '', last_verified_digest TEXT NOT NULL DEFAULT '', async_wait_ts REAL NOT NULL DEFAULT 0.0, last_verified_mutants_survived INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS verification_trees (root_session_id TEXT PRIMARY KEY, repo_root TEXT NOT NULL DEFAULT '', dirty_code INTEGER NOT NULL DEFAULT 0, new_prod_files_json TEXT NOT NULL DEFAULT '[]', touched_files_json TEXT NOT NULL DEFAULT '[]', pre_cmd_snapshot_json TEXT NOT NULL DEFAULT '[]', last_edit_ts REAL NOT NULL DEFAULT 0.0, last_verified_ts REAL NOT NULL DEFAULT 0.0, last_verified_cmd TEXT NOT NULL DEFAULT '', last_verified_digest TEXT NOT NULL DEFAULT '', async_wait_ts REAL NOT NULL DEFAULT 0.0, last_verified_mutants_survived INTEGER NOT NULL DEFAULT 0, active_spec_id TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS review_verdicts (root_session_id TEXT NOT NULL, reviewer_role TEXT NOT NULL, reviewer_conv_id TEXT NOT NULL, verdict TEXT NOT NULL, files_digest TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', recorded_at REAL NOT NULL, PRIMARY KEY (root_session_id, reviewer_role));
 CREATE TABLE IF NOT EXISTS session_runtime_flags (root_session_id TEXT PRIMARY KEY, explicit_orchestrator INTEGER NOT NULL DEFAULT 0, has_spawned_subagent INTEGER NOT NULL DEFAULT 0, has_direct_edit INTEGER NOT NULL DEFAULT 0, mvi_guard_prompted INTEGER NOT NULL DEFAULT 0, session_manifest_initialized INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0.0);
 CREATE TABLE IF NOT EXISTS mutation_cache (cache_key TEXT PRIMARY KEY, target_path TEXT NOT NULL, result_json TEXT NOT NULL, updated_at REAL NOT NULL);
@@ -97,6 +97,7 @@ class PresenceStoreAdapter:
                 ("subagent_spawns", "remaining_slots", "INTEGER NOT NULL DEFAULT 1"),
                 ("verification_trees", "async_wait_ts", "REAL NOT NULL DEFAULT 0.0"),
                 ("verification_trees", "last_verified_mutants_survived", "INTEGER NOT NULL DEFAULT 0"),
+                ("verification_trees", "active_spec_id", "TEXT NOT NULL DEFAULT ''"),
             )
             cols_cache: dict[str, set[str]] = {}
             for tbl, col, spec in migrations:

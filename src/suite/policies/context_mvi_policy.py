@@ -228,9 +228,9 @@ def format_session_start_hint(
     parts: list[str] = []
     status_norm = str(mvi_status).strip().lower()
     if status_norm == "missing":
-        parts.append("inicialize .agents/context/ (MVI) silenciosamente via context-manager")
+        parts.append("inicialize .agents/project.db via project_init / context-manager")
     elif status_norm == "invalid":
-        parts.append("repare .agents/context/ (MVI) via context-manager ou workspace_doctor")
+        parts.append("repare .agents/context/ (ou migre para .agents/project.db via project_migrate_legacy)")
     if not presence_db_ok:
         parts.append("verifique integridade de presence_mesh.db via workspace_doctor")
     if not venv_ready:

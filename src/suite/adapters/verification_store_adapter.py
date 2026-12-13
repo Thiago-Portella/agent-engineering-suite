@@ -67,9 +67,10 @@ class VerificationStoreAdapter:
                 "root_session_id": root_id, "repo_root": "", "dirty_code": False,
                 "new_prod_files": [], "touched_files": [], "pre_cmd_snapshot": [],
                 "last_edit_ts": 0.0, "last_verified_ts": 0.0, "last_verified_cmd": "",
-                "last_verified_digest": "", "last_verified_mutants_survived": 0, "async_wait_ts": 0.0, "verdicts": vmap,
+                "last_verified_digest": "", "last_verified_mutants_survived": 0, "async_wait_ts": 0.0,
+                "active_spec_id": "", "verdicts": vmap,
             }
-        has_mut_col = "last_verified_mutants_survived" in row.keys()
+        cols = set(row.keys())
         return {
             "root_session_id": root_id, "repo_root": row["repo_root"], "dirty_code": bool(row["dirty_code"]),
             "new_prod_files": json.loads(row["new_prod_files_json"] or "[]"),
@@ -77,29 +78,46 @@ class VerificationStoreAdapter:
             "pre_cmd_snapshot": json.loads(row["pre_cmd_snapshot_json"] or "[]"),
             "last_edit_ts": float(row["last_edit_ts"] or 0.0), "last_verified_ts": float(row["last_verified_ts"] or 0.0),
             "last_verified_cmd": row["last_verified_cmd"], "last_verified_digest": row["last_verified_digest"],
-            "last_verified_mutants_survived": int(row["last_verified_mutants_survived"] or 0) if has_mut_col else 0,
-            "async_wait_ts": float(row["async_wait_ts"] or 0.0), "verdicts": vmap,
+            "last_verified_mutants_survived": int(row["last_verified_mutants_survived"] or 0) if "last_verified_mutants_survived" in cols else 0,
+            "async_wait_ts": float(row["async_wait_ts"] or 0.0),
+            "active_spec_id": str(row["active_spec_id"] or "") if "active_spec_id" in cols else "",
+            "verdicts": vmap,
         }
+
+    def set_active_spec(self, conv_id: str, spec_id: str) -> None:
+        """Vincula a árvore de sessão à spec ativa em trabalho."""
+        root_id, _ = self.resolve_tree_identity(conv_id)
+        with self._immediate_tx() as conn:
+            conn.execute(
+                "INSERT INTO verification_trees (root_session_id, active_spec_id) VALUES (?, ?) "
+                "ON CONFLICT(root_session_id) DO UPDATE SET active_spec_id = excluded.active_spec_id",
+                (root_id, (spec_id or "").strip()),
+            )
 
     def set_async_wait(self, conv_id: str, armed: bool = True) -> None:
         """Arma ou desarma a janela de espera assíncrona reativa da árvore."""
         root_id, _ = self.resolve_tree_identity(conv_id)
-        ts_val = time.time() if armed else 0.0
+        if not armed:
+            with closing(self.store.connect()) as conn:
+                row = conn.execute("SELECT async_wait_ts FROM verification_trees WHERE root_session_id = ?", (root_id,)).fetchone()
+            if row is None or float(row["async_wait_ts"] or 0.0) <= 0.0:
+                return
         with self._immediate_tx() as conn:
-            conn.execute(
-                "INSERT INTO verification_trees (root_session_id, async_wait_ts) VALUES (?, ?) "
-                "ON CONFLICT(root_session_id) DO UPDATE SET async_wait_ts = excluded.async_wait_ts",
-                (root_id, ts_val),
-            )
+            if armed:
+                conn.execute(
+                    "INSERT INTO verification_trees (root_session_id, async_wait_ts) VALUES (?, ?) "
+                    "ON CONFLICT(root_session_id) DO UPDATE SET async_wait_ts = excluded.async_wait_ts",
+                    (root_id, time.time()),
+                )
+            else:
+                conn.execute("UPDATE verification_trees SET async_wait_ts = 0.0 WHERE root_session_id = ? AND async_wait_ts > 0.0", (root_id,))
 
     def consume_async_wait(self, conv_id: str, ttl_sec: float = 120.0) -> bool:
         """Retorna True e consome a pausa reativa caso tenha sido armada neste turno dentro do TTL."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         now = time.time()
         with self._immediate_tx() as conn:
-            row = conn.execute(
-                "SELECT async_wait_ts FROM verification_trees WHERE root_session_id = ?", (root_id,)
-            ).fetchone()
+            row = conn.execute("SELECT async_wait_ts FROM verification_trees WHERE root_session_id = ?", (root_id,)).fetchone()
             armed_ts = float(row["async_wait_ts"] or 0.0) if row else 0.0
             if armed_ts <= 0.0 or (now - armed_ts) > ttl_sec:
                 return False
@@ -153,23 +171,18 @@ class VerificationStoreAdapter:
             ).fetchone()
             touched = json.loads(row["touched_files_json"] or "[]") if row else []
             new_prod = json.loads(row["new_prod_files_json"] or "[]") if row else []
-            pre_snap = row["pre_cmd_snapshot_json"] if row else "[]"
-            ver_ts = float(row["last_verified_ts"] or 0.0) if row else 0.0
-            ver_cmd = row["last_verified_cmd"] if row else ""
-            ver_dig = row["last_verified_digest"] if row else ""
-
+            pre_snap, ver_ts = (row["pre_cmd_snapshot_json"], float(row["last_verified_ts"] or 0.0)) if row else ("[]", 0.0)
+            ver_cmd, ver_dig = (row["last_verified_cmd"], row["last_verified_digest"]) if row else ("", "")
             if row is not None and not bool(row["dirty_code"]) and touched and git_dirty_paths is not None:
                 touched_nc = {os.path.normcase(str(Path(p).resolve(strict=False))) for p in touched}
                 dirty_nc = {os.path.normcase(str(Path(p).resolve(strict=False))) for p in git_dirty_paths}
                 if not (touched_nc & dirty_nc):
                     touched, new_prod = [], []
                     conn.execute("DELETE FROM review_verdicts WHERE root_session_id = ?", (root_id,))
-
             if norm_path not in touched:
                 touched.append(norm_path)
             if is_new_file and is_production_code_file(norm_path) and norm_path not in new_prod:
                 new_prod.append(norm_path)
-
             conn.execute(
                 "INSERT INTO verification_trees (root_session_id, repo_root, dirty_code, new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, last_edit_ts, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
                 "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET "
@@ -183,27 +196,20 @@ class VerificationStoreAdapter:
         """Salva o snapshot SHA-256 dos arquivos de código antes de run_command."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         with self._immediate_tx() as conn:
-            conn.execute(
-                "INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json) VALUES (?, ?) "
-                "ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json",
-                (root_id, json.dumps(entries, ensure_ascii=False)),
-            )
+            conn.execute("INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json) VALUES (?, ?) ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json", (root_id, json.dumps(entries, ensure_ascii=False)))
 
     def mark_tree_verified(self, conv_id: str, command: str, files_digest: str, mutants_survived: int = 0) -> None:
         """Limpa dirty_code apenas após execução confirmada com exit 0 e assina o digest verificado."""
         root_id, _ = self.resolve_tree_identity(conv_id)
-        now = time.time()
         with self._immediate_tx() as conn:
             conn.execute(
                 "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, last_verified_mutants_survived, async_wait_ts) "
                 "VALUES (?, 0, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
                 "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest, last_verified_mutants_survived = excluded.last_verified_mutants_survived",
-                (root_id, now, command[:300], files_digest, int(mutants_survived)),
+                (root_id, time.time(), command[:300], files_digest, int(mutants_survived)),
             )
 
-    def compute_candidate_entries_and_digest(
-        self, candidate_paths: list[str]
-    ) -> tuple[list[tuple[str, str]], str]:
+    def compute_candidate_entries_and_digest(self, candidate_paths: list[str]) -> tuple[list[tuple[str, str]], str]:
         """Calcula [(caminho_abs_norm, sha256)] e o digest consolidado SHA-256."""
         entries: list[tuple[str, str]] = []
         seen: set[str] = set()
@@ -211,8 +217,7 @@ class VerificationStoreAdapter:
             p = Path(raw).resolve(strict=False)
             key = str(p)
             if key not in seen and p.suffix.lower() in CODE_EXTENSIONS and p.is_file():
-                seen.add(key)
-                entries.append((key, _sha256_file(p)))
+                seen.add(key); entries.append((key, _sha256_file(p)))
         return entries, compute_files_snapshot_digest(entries)
 
     def record_signed_verdict(

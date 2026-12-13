@@ -121,6 +121,18 @@ def managed_venv_python(data_dir: Path | None = None) -> Path:
     return vdir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
+def project_sql_state_dir(data_dir: Path | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para registrar o SHA-256 aplicado de .agents/project.sql por workspace."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "project_sql_state"
+
+
+def project_db_backups_dir(data_dir: Path | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para backups seguros de .agents/project.db antes de auto-reparo."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "project_db_backups"
+
+
 if __name__ == "__main__":
     from suite.policies.update_schedule_policy import compute_requirements_digest
 

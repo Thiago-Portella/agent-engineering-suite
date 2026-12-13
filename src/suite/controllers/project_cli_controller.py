@@ -89,12 +89,10 @@ def register_project_subparser(subparsers: argparse._SubParsersAction) -> None:
 
     p_init = psub.add_parser("init", help="Inicializa ou reconstrói .agents/project.db")
     _add_ws(p_init)
-    p_init.add_argument("--name", default="")
-    p_init.add_argument("--stack", default="")
-    p_init.add_argument("--verify-cmd", default="")
-    p_init.add_argument("--summary", default="")
-    p_init.add_argument("--source-roots", default=None)
-    p_init.add_argument("--test-roots", default=None)
+    for flag in ("--name", "--stack", "--verify-cmd", "--summary"):
+        p_init.add_argument(flag, default="")
+    for flag in ("--source-roots", "--test-roots", "--sensitive-paths"):
+        p_init.add_argument(flag, default=None)
     p_init.add_argument("--rebuild-from-sql", action="store_true")
 
     p_qry = psub.add_parser("query", help="Executa consulta SQL somente-leitura")
@@ -222,7 +220,8 @@ def dispatch_project_cli(args: argparse.Namespace) -> dict[str, Any]:
     if action == "init":
         src_roots = _parse_roots_arg(getattr(args, "source_roots", None), flag="--source-roots")
         tst_roots = _parse_roots_arg(getattr(args, "test_roots", None), flag="--test-roots")
-        payload.update(name=args.name, stack=args.stack, verify_cmd=args.verify_cmd, summary=args.summary, source_roots=src_roots, test_roots=tst_roots, rebuild_from_sql=bool(args.rebuild_from_sql))
+        sens_paths = _parse_roots_arg(getattr(args, "sensitive_paths", None), flag="--sensitive-paths")
+        payload.update(name=args.name, stack=args.stack, verify_cmd=args.verify_cmd, summary=args.summary, source_roots=src_roots, test_roots=tst_roots, sensitive_paths=sens_paths, rebuild_from_sql=bool(args.rebuild_from_sql))
     elif action == "query":
         payload.update(sql=args.sql, params=parse_json_arg(args.params_json, flag="--params-json", expected_type=list), limit=args.limit)
     elif action == "upsert-vision":

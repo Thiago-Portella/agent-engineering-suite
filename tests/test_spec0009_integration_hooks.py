@@ -193,7 +193,7 @@ def test_scenario4_and_b3_mvi_guard_keeps_session_active_and_edge_cases(
     # 1º Stop: continue + [B3] sessão continua ACTIVE no Presence Mesh
     first = dispatch_hook_event("stop", stop_pl)
     assert first["decision"] == "continue"
-    assert ".agents/context/" in str(first.get("reason", "")) and "context-manager" in str(first.get("reason", ""))
+    assert ".agents/project.db" in str(first.get("reason", "")) and "context-manager" in str(first.get("reason", ""))
     assert _session_status("s4-mvi") == "ACTIVE"
 
     # 2º Stop: allow + sessão marcada IDLE sem loop infinito

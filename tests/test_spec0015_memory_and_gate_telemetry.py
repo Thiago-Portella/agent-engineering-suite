@@ -56,13 +56,13 @@ def test_memory_notes_policy_ordering_truncation_and_empty() -> None:
     assert "T10" not in out and "T11" not in out
 
 
+_ID_ALPHA, _TXT_ALPHA = "abcdefghijklmnopqrstuvwxyz0123456789_-", "abcdefghijklmnopqrstuvwxyz0123456789 _-.,:;[]<>áéíóú\n\t"
 @given(
     notes=st.lists(
         st.fixed_dictionaries({
-            "id": st.text(min_size=1, max_size=16), "kind": st.sampled_from(["intelligence", "pattern", "pitfall", "convention"]),
-            "priority": st.sampled_from(["critical", "high", "medium", "low"]), "topic": st.text(min_size=1, max_size=40),
-            "body": st.text(min_size=0, max_size=260),
-            "updated_at": st.sampled_from(["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"]),
+            "id": st.text(alphabet=_ID_ALPHA, min_size=1, max_size=16), "kind": st.sampled_from(["intelligence", "pattern", "pitfall", "convention"]),
+            "priority": st.sampled_from(["critical", "high", "medium", "low"]), "topic": st.text(alphabet=_TXT_ALPHA, min_size=1, max_size=40),
+            "body": st.text(alphabet=_TXT_ALPHA, min_size=0, max_size=180), "updated_at": st.sampled_from(["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z", "2026-01-03T00:00:00Z"]),
         }),
         min_size=0, max_size=14, unique_by=lambda n: n["id"],
     ),

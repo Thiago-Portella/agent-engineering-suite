@@ -129,7 +129,7 @@ def test_audit_plugin_catalog_sync_positive_and_negative_cases() -> None:
     assert len(bad_res["violations"]) >= 7
     assert format_session_start_hint("ok", presence_db_ok=True, venv_ready=True) == ""
     for kwargs, expected_token in (
-        ({"mvi_status": "missing"}, "inicialize .agents/context/"),
+        ({"mvi_status": "missing"}, "inicialize .agents/project.db via project_init / context-manager"),
         ({"mvi_status": "invalid"}, "repare .agents/context/"),
         ({"mvi_status": "ok", "presence_db_ok": False}, "presence_mesh.db"),
         ({"mvi_status": "ok", "venv_ready": False}, "bootstrap-venv"),
@@ -205,7 +205,7 @@ def test_session_start_hook_mvi_hint_and_empty_workspace_behavior(
     missing_out = dispatch_hook_event("session-start", {"conversationId": "c1", "workspacePaths": [str(tmp_path)]})
     missing_msg = str(missing_out.get("systemMessage", ""))
     assert missing_out.get("decision") != "deny" and missing_msg != "" and "\n" not in missing_msg
-    assert ".agents/context/" in missing_msg
+    assert ".agents/project.db" in missing_msg and "context-manager" in missing_msg
 
     ctx_dir = tmp_path / ".agents" / "context"
     ctx_dir.mkdir(parents=True)

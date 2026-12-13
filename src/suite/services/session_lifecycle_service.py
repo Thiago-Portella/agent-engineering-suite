@@ -25,9 +25,9 @@ _EMPTY_FLAGS: dict[str, bool] = {
     "has_direct_edit": False, "mvi_guard_prompted": False, "session_manifest_initialized": False,
 }
 MVI_STOP_GUARD_REASON = (
-    "[SUITE STOP GATE — CONTEXTO MVI AUSENTE (AVISO ÚNICO)]\n"
-    "Este repositório Git ainda não possui `.agents/context/` (MVI). "
-    "Acione `context-manager` (init silencioso) antes de encerrar; na próxima tentativa o encerramento será liberado."
+    "[SUITE STOP GATE — BANCO DE PROJETO AUSENTE (AVISO ÚNICO)]\n"
+    "Este repositório Git ainda não possui `.agents/project.db`. "
+    "Inicialize `.agents/project.db` via `project_init` / `context-manager` antes de encerrar; na próxima tentativa o encerramento será liberado."
 )
 
 

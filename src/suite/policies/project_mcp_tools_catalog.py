@@ -17,6 +17,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "summary": {"type": "string", "default": ""},
                 "source_roots": {"type": "array", "items": {"type": "string"}},
                 "test_roots": {"type": "array", "items": {"type": "string"}},
+                "sensitive_paths": {"type": "array", "items": {"type": "string"}},
                 "rebuild_from_sql": {"type": "boolean", "default": False},
             },
         },
