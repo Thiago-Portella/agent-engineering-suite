@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.policies.memory_notes_policy import normalize_path_globs
 from suite.policies.project_sql_policy import (
     VALID_CRITERION_STATUSES,
     VALID_DECISION_STATUSES,
@@ -213,18 +214,22 @@ class ProjectDbWriteAdapter:
         sql_path = str(self.core.project_sql_path(workspace))
         return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": sql_path}
 
-    def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium", export: bool = True) -> dict[str, Any]:
+    def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium", path_globs: list[str] | tuple[str, ...] | str | None = None, export: bool = True) -> dict[str, Any]:
         nid, knd = validate_non_empty(note_id, "note_id"), validate_enum(kind, VALID_NOTE_KINDS, "kind")
         top, txt = validate_non_empty(topic, "topic"), validate_non_empty(body, "body")
-        prio, now = validate_enum(priority, VALID_NOTE_PRIORITIES, "priority"), _utc_now()
+        prio, now, globs = validate_enum(priority, VALID_NOTE_PRIORITIES, "priority"), _utc_now(), normalize_path_globs(path_globs)
+        globs_set = "path_globs=excluded.path_globs, " if path_globs is not None else ""
         with self._write_tx(workspace, export=export) as conn:
             conn.execute(
-                "INSERT INTO knowledge_notes (id, kind, priority, topic, body, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, priority=excluded.priority, topic=excluded.topic, "
-                "body=excluded.body, updated_at=excluded.updated_at;",
-                (nid, knd, prio, top, txt, now),
+                f"INSERT INTO knowledge_notes (id, kind, priority, topic, body, path_globs, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                f"ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, priority=excluded.priority, topic=excluded.topic, "
+                f"body=excluded.body, {globs_set}updated_at=excluded.updated_at;",
+                (nid, knd, prio, top, txt, json.dumps(globs, ensure_ascii=False), now),
             )
-        return {"ok": True, "id": nid, "kind": knd, "priority": prio, "updated_at": now, "sql_path": self._export(workspace)}
+            if path_globs is None:
+                row = conn.execute("SELECT path_globs FROM knowledge_notes WHERE id = ?;", (nid,)).fetchone()
+                globs = normalize_path_globs(row["path_globs"]) if row is not None else []
+        return {"ok": True, "id": nid, "kind": knd, "priority": prio, "path_globs": globs, "updated_at": now, "sql_path": self._export(workspace)}
 
     def read_gate_snapshot(self, workspace: str | Path) -> dict[str, Any]:
         try:

@@ -75,8 +75,8 @@ def test_c1_project_init_roots_persistence_validation_and_catalog_parity(tmp_pat
         with pytest.raises(ValueError):
             project_init(str(ws), test_roots=[bad_root])
 
-    # Schema MCP e contagem exata de 28 ferramentas
-    assert len(TOOLS_CATALOG) == 28
+    # Schema MCP e contagem exata de 29 ferramentas
+    assert len(TOOLS_CATALOG) == 29
     init_schema = next(item["inputSchema"]["properties"] for item in PROJECT_TOOLS_CATALOG if item["name"] == "project_init")
     assert "source_roots" in init_schema
     assert "test_roots" in init_schema

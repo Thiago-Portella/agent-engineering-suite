@@ -13,11 +13,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from suite.controllers.project_cli_controller import (
-    dispatch_project_cli,
-    dispatch_tasks_cli,
-    parse_json_arg,
-    register_project_subparser,
-    register_tasks_subparser,
+    dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
 )
 from suite.services.presence_service import PresenceCoordService
 from suite.services.review_certification_service import (
@@ -133,6 +129,15 @@ def _build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--status", choices=["completed", "aborted"], default="completed")
             sp.add_argument("--summary", default="")
 
+    p_ci = sub.add_parser("code-intel", help="Gera repo_map multi-stack ou blast_radius somente-leitura")
+    p_ci.add_argument("--workspace", default=".")
+    p_ci.add_argument("--mode", choices=["repo_map", "blast_radius", "repo-map", "blast-radius"], default="repo_map")
+    for flag in ("--symbol", "--file-path"):
+        p_ci.add_argument(flag, default="")
+    p_ci.add_argument("--focus-paths", nargs="*", default=None)
+    p_ci.add_argument("--max-lines", type=int, default=120)
+    p_ci.add_argument("--max-refs", type=int, default=50)
+
     register_project_subparser(sub)
     return parser
 
@@ -175,10 +180,17 @@ def main(argv: list[str] | None = None) -> int:
         _emit(get_tree_gate_status(workspace=args.workspace, conv_id=args.conv_id))
         return 0
     if args.cmd == "mutation-check":
-        return _emit_status(
-            run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants, fast=args.fast),
-            ok_key="success",
-        )
+        return _emit_status(run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants, fast=args.fast), ok_key="success")
+    if args.cmd == "code-intel":
+        try:
+            from suite.controllers.mcp_server import dispatch_code_intel
+            raw_focus = args.focus_paths
+            focus_paths = None if raw_focus is None else (parse_str_list_arg(raw_focus[0], flag="--focus-paths") if len(raw_focus) == 1 else [p.strip() for p in raw_focus if p.strip()])
+            res = dispatch_code_intel({"workspace": args.workspace, "mode": args.mode, "symbol": args.symbol, "file_path": args.file_path, "focus_paths": focus_paths, "max_lines": args.max_lines, "max_refs": args.max_refs})
+        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        return _emit_status(res)
     if args.cmd == "project":
         try:
             res = dispatch_project_cli(args)

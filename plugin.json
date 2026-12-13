@@ -2,7 +2,7 @@
   "name": "agent-engineering-suite",
   "displayName": "Agent Engineering Suite (SQLite-First Closed-Loop, Rigor Crítico & Telemetry)",
   "version": "1.1.0",
-  "description": "Suíte generalista unificada de engenharia assistida por agentes: governança SQLite-first (.agents/project.db + .agents/project.sql), Rigor Crítico Matemático, Loop Fechado, 11 agentes especialistas, 15 skills, coordenação multi-agente, execução paralela em ondas, gates multi-stack, servidor MCP (28 ferramentas) + CLI e auto-update silencioso via Git.",
+  "description": "Suíte generalista unificada de engenharia assistida por agentes: governança SQLite-first (.agents/project.db + .agents/project.sql), Rigor Crítico Matemático, Loop Fechado, 11 agentes especialistas, 15 skills, coordenação multi-agente, execução paralela em ondas, gates multi-stack, servidor MCP (29 ferramentas) + CLI e auto-update silencioso via Git.",
   "author": {
     "name": "Thiago Portella",
     "url": "https://github.com/Thiago-Portella"

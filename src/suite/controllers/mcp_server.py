@@ -37,6 +37,28 @@ from suite.services.verification_service import check_file_gates
 from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
+def dispatch_code_intel(args: dict[str, Any]) -> dict[str, Any]:
+    """Despacha argumentos unificados de code_intel (MCP e CLI) para code_intel_service."""
+    from suite.services.code_intel_service import run_code_intel
+
+    workspace = "." if args.get("workspace") is None else str(args["workspace"])
+    mode_raw = "repo_map" if args.get("mode") is None else str(args["mode"]).replace("-", "_")
+    symbol = "" if args.get("symbol") is None else str(args["symbol"])
+    file_path = "" if args.get("file_path") is None else str(args["file_path"]).strip()
+    focus = list(args["focus_paths"]) if isinstance(args.get("focus_paths"), list) else args.get("focus_paths")
+    max_lines = 120 if args.get("max_lines") is None else args["max_lines"]
+    max_refs = 50 if args.get("max_refs") is None else args["max_refs"]
+    return run_code_intel(
+        workspace,
+        mode=mode_raw,
+        focus_paths=focus,
+        symbol=symbol,
+        max_lines=max_lines,
+        file_path=file_path,
+        max_refs=max_refs,
+    )
+
+
 def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Roteia chamadas de ferramentas MCP para os serviços correspondentes."""
     if name.startswith("project_"):
@@ -113,6 +135,8 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             status=args.get("status"),
             summary=args.get("summary"),
         )
+    if name == "code_intel":
+        return dispatch_code_intel(args)
     raise ValueError(f"Ferramenta desconhecida: {name}")
 
 

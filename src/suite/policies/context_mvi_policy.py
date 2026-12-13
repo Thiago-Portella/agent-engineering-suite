@@ -178,7 +178,7 @@ def audit_plugin_catalog_sync(
     orchestrator_text: str,
     plugin_manifest: dict[str, Any],
     readme_text: str,
-    tool_count: int = 28,
+    tool_count: int = 29,
 ) -> dict[str, Any]:
     """Audita sincronia entre agentes/skills/ferramentas e rules, orchestrator, plugin.json e README."""
     violations: list[str] = []

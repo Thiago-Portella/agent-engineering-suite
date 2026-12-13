@@ -62,6 +62,9 @@ def _parse_str_list_arg(raw: str | None, *, flag: str) -> list[str] | None:
     return [part.strip() for part in text.split(",") if part.strip()]
 
 
+parse_str_list_arg = _parse_str_list_arg
+
+
 def _parse_roots_arg(raw: str | None, *, flag: str) -> list[Any] | None:
     text = "" if raw is None else str(raw).strip()
     if not text:
@@ -104,22 +107,17 @@ def register_project_subparser(subparsers: argparse._SubParsersAction) -> None:
     p_vis = psub.add_parser("upsert-vision", help="Cria ou atualiza item de visão/roadmap")
     _add_ws(p_vis)
     p_vis.add_argument("--id", required=True)
-    p_vis.add_argument("--milestone", default="")
-    p_vis.add_argument("--domain", default="")
-    p_vis.add_argument("--title", default="")
-    p_vis.add_argument("--description", default="")
+    for flag in ("--milestone", "--domain", "--title", "--description"):
+        p_vis.add_argument(flag, default="")
     p_vis.add_argument("--status", default="planned")
 
     p_spc = psub.add_parser("upsert-spec", help="Cria ou atualiza especificação formal")
     _add_ws(p_spc)
     p_spc.add_argument("--id", required=True)
-    p_spc.add_argument("--title", default="")
-    p_spc.add_argument("--milestone", default="")
+    for flag in ("--title", "--milestone", "--domain-scope", "--proposal", "--tech-notes"):
+        p_spc.add_argument(flag, default="")
     p_spc.add_argument("--scope-kind", default="user_facing")
-    p_spc.add_argument("--domain-scope", default="")
     p_spc.add_argument("--vision-item-ids", default=None)
-    p_spc.add_argument("--proposal", default="")
-    p_spc.add_argument("--tech-notes", default="")
     p_spc.add_argument("--rejected-alternatives-json", default="[]")
     p_spc.add_argument("--status", default="draft")
 
@@ -162,10 +160,10 @@ def register_project_subparser(subparsers: argparse._SubParsersAction) -> None:
     p_not = psub.add_parser("upsert-note", help="Cria ou atualiza nota de conhecimento")
     _add_ws(p_not)
     p_not.add_argument("--id", required=True)
-    p_not.add_argument("--kind", default="")
-    p_not.add_argument("--topic", default="")
-    p_not.add_argument("--body", default="")
+    for flag in ("--kind", "--topic", "--body"):
+        p_not.add_argument(flag, default="")
     p_not.add_argument("--priority", default="medium")
+    p_not.add_argument("--path-globs", default=None)
 
     p_mig = psub.add_parser("migrate-legacy", help="Migra artefatos legados para .agents/project.db")
     _add_ws(p_mig)
@@ -239,7 +237,8 @@ def dispatch_project_cli(args: argparse.Namespace) -> dict[str, Any]:
     elif action == "sync-modules":
         payload.update(summaries=parse_json_arg(args.summaries_json, flag="--summaries-json", expected_type=dict))
     elif action == "upsert-note":
-        payload.update(id=args.id, kind=args.kind, topic=args.topic, body=args.body, priority=args.priority)
+        path_globs = _parse_str_list_arg(args.path_globs, flag="--path-globs")
+        payload.update(id=args.id, kind=args.kind, topic=args.topic, body=args.body, priority=args.priority, path_globs=path_globs)
     elif action == "migrate-legacy":
         payload.update(retire_legacy_files=bool(args.retire_legacy))
     else:

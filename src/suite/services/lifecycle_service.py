@@ -14,6 +14,7 @@ from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.memory_notes_policy import select_and_format_session_notes
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import is_canonical_subpath
+from suite.services.jit_memory_service import attach_pre_tool_jit_notes, build_pre_tool_jit_response
 from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
 from suite.services.session_lifecycle_service import (
@@ -181,6 +182,8 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
             if is_safe_readonly_command(cmd_line):
                 return {}
 
+    if ev == "pre-tool" and _extract_post_tool_meta(payload)[0] == "read_file":
+        return build_pre_tool_jit_response(payload)
     store = PresenceStoreAdapter()
     presence = PresenceCoordService(store=store)
 
@@ -218,7 +221,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
             return gate_res
         record_approved_pre_tool_activity(payload, store=store)
         _capture_active_spec_from_pre_tool(payload, store)
-        return gate_res
+        return attach_pre_tool_jit_notes(payload, gate_res, store=store)
 
     if ev == "post-tool":
         presence.on_post_tool_use(payload)

@@ -147,10 +147,10 @@ def project_sync_modules(workspace: str = ".", *, summaries: dict[str, str] | No
 
 
 def project_upsert_note(
-    workspace: str = ".", *, note_id: str = "", kind: str = "", topic: str = "", body: str = "", priority: str = "medium"
+    workspace: str = ".", *, note_id: str = "", kind: str = "", topic: str = "", body: str = "", priority: str = "medium", path_globs: list[str] | tuple[str, ...] | str | None = None
 ) -> dict[str, Any]:
     """Cria ou atualiza uma nota de conhecimento estruturado em knowledge_notes."""
-    return _WRITER.upsert_note(workspace, note_id=note_id, kind=kind, topic=topic, body=body, priority=priority)
+    return _WRITER.upsert_note(workspace, note_id=note_id, kind=kind, topic=topic, body=body, priority=priority, path_globs=path_globs)
 
 
 def project_migrate_legacy(workspace: str = ".", *, retire_legacy_files: bool = False) -> dict[str, Any]:
@@ -225,7 +225,7 @@ def dispatch_project_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "project_sync_modules":
         return project_sync_modules(ws, summaries=args.get("summaries"))
     if name == "project_upsert_note":
-        return project_upsert_note(ws, note_id=args.get("id") or args.get("note_id", ""), kind=args.get("kind", ""), topic=args.get("topic", ""), body=args.get("body", ""), priority=args.get("priority", "medium"))
+        return project_upsert_note(ws, note_id=args.get("id") or args.get("note_id", ""), kind=args.get("kind", ""), topic=args.get("topic", ""), body=args.get("body", ""), priority=args.get("priority", "medium"), path_globs=args.get("path_globs"))
     if name == "project_migrate_legacy":
         return project_migrate_legacy(ws, retire_legacy_files=bool(args.get("retire_legacy_files", False)))
     raise ValueError(f"Ferramenta de projeto desconhecida: '{name}'.")

@@ -22,6 +22,7 @@ SAFE_READONLY_MCP_TOOLS = frozenset(
         "telemetry_scan",
         "project_query",
         "record_review_verdict",
+        "code_intel",
     }
 )
 
@@ -56,6 +57,7 @@ SAFE_SUITE_CLI_SUBCOMMANDS = (
     "review-verdict",
     "telemetry scan",
     "project query",
+    "code-intel",
 )
 
 SAFE_READONLY_PREFIXES = (

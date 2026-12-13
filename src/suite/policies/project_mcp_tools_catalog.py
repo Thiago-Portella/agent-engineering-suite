@@ -157,6 +157,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "priority": {"type": "string", "enum": ["critical", "high", "medium", "low"], "default": "medium"},
                 "topic": {"type": "string"},
                 "body": {"type": "string"},
+                "path_globs": {"type": "array", "items": {"type": "string"}},
             },
             "required": ["id", "kind", "topic", "body"],
         },

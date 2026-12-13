@@ -164,17 +164,17 @@ def test_update_plugin_skill_contract() -> None:
     rules_txt = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     assert "15 Skills" in readme_txt and "15 skills" in readme_txt
     assert "11 Agents" in readme_txt and "11 agentes" in readme_txt
-    assert "28 Ferramentas" in readme_txt
+    assert "29 Ferramentas" in readme_txt
     assert "`update-plugin`" in readme_txt
     assert "`smart-commit-worktrees`" in readme_txt
     assert "`doc-writer`" in readme_txt
     assert "`parallel-execution`" in readme_txt
     assert "15 skills" in manifest_txt and "11 agentes" in manifest_txt
-    assert "28 ferramentas" in manifest_txt
+    assert "29 ferramentas" in manifest_txt
     assert any("/update-plugin" in p for p in json.loads(manifest_txt)["suggestedPrompts"])
     assert "update-plugin" in rules_txt
     assert "smart-commit-worktrees" in rules_txt
-    assert "28 MCP" in rules_txt
+    assert "29 MCP" in rules_txt
     assert "doc-writer" in rules_txt
     assert "parallel-execution" in rules_txt
     assert (ROOT / ".agents" / "project.sql").is_file()

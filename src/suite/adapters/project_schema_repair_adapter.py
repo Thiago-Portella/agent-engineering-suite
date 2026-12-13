@@ -182,7 +182,7 @@ def _open_probe_ro(db_path: Path) -> sqlite3.Connection:
         conn.close(); raise
 
 
-def is_db_divergent_from_sql(db_path: Path, sql_path: Path, expected_user_version: int = 12) -> bool:
+def is_db_divergent_from_sql(db_path: Path, sql_path: Path, expected_user_version: int = 13) -> bool:
     """Detecta divergência estrutural, de versão ou de SHA-256 entre project.db e project.sql sem escrever no repo."""
     if not sql_path.is_file(): return False
     if not db_path.is_file(): return True
@@ -211,7 +211,7 @@ def _needs_repair(db_path: Path, sql_path: Path, expected_user_version: int, *, 
 
 
 def ensure_schema_synced_with_repair(
-    db_path: Path, sql_path: Path, expected_user_version: int = 12,
+    db_path: Path, sql_path: Path, expected_user_version: int = 13,
     *, force: bool = False, rebuild_fn: Callable[[Path, Path], None] | None = None, check_sql_mtime: bool = False,
 ) -> bool:
     """Serializa via lock (double-checked) backup em $PLUGIN_DATA e rebuild de .agents/project.db quando divergente."""

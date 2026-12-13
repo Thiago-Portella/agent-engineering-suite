@@ -227,6 +227,22 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
             "required": ["action", "session_id"],
         },
     },
+    {
+        "name": "code_intel",
+        "description": "Gera repo_map multi-stack ou blast_radius (definidores, chamadores e refs em configs) somente-leitura com cache incremental.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string", "default": "."},
+                "mode": {"type": "string", "enum": ["repo_map", "blast_radius"], "default": "repo_map"},
+                "symbol": {"type": "string", "default": ""},
+                "file_path": {"type": "string", "default": ""},
+                "focus_paths": {"type": "array", "items": {"type": "string"}},
+                "max_lines": {"type": "integer", "default": 120},
+                "max_refs": {"type": "integer", "default": 50},
+            },
+        },
+    },
 )
 
 TOOLS_CATALOG: tuple[dict[str, Any], ...] = (*CORE_TOOLS_CATALOG, *PROJECT_TOOLS_CATALOG)

@@ -44,10 +44,10 @@ def _mcp_payload(conv_id: str, ws_l: list[str], server: str, tool: str, agent: s
 def test_orchestrator_allowed_mcp_tools_matches_catalog_minus_verdict() -> None:
     all_catalog_tools = frozenset(str(item["name"]) for item in TOOLS_CATALOG)
     project_tools = frozenset(t for t in all_catalog_tools if t.startswith("project_"))
-    assert len(all_catalog_tools) == 28 and len(project_tools) == 10
+    assert len(all_catalog_tools) == 29 and len(project_tools) == 10
     assert "record_review_verdict" in all_catalog_tools
     assert ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS == all_catalog_tools - {"record_review_verdict"}
-    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 27
+    assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 28
     assert project_tools.issubset(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS)
     assert "record_review_verdict" not in ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS
 

@@ -17,7 +17,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "write_file|edit_file|write_to_file|create_file|replace_file_content|multi_replace_file_content|run_command|send_message|invoke_subagent|define_subagent|run_workflow|swarm|schedule|ask_question|call_mcp_tool|list_resources|read_resource|mcp_.*",
+        "matcher": "read_file|write_file|edit_file|write_to_file|create_file|replace_file_content|multi_replace_file_content|run_command|send_message|invoke_subagent|define_subagent|run_workflow|swarm|schedule|ask_question|call_mcp_tool|list_resources|read_resource|mcp_.*",
         "hooks": [
           {
             "type": "command",

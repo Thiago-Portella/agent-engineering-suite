@@ -3,6 +3,7 @@
 
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -102,11 +103,35 @@ def append_diagnostic_log(component: str, message: str, data_dir: Path | None = 
 
 
 def atomic_write_json_text(target: Path, json_text: str) -> None:
-    """Grava texto JSON de forma atômica no mesmo diretório usando arquivo temporário + os.replace."""
+    """Grava texto JSON de forma atômica no mesmo diretório usando arquivo temporário único + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
-    tmp.write_text(json_text, encoding="utf-8")
-    os.replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    replaced = False
+    fd_owned = True
+    try:
+        fh = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with fh:
+            fh.write(json_text)
+        for attempt in range(4):
+            try:
+                os.replace(tmp_path, target)
+                replaced = True
+                return
+            except OSError as exc:
+                is_win_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+                if not is_win_lock or attempt == 3:
+                    raise
+                time.sleep(0.015 * (attempt + 1))
+    finally:
+        if fd_owned:
+            os.close(fd)
+        if not replaced:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError as exc:
+                sys.stderr.write(f"[plugin_data_paths] Falha ao remover temporário {tmp_path.name}: {exc}\n")
 
 
 def managed_venv_dir(data_dir: Path | None = None) -> Path:
@@ -131,6 +156,12 @@ def project_db_backups_dir(data_dir: Path | None = None) -> Path:
     """Diretório em $PLUGIN_DATA para backups seguros de .agents/project.db antes de auto-reparo."""
     base = data_dir or resolve_plugin_data_dir()
     return base / "project_db_backups"
+
+
+def code_intel_cache_dir(data_dir: Path | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para cache incremental de AST/símbolos por workspace."""
+    base = data_dir or resolve_plugin_data_dir()
+    return base / "code_intel_cache"
 
 
 if __name__ == "__main__":

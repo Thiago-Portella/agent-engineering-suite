@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS knowledge_notes (
     priority TEXT NOT NULL DEFAULT 'medium',
     topic TEXT NOT NULL,
     body TEXT NOT NULL,
+    path_globs TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
 
@@ -161,9 +162,10 @@ CREATE INDEX IF NOT EXISTS idx_reviews_spec_digest ON review_audits(spec_id, fil
 CREATE INDEX IF NOT EXISTS idx_review_verifications_spec ON review_verifications(spec_id, reviewer_role);
 """
 
-# Migrações idempotentes de colunas para bancos existentes antes da tabela specs receber domain_scope.
+# Migrações idempotentes de colunas para bancos existentes antes das adições v11/v13.
 PROJECT_SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("specs", "domain_scope", "ALTER TABLE specs ADD COLUMN domain_scope TEXT NOT NULL DEFAULT ''"),
+    ("knowledge_notes", "path_globs", "ALTER TABLE knowledge_notes ADD COLUMN path_globs TEXT NOT NULL DEFAULT '[]'"),
 )
 
 # Ordem topológica de FKs garantindo reimportação determinística de .agents/project.sql.
@@ -205,7 +207,7 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "id",
     ),
     ("modules", ("path", "role", "summary", "line_count", "status", "updated_at"), "path"),
-    ("knowledge_notes", ("id", "kind", "priority", "topic", "body", "updated_at"), "id"),
+    ("knowledge_notes", ("id", "kind", "priority", "topic", "body", "path_globs", "updated_at"), "id"),
     (
         "tasks",
         ("feature", "subtask_id", "title", "role", "target_files", "status", "summary", "updated_at"),
