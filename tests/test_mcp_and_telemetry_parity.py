@@ -150,12 +150,12 @@ def test_real_mcp_launcher_stdio_roundtrip(isolated_plugin_data: Path) -> None:
         "verify_full_suite", "record_review_verdict", "gate_status", "run_mutation_check",
         "telemetry_scan", "telemetry_migrate_jsonl", "telemetry_verify", "telemetry_register_plugin",
         "tasks_status", "tasks_ready", "tasks_complete", "tmp_clean", "workspace_doctor", "session_bundle",
-        "code_intel",
+        "code_intel", "workspace_checkpoint",
         "project_init", "project_query", "project_upsert_vision", "project_upsert_spec",
         "project_upsert_criterion", "project_record_decision", "project_upsert_gap",
         "project_sync_modules", "project_upsert_note", "project_migrate_legacy",
     }
-    assert len(listed_names) == 29
+    assert len(listed_names) == 30
     assert listed_names == expected_mcp_tools
 
 

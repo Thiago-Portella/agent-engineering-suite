@@ -12,6 +12,7 @@ SRC_DIR = Path(__file__).resolve().parents[2]
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from suite.controllers.checkpoint_cli_controller import dispatch_checkpoint_cli, register_checkpoint_subparser
 from suite.controllers.project_cli_controller import (
     dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
 )
@@ -138,8 +139,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--max-lines", type=int, default=120)
     p_ci.add_argument("--max-refs", type=int, default=50)
 
+    register_checkpoint_subparser(sub)
     register_project_subparser(sub)
     return parser
+
+
+def _run_guarded(fn: Any) -> int:
+    try:
+        return _emit_status(fn())
+    except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
+        _emit({"ok": False, "error": str(exc)})
+        return 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -164,73 +174,46 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "verify":
         return _emit_status(verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))
     if args.cmd == "review-verdict":
-        try:
-            evidence = parse_json_arg(args.evidence_json, flag="--evidence-json", expected_type=dict)
-            gaps = parse_json_arg(args.gaps_json, flag="--gaps-json", expected_type=list)
-            verifications = parse_json_arg(args.verifications_json, flag="--verifications-json", expected_type=list)
-            res = submit_review_verdict(
+        return _run_guarded(
+            lambda: submit_review_verdict(
                 args.workspace, args.conv_id, args.reviewer_role, args.verdict, args.summary,
-                spec_id=args.spec_id, evidence=evidence, gaps=gaps, verifications=verifications,
+                spec_id=args.spec_id,
+                evidence=parse_json_arg(args.evidence_json, flag="--evidence-json", expected_type=dict),
+                gaps=parse_json_arg(args.gaps_json, flag="--gaps-json", expected_type=list),
+                verifications=parse_json_arg(args.verifications_json, flag="--verifications-json", expected_type=list),
             )
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        )
     if args.cmd == "gate-status":
         _emit(get_tree_gate_status(workspace=args.workspace, conv_id=args.conv_id))
         return 0
     if args.cmd == "mutation-check":
         return _emit_status(run_incremental_mutation_check(args.target_file, args.test_command, max_mutants=args.max_mutants, fast=args.fast), ok_key="success")
     if args.cmd == "code-intel":
-        try:
+        def _run_ci() -> dict[str, Any]:
             from suite.controllers.mcp_server import dispatch_code_intel
             raw_focus = args.focus_paths
             focus_paths = None if raw_focus is None else (parse_str_list_arg(raw_focus[0], flag="--focus-paths") if len(raw_focus) == 1 else [p.strip() for p in raw_focus if p.strip()])
-            res = dispatch_code_intel({"workspace": args.workspace, "mode": args.mode, "symbol": args.symbol, "file_path": args.file_path, "focus_paths": focus_paths, "max_lines": args.max_lines, "max_refs": args.max_refs})
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+            return dispatch_code_intel({"workspace": args.workspace, "mode": args.mode, "symbol": args.symbol, "file_path": args.file_path, "focus_paths": focus_paths, "max_lines": args.max_lines, "max_refs": args.max_refs})
+        return _run_guarded(_run_ci)
+    if args.cmd == "checkpoint":
+        return _run_guarded(lambda: dispatch_checkpoint_cli(args))
     if args.cmd == "project":
-        try:
-            res = dispatch_project_cli(args)
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        return _run_guarded(lambda: dispatch_project_cli(args))
     if args.cmd == "tasks":
-        try:
-            res = dispatch_tasks_cli(args)
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        return _run_guarded(lambda: dispatch_tasks_cli(args))
     if args.cmd == "tmp":
-        try:
-            res = tmp_clean(args.workspace, external_days=args.external_days, task_days=args.task_days, dry_run=args.dry_run, session_days=args.session_days)
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        return _run_guarded(lambda: tmp_clean(args.workspace, external_days=args.external_days, task_days=args.task_days, dry_run=args.dry_run, session_days=args.session_days))
     if args.cmd == "doctor":
-        try:
-            res = workspace_doctor(args.workspace)
-        except (ValueError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        return _run_guarded(lambda: workspace_doctor(args.workspace))
     if args.cmd == "session":
-        try:
-            res = session_bundle(
+        return _run_guarded(
+            lambda: session_bundle(
                 args.workspace, args.sess_cmd, args.session_id, goal=getattr(args, "goal", ""),
                 mode=getattr(args, "mode", "light"), phase=getattr(args, "phase", None),
                 files=getattr(args, "files", None), note=getattr(args, "note", None),
                 status=getattr(args, "status", None), summary=getattr(args, "summary", None),
             )
-        except (ValueError, FileNotFoundError, KeyError, OSError) as exc:
-            _emit({"ok": False, "error": str(exc)})
-            return 1
-        return _emit_status(res)
+        )
     if args.tel_cmd == "scan":
         return _emit_status(telemetry_scan(args.project_dir))
     if args.tel_cmd == "migrate-jsonl":

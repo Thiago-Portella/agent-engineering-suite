@@ -3,8 +3,12 @@
 
 from typing import Any
 
+from suite.adapters.plugin_data_paths import presence_db_path
+from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.project_db_tasks_adapter import ProjectDbTasksAdapter
+from suite.adapters.repo_root_adapter import resolve_repo_root
 from suite.adapters.tmp_workspace_adapter import (
     collect_markdown_workspace,
     collect_tmp_entries,
@@ -14,9 +18,10 @@ from suite.adapters.tmp_workspace_adapter import (
 )
 from suite.adapters.workspace_session_adapter import collect_session_entries
 from suite.policies.markdown_link_policy import find_broken_markdown_links
-from suite.policies.session_bundle_policy import plan_session_cleanup
+from suite.policies.session_bundle_policy import CLOSED_SESSION_STATUSES, plan_session_cleanup
 from suite.policies.task_graph_policy import evaluate_task_graph, plan_tmp_cleanup, select_ready_batch
 from suite.policies.task_schema_policy import validate_subtasks_schema_v2
+from suite.services.checkpoint_service import cleanup_expired_checkpoints_and_worktrees
 
 
 def _read_feature_tasks(workspace: str, feature: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -144,14 +149,45 @@ def save_feature_tasks(
     }
 
 
+def _collect_active_session_ids(
+    workspace: str,
+    session_entries: list[dict[str, Any]],
+    now_ts: float,
+    data_dir: Any = None,
+) -> set[str]:
+    """Combina sessões abertas em .tmp/sessions/ com sessões ativas no PresenceStoreAdapter."""
+    active: set[str] = set()
+    for entry in session_entries:
+        sid = str(entry.get("session_id") or "").strip()
+        status = str(entry.get("status", "active")).strip().lower()
+        if sid and status not in CLOSED_SESSION_STATUSES:
+            active.add(sid)
+            if len(sid) > 48:
+                active.add(sid[:48])
+    repo_root, _ = resolve_repo_root([workspace])
+    store = PresenceStoreAdapter(db_path=presence_db_path(data_dir)) if data_dir else PresenceStoreAdapter()
+    peers = PresenceGraphAdapter(store).list_active_peers("__tmp_clean__", repo_root, now_ts)
+    for peer in peers:
+        for raw_sid in (peer.get("conversation_id"), peer.get("root_session_id"), *(peer.get("member_ids") or ())):
+            sid = str(raw_sid or "").strip()
+            if sid:
+                active.add(sid)
+                if len(sid) > 48:
+                    active.add(sid[:48])
+    return active
+
+
 def tmp_clean(
     workspace: str,
     external_days: int = 7,
     task_days: int = 30,
     dry_run: bool = False,
     session_days: int = 7,
+    checkpoint_days: int = 7,
+    worktree_days: int = 7,
+    data_dir: str | None = None,
 ) -> dict[str, Any]:
-    """Avalia e opcionalmente remove artefatos expirados em .tmp/, protegendo tarefas e sessões ativas."""
+    """Avalia e opcionalmente remove artefatos expirados em .tmp/, checkpoints e worktrees, protegendo ativos."""
     entries, now_ts = collect_tmp_entries(workspace)
     plan = plan_tmp_cleanup(entries, now_ts=now_ts, external_days=external_days, task_days=task_days)
     session_entries, sess_now_ts = collect_session_entries(workspace)
@@ -165,17 +201,30 @@ def tmp_clean(
     else:
         removed_paths = remove_tmp_entries(workspace, planned_paths)
 
+    active_session_ids = _collect_active_session_ids(workspace, session_entries, sess_now_ts, data_dir=data_dir)
+    checkpoints_cleanup = cleanup_expired_checkpoints_and_worktrees(
+        workspace,
+        active_session_ids=active_session_ids,
+        checkpoint_days=checkpoint_days,
+        worktree_days=worktree_days,
+        dry_run=dry_run,
+        data_dir=data_dir,
+    )
+
     removed_set = set(removed_paths)
     return {
-        "ok": True,
+        "ok": bool(checkpoints_cleanup.get("ok", True)),
         "dry_run": bool(dry_run),
         "external_days": external_days,
         "task_days": task_days,
         "session_days": session_days,
+        "checkpoint_days": checkpoint_days,
+        "worktree_days": worktree_days,
         "removed": planned_remove if dry_run else [item for item in planned_remove if item["path"] in removed_set],
         "kept": planned_keep,
         "removed_count": len(removed_paths),
         "kept_count": len(planned_keep),
+        "checkpoints_cleanup": checkpoints_cleanup,
     }
 
 

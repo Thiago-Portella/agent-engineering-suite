@@ -11,7 +11,9 @@ from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import is_artifact_path, normalize_rel_path, resolve_repo_root
 from suite.adapters.subagent_binding_adapter import SubagentBindingAdapter, extract_subagent_binding_from_post_tool
+from suite.policies.agent_gate_policy import is_readonly_agent_role
 from suite.policies.path_identity_policy import extract_task_summary
+from suite.services.checkpoint_service import auto_provision_worktree_on_collision, is_target_in_own_worktree
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 SPAWN_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm"})
@@ -118,6 +120,16 @@ class PresenceCoordService:
             return {"injectSteps": [{"systemMessage": {"systemMessage": alert}}]}
         return {}
 
+    def _deny_with_worktree(self, ws_path: str, conv_id: str, reason: str, *, agent_role: str = "") -> dict[str, Any]:
+        role = agent_role or self.store.get_session_identity(conv_id)[1]
+        if not is_readonly_agent_role(role):
+            wt = auto_provision_worktree_on_collision(ws_path, conv_id)
+            if wt.get("ok") and wt.get("worktree_path"):
+                wt_path, branch = str(wt["worktree_path"]), str(wt.get("branch") or "")
+                msg = f"{reason}\n[PRESENCE-WORKTREE] Worktree isolado provisionado automaticamente em '{wt_path}' (branch '{branch}'). Aplique suas edições nesse caminho."
+                return {"decision": "deny", "reason": msg, "auto_worktree_path": wt_path}
+        return {"decision": "deny", "reason": reason}
+
     def on_pre_tool_use(self, payload: dict[str, Any]) -> dict[str, Any]:
         conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)
         if not conv_id:
@@ -153,39 +165,35 @@ class PresenceCoordService:
         )
         if not target_path or is_artifact_path(target_path, str(payload.get("artifactDirectoryPath") or "")):
             return {"decision": "allow"}
+        if is_target_in_own_worktree(target_path, ws_path, conv_id):
+            return {"decision": "allow"}
 
         peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
         pending = [p for p in peers if self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None]
         if pending:
             ids_str = ", ".join(p["conversation_id"] for p in pending)
             first = pending[0]
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"[PRESENCE-MESH] BLOQUEIO DE COORDENAÇÃO: Há chat(s) de topo ativo(s) no "
-                    f"mesmo diretório ({ids_str}) sem alinhamento prévio.\n"
-                    f"Tarefa do par {first['conversation_id']}: {first['current_task'] or '(não informada)'}.\n"
-                    f'Chame send_message(Recipient="{first["conversation_id"]}", '
-                    f'Message="Olá! Meu ID é {conv_id}. Estou trabalhando em: {task or target_path}. '
-                    f'Quero editar {target_path}.") antes de modificar arquivos.'
-                ),
-            }
+            return self._deny_with_worktree(ws_path, conv_id, (
+                f"[PRESENCE-MESH] BLOQUEIO DE COORDENAÇÃO: Há chat(s) de topo ativo(s) no "
+                f"mesmo diretório ({ids_str}) sem alinhamento prévio.\n"
+                f"Tarefa do par {first['conversation_id']}: {first['current_task'] or '(não informada)'}.\n"
+                f'Chame send_message(Recipient="{first["conversation_id"]}", '
+                f'Message="Olá! Meu ID é {conv_id}. Estou trabalhando em: {task or target_path}. '
+                f'Quero editar {target_path}.") antes de modificar arquivos.'
+            ))
 
         rel_path = normalize_rel_path(target_path, ws_path, repo_root)
         owners = self.graph.get_file_owners(repo_root, ws_path, rel_path, conv_id, now_ts)
         uncoordinated = [o for o in owners if not o["aligned_for_file"]]
         if uncoordinated:
             owner = uncoordinated[0]
-            return {
-                "decision": "deny",
-                "reason": (
-                    f"[PRESENCE-MESH] COLISÃO DE ARQUIVO DETECTADA em '{rel_path}'!\n"
-                    f"O chat {owner['conversation_id']} já modificou este arquivo neste diretório.\n"
-                    f'Envie send_message(Recipient="{owner["conversation_id"]}", '
-                    f'Message="Meu ID é {conv_id}; preciso editar também {rel_path}, podemos combinar?") '
-                    "antes de continuar."
-                ),
-            }
+            return self._deny_with_worktree(ws_path, conv_id, (
+                f"[PRESENCE-MESH] COLISÃO DE ARQUIVO DETECTADA em '{rel_path}'!\n"
+                f"O chat {owner['conversation_id']} já modificou este arquivo neste diretório.\n"
+                f'Envie send_message(Recipient="{owner["conversation_id"]}", '
+                f'Message="Meu ID é {conv_id}; preciso editar também {rel_path}, podemos combinar?") '
+                "antes de continuar."
+            ))
 
         self.graph.record_touched_file(conv_id, repo_root, rel_path, now_ts)
         return {"decision": "allow"}

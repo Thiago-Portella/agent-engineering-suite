@@ -20,6 +20,57 @@ def canonicalize_fs_path(raw_path: str | Path) -> str:
     return normalize_posix_path(resolved, case_fold=(os.name == "nt"))
 
 
+def has_git_marker(workspace: str | Path) -> bool:
+    """Verifica rapidamente em filesystem se workspace ou algum ancestral é um repositório Git."""
+    if os.environ.get("GIT_DIR"):
+        return True
+    cur = Path(os.path.abspath(os.path.expanduser(str(workspace or "."))))
+    if cur.is_file():
+        cur = cur.parent
+    return any((p / ".git").exists() or ((p / "HEAD").is_file() and (p / "objects").is_dir()) for p in (cur, *cur.parents))
+
+
+def find_git_toplevel_fast(workspace: str | Path) -> str | None:
+    """Resolve a raiz do worktree/repositório via .git em memória sem subprocesso."""
+    if os.environ.get("GIT_DIR"):
+        return None
+    cur = Path(os.path.abspath(os.path.expanduser(str(workspace or "."))))
+    if cur.is_file():
+        cur = cur.parent
+    for parent in (cur, *cur.parents):
+        if (parent / ".git").exists():
+            return str(parent)
+    return None
+
+
+def read_git_ref_fast(repo_root: str | Path, ref_name: str) -> str | None:
+    """Lê SHA-1 de 40 hex de HEAD ou ref solta em .git/ sem subprocesso (None se packed/worktree)."""
+    if os.environ.get("GIT_DIR"):
+        return None
+    git_dir = Path(repo_root) / ".git"
+    if not git_dir.is_dir():
+        return None
+    target = ref_name
+    if target == "HEAD":
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        raw = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.startswith("ref: "):
+            target = raw[5:].strip()
+        elif len(raw) == 40 and all(c in "0123456789abcdefABCDEF" for c in raw):
+            return raw.lower()
+        else:
+            return None
+    if not target.startswith("refs/") or ".." in target:
+        return None
+    ref_file = git_dir / Path(*target.split("/"))
+    if not ref_file.is_file():
+        return None
+    sha = ref_file.read_text(encoding="utf-8", errors="ignore").strip()
+    return sha if len(sha) == 40 and all(c in "0123456789abcdefABCDEF" for c in sha) else None
+
+
 def _resolve_gitdir_pointer(git_file: Path) -> str:
     try:
         content = git_file.read_text(encoding="utf-8", errors="ignore")

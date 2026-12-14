@@ -16,7 +16,9 @@ _LOGGER = logging.getLogger(__name__)
 _MAX_BACKUPS_PER_WORKSPACE, _MTIME_EPSILON_SEC = 8, 0.01
 _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 5, 0.02
 _REQUIRED_TABLES: frozenset[str] = frozenset(tbl for tbl, _, _ in DUMP_TABLE_ORDER)
-_REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = tuple((tbl, col) for tbl, col, _ in PROJECT_SCHEMA_COLUMN_MIGRATIONS)
+_REQUIRED_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {}
+for _tbl, _col, _ in PROJECT_SCHEMA_COLUMN_MIGRATIONS:
+    _REQUIRED_COLUMNS_BY_TABLE[_tbl] = _REQUIRED_COLUMNS_BY_TABLE.get(_tbl, frozenset()) | {_col}
 _SYNC_CHECK_CACHE_MAX = 256
 _SYNC_CHECK_CACHE: dict[tuple[Any, ...], bool] = {}
 
@@ -50,7 +52,7 @@ def _sync_check_cache_key(db_path: Path, sql_path: Path, expected_user_version: 
             return None
         state_sig = (state_st.st_dev, state_st.st_ino, state_st.st_size, state_st.st_mtime_ns)
     return (
-        (str(db_path.resolve(strict=False)), db_st.st_dev, db_st.st_ino, db_st.st_size, db_st.st_mtime_ns),
+        (os.path.normcase(os.path.abspath(str(db_path))), db_st.st_dev, db_st.st_ino, db_st.st_size, db_st.st_mtime_ns),
         (sql_st.st_dev, sql_st.st_ino, sql_st.st_size, sql_st.st_mtime_ns),
         state_sig, expected_user_version,
     )
@@ -63,7 +65,7 @@ def _remember_sync_ok(cache_key: tuple[Any, ...]) -> None:
 
 def _invalidate_sync_cache(db_path: Path) -> None:
     if not _SYNC_CHECK_CACHE: return
-    resolved = str(db_path.resolve(strict=False))
+    resolved = os.path.normcase(os.path.abspath(str(db_path)))
     for key in [k for k in _SYNC_CHECK_CACHE if k[0][0] == resolved]:
         _SYNC_CHECK_CACHE.pop(key, None)
 
@@ -195,8 +197,8 @@ def is_db_divergent_from_sql(db_path: Path, sql_path: Path, expected_user_versio
             if (int(row[0]) if row is not None else 0) != expected_user_version: return True
             tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table';").fetchall()}
             if not _REQUIRED_TABLES.issubset(tables): return True
-            for table, column in _REQUIRED_COLUMNS:
-                if column not in {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table});").fetchall()}: return True
+            for table, req_cols in _REQUIRED_COLUMNS_BY_TABLE.items():
+                if not req_cols.issubset({str(r[1]) for r in conn.execute(f"PRAGMA table_info({table});").fetchall()}): return True
     except (sqlite3.Error, OSError, ValueError) as exc:
         _LOGGER.debug("Divergência estrutural ou erro ao inspecionar '%s': %s", db_path.name, exc)
         return True

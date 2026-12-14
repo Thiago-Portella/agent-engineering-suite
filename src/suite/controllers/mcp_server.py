@@ -137,6 +137,9 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
     if name == "code_intel":
         return dispatch_code_intel(args)
+    if name == "workspace_checkpoint":
+        from suite.services.checkpoint_service import dispatch_checkpoint_tool
+        return dispatch_checkpoint_tool(args)
     raise ValueError(f"Ferramenta desconhecida: {name}")
 
 

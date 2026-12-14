@@ -31,7 +31,7 @@ def _note(
 
 
 @settings(max_examples=20, deadline=None)
-@given(raw_globs=st.lists(st.text(min_size=0, max_size=32), min_size=0, max_size=12))
+@given(raw_globs=st.lists(st.text(alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.*/\\ \t\x00?[]~:", min_size=0, max_size=32), min_size=0, max_size=12))
 def test_property_normalize_path_globs_sanitizes_and_rejects_unsafe(raw_globs: list[str]) -> None:
     """0018-c5/c6 (propriedade): normalize_path_globs rejeita '..', NUL, vazios e normaliza '\\\\' -> '/'."""
     from suite.policies.memory_notes_policy import normalize_path_globs

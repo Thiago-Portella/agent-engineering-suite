@@ -28,7 +28,7 @@ def _db_stat_key(db_path: Path) -> _DbStatKey | None:
     except OSError as exc:
         _LOGGER.debug("Falha transitória ao inspecionar '%s': %s", db_path.name, exc)
         return None
-    return None if st.st_ino == 0 else (str(db_path.resolve(strict=False)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    return None if st.st_ino == 0 else (os.path.normcase(os.path.abspath(str(db_path))), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 def _remember_sql_export(sql_key: str, entry: tuple[int, int, str]) -> None:
     if len(_LAST_SQL_EXPORT) >= 64: _LAST_SQL_EXPORT.clear()
     _LAST_SQL_EXPORT[sql_key] = entry
@@ -94,8 +94,8 @@ def _open_file_ro(db_path: Path) -> sqlite3.Connection:
 
 def _configure_rw_connection(conn: sqlite3.Connection, *, init_wal: bool = False) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
-    if init_wal: conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = OFF;" if os.environ.get("PYTEST_CURRENT_TEST") else "PRAGMA synchronous = NORMAL;")
+    if init_wal: conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA foreign_keys = ON;"); conn.execute("PRAGMA busy_timeout = 5000;")
     return conn
 
@@ -103,7 +103,7 @@ def _ensure_v11_schema(conn: sqlite3.Connection) -> None:
     from suite.adapters.review_verification_adapter import ensure_v11_schema_columns
     ensure_v11_schema_columns(conn)
 def _load_schema_and_sql(conn: sqlite3.Connection, sql_path: Path | None, label: str) -> None:
-    conn.execute("PRAGMA foreign_keys = OFF;"); conn.executescript(PROJECT_SCHEMA_SQL)
+    conn.executescript(PROJECT_SCHEMA_SQL); conn.execute("PRAGMA foreign_keys = OFF;")
     if sql_path is not None and sql_path.is_file():
         if (sql_body := sql_path.read_text(encoding="utf-8")).strip(): conn.executescript(sql_body)
     _ensure_v11_schema(conn); conn.execute(f"PRAGMA user_version = {_PROJECT_DB_USER_VERSION};"); conn.execute("PRAGMA foreign_keys = ON;")
@@ -123,6 +123,7 @@ def _rebuild_db_unlocked(db_path: Path, sql_path: Path) -> None:
     os.close(fd); tmp_path, replaced = Path(tmp_name), False
     try:
         with closing(sqlite3.connect(str(tmp_path))) as conn:
+            if os.environ.get("PYTEST_CURRENT_TEST"): conn.execute("PRAGMA synchronous = OFF;")
             _load_schema_and_sql(conn, sql_path, db_path.name)
             conn.execute("PRAGMA journal_mode = WAL;"); conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"); conn.commit()
         _remove_sidecars(tmp_path); _replace_with_retry(tmp_path, db_path); replaced = True
@@ -133,6 +134,13 @@ def _rebuild_db_unlocked(db_path: Path, sql_path: Path) -> None:
 def _rebuild_db_atomically(db_path: Path, sql_path: Path) -> None:
     with _project_store_lock(db_path.parent): _rebuild_db_unlocked(db_path, sql_path)
 
+def _write_sql_payload(sql_path: Path, payload: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle: handle.write(payload)
+        _replace_with_retry(tmp_path, sql_path)
+    finally: _unlink_best_effort(tmp_path)
 def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
     if _is_db_initialized(db_path):
         conn = sqlite3.connect(str(db_path))
@@ -215,7 +223,7 @@ class ProjectDbCoreAdapter:
             finally:
                 if started_tx and active.in_transaction: active.execute("ROLLBACK;")
                 if conn is None: active.close()
-            payload, sql_key = "\n".join([*lines, "COMMIT;"]) + "\n", str(sql_path.resolve(strict=False))
+            payload, sql_key = "\n".join([*lines, "COMMIT;"]) + "\n", os.path.normcase(os.path.abspath(str(sql_path)))
             if sql_path.is_file():
                 st_sql, cached = sql_path.stat(), _LAST_SQL_EXPORT.get(sql_key)
                 same = (cached[2] == payload) if (cached and cached[0] == st_sql.st_size and cached[1] == st_sql.st_mtime_ns) else (sql_path.read_text(encoding="utf-8") == payload)
@@ -225,13 +233,7 @@ class ProjectDbCoreAdapter:
                         st_sql = sql_path.stat()
                     _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
                     return sql_path
-            fd, tmp_name = tempfile.mkstemp(prefix=".project_dump_", suffix=".sql", dir=str(sql_path.parent))
-            tmp_path = Path(tmp_name)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle: handle.write(payload)
-                _replace_with_retry(tmp_path, sql_path)
-            finally:
-                _unlink_best_effort(tmp_path)
+            _write_sql_payload(sql_path, payload)
             if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime): os.utime(sql_path, (db_mtime, db_mtime))
             st_new = sql_path.stat()
             _remember_sql_export(sql_key, (st_new.st_size, st_new.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)

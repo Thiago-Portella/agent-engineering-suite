@@ -97,7 +97,7 @@ def evaluate_orchestrator_mcp_access(
     server_name: str,
     tool_name: str,
 ) -> dict[str, Any]:
-    """Aplica allowlist física de 28/29 ferramentas MCP apenas para sessões orchestrator."""
+    """Aplica allowlist física de 29/30 ferramentas MCP apenas para sessões orchestrator."""
     if not is_orchestrator:
         return {"decision": "allow"}
 

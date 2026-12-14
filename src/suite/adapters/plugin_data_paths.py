@@ -68,7 +68,16 @@ def resolve_plugin_data_dir() -> Path:
     return fallback
 
 
-def presence_db_path(data_dir: Path | None = None) -> Path:
+def _normalize_base_dir(data_dir: Path | str | None) -> Path:
+    if data_dir is None:
+        return resolve_plugin_data_dir()
+    if isinstance(data_dir, str):
+        cleaned = data_dir.strip()
+        return Path(cleaned) if cleaned else resolve_plugin_data_dir()
+    return Path(data_dir)
+
+
+def presence_db_path(data_dir: Path | str | None = None) -> Path:
     """Caminho do banco SQLite WAL da malha de presença (rejeita overrides dentro do clone)."""
     override = os.environ.get("PRESENCE_MESH_DB", "").strip()
     if override:
@@ -76,25 +85,22 @@ def presence_db_path(data_dir: Path | None = None) -> Path:
         cand = Path(override).expanduser().resolve(strict=False)
         if not _is_inside_or_equal(cand, root):
             return cand
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "presence_mesh.db"
+    return _normalize_base_dir(data_dir) / "presence_mesh.db"
 
 
-def updater_state_path(data_dir: Path | None = None) -> Path:
+def updater_state_path(data_dir: Path | str | None = None) -> Path:
     """Caminho do arquivo JSON de controle da janela de 24h do auto-updater."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "updater_state.json"
+    return _normalize_base_dir(data_dir) / "updater_state.json"
 
 
-def updater_log_path(data_dir: Path | None = None) -> Path:
+def updater_log_path(data_dir: Path | str | None = None) -> Path:
     """Caminho do arquivo de log silencioso do auto-updater e diagnósticos."""
-    base = data_dir or resolve_plugin_data_dir()
-    log_dir = base / "logs"
+    log_dir = _normalize_base_dir(data_dir) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir / "updater.log"
 
 
-def append_diagnostic_log(component: str, message: str, data_dir: Path | None = None) -> None:
+def append_diagnostic_log(component: str, message: str, data_dir: Path | str | None = None) -> None:
     """Registra falhas operacionais em $PLUGIN_DATA/logs/updater.log sem poluir stdout."""
     log_file = updater_log_path(data_dir)
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -134,34 +140,35 @@ def atomic_write_json_text(target: Path, json_text: str) -> None:
                 sys.stderr.write(f"[plugin_data_paths] Falha ao remover temporário {tmp_path.name}: {exc}\n")
 
 
-def managed_venv_dir(data_dir: Path | None = None) -> Path:
+def managed_venv_dir(data_dir: Path | str | None = None) -> Path:
     """Caminho do ambiente virtual gerenciado fora da árvore Git."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / ".venv"
+    return _normalize_base_dir(data_dir) / ".venv"
 
 
-def managed_venv_python(data_dir: Path | None = None) -> Path:
+def managed_venv_python(data_dir: Path | str | None = None) -> Path:
     """Caminho esperado do executável Python dentro da .venv gerenciada."""
     vdir = managed_venv_dir(data_dir)
     return vdir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def project_sql_state_dir(data_dir: Path | None = None) -> Path:
+def project_sql_state_dir(data_dir: Path | str | None = None) -> Path:
     """Diretório em $PLUGIN_DATA para registrar o SHA-256 aplicado de .agents/project.sql por workspace."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "project_sql_state"
+    return _normalize_base_dir(data_dir) / "project_sql_state"
 
 
-def project_db_backups_dir(data_dir: Path | None = None) -> Path:
+def project_db_backups_dir(data_dir: Path | str | None = None) -> Path:
     """Diretório em $PLUGIN_DATA para backups seguros de .agents/project.db antes de auto-reparo."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "project_db_backups"
+    return _normalize_base_dir(data_dir) / "project_db_backups"
 
 
-def code_intel_cache_dir(data_dir: Path | None = None) -> Path:
+def code_intel_cache_dir(data_dir: Path | str | None = None) -> Path:
     """Diretório em $PLUGIN_DATA para cache incremental de AST/símbolos por workspace."""
-    base = data_dir or resolve_plugin_data_dir()
-    return base / "code_intel_cache"
+    return _normalize_base_dir(data_dir) / "code_intel_cache"
+
+
+def worktrees_dir(data_dir: Path | str | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para git worktrees isolados gerenciados pela suíte."""
+    return _normalize_base_dir(data_dir) / "worktrees"
 
 
 if __name__ == "__main__":

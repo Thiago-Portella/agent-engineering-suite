@@ -141,7 +141,8 @@ def test_property_decision_mutation_invariant(existing: str | None, approved: bo
     assert ok is expected
 
 
-def test_project_init_wal_fk_and_deterministic_dump(tmp_path: Path) -> None:
+def test_project_init_wal_fk_and_deterministic_dump(tmp_path: Path, isolated_plugin_data: Path) -> None:
+    assert isolated_plugin_data.is_dir()
     ws = tmp_path / "ws_core"
     ws.mkdir()
     res = project_init(

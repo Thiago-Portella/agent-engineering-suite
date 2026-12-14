@@ -1,11 +1,11 @@
 ---
 name: smart-commit-worktrees
-description: Fluxo autônomo pós-certificação para usuários leigos: Conventional Commit automático via coder após suite-cli verify e revisões APPROVED, confirmação obrigatória apenas antes de git push e isolamento invisível com git worktree sob conflito paralelo.
+description: Fluxo autônomo pós-certificação para usuários leigos: Conventional Commit automático via coder após suite-cli verify e revisões APPROVED, confirmação obrigatória apenas antes de git push, checkpoints transacionais (workspace_checkpoint) e isolamento invisível com auto-worktree sob colisão [PRESENCE-MESH].
 ---
 
-# Smart Commit & Worktrees (`smart-commit-worktrees`)
+# Smart Commit, Checkpoints & Worktrees (`smart-commit-worktrees`)
 
-Fluxo de fechamento seguro pensado para usuários leigos: a suíte versiona entregas certificadas automaticamente sem expor comandos Git, pede confirmação humana simples somente antes de publicar remotamente (`git push`) e isola entregas paralelas conflitantes de forma invisível com `git worktree`.
+Fluxo de fechamento e isolamento seguro pensado para usuários leigos: a suíte grava checkpoints transacionais sem sujar `HEAD` nem `git stash`, versiona entregas certificadas automaticamente sem expor comandos Git, pede confirmação humana simples somente antes de publicar remotamente (`git push`) e isola entregas paralelas conflitantes de forma invisível com `git worktree`.
 
 ## 1. Commit Automático Pós-Certificação (Sem Perguntar ao Usuário)
 1. **Pré-condições Obrigatórias (Bloqueantes):**
@@ -19,9 +19,13 @@ Fluxo de fechamento seguro pensado para usuários leigos: a suíte versiona entr
 - Após concluir o commit local, o `orchestrator` informa o resultado em linguagem humana simples e pergunta se o usuário deseja enviar/publicar a atualização para o repositório remoto.
 - Somente após confirmação explícita do usuário o `orchestrator` delega o `git push` ao `coder`.
 
-## 3. Isolamento Invisível com `git worktree` (Apenas Sob Conflito Paralelo)
+## 3. Checkpointing & Rewind Transacional (`workspace_checkpoint`)
+- **Refs Isoladas (`refs/suite-checkpoints/<sessao>/<label>`):** Use a tool MCP `workspace_checkpoint` (ou CLI `bin/suite-cli checkpoint save|list|rewind`) para capturar e listar snapshots via índice temporário, sem alterar `HEAD`, `git log` ou `git stash list`.
+- **Rewind Seguro com Safety-Checkpoint Automático:**
+  1. Antes de restaurar, `workspace_checkpoint(action="rewind", dry_run=true)` simula o rewind sem escrever no disco;
+  2. Em `dry_run=false`, a suíte grava automaticamente um `safety-pre-rewind-*` antes de restaurar os arquivos do snapshot-alvo, permitindo desfazer o próprio rewind sem perda de trabalho.
+
+## 4. Auto-Worktree Sob Colisão `[PRESENCE-MESH]` e Isolamento Paralelo
 - Quando ondas paralelas em `parallel-execution` tiverem arquivos disjuntos, continue no workspace principal (sem sobrecarga de worktree).
-- Quando duas entregas paralelas precisarem tocar arquivos conflitantes no mesmo repositório:
-  1. Delegue ao `coder` criar uma worktree temporária isolada (`git worktree add <dir-isolado> -b <branch-temp>`) fora da árvore versionada;
-  2. Execute implementação e validação (`suite-cli verify`) na worktree isolada;
-  3. Integre as alterações com merge limpo na branch principal, valide novamente com `test-engineer` (`suite-cli verify`) e remova a worktree e a branch temporária (`git worktree remove` + `git branch -d`) sem deixar rastros.
+- **Auto-Worktree Automático no `PreToolUse`:** Quando outro chat de topo ativo toca o mesmo arquivo no mesmo repositório Git, o hook `PreToolUse` detecta a colisão `[PRESENCE-MESH]`, provisiona automaticamente um `git worktree` isolado fora do repositório em `$PLUGIN_DATA/worktrees/<repo_hash>/<sessao>` (degradando graciosamente fora de repositórios Git) e devolve o caminho pronto no motivo do bloqueio.
+- **Gestão e Expurgo Seguro:** Worktrees isolados também podem ser criados, listados e removidos via `workspace_checkpoint` (`worktree_ensure`, `worktree_list`, `worktree_remove`) ou `bin/suite-cli checkpoint worktree-ensure|worktree-list|worktree-remove`. Após integrar com merge limpo e validar com `test-engineer` (`suite-cli verify`), `tmp_clean` expurga automaticamente checkpoints e worktrees expirados de sessões inativas protegendo 100% das sessões ativas.

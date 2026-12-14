@@ -37,51 +37,51 @@ def _run_cli_inproc(args: list[str], capsys: pytest.CaptureFixture[str]) -> tupl
 
 
 def test_validate_mvi_context_valid_exact_boundary_and_codebase_refs() -> None:
-    """Confirma aposentadoria de validate_mvi_context/collect_mvi_workspace e catálogo 10/15/29 válido."""
+    """Confirma aposentadoria de validate_mvi_context/collect_mvi_workspace e catálogo 10/15/30 válido."""
     assert not hasattr(mvi_policy, "validate_mvi_context")
     assert not hasattr(session_adapter, "collect_mvi_workspace")
     assert len(FULL_10_AGENTS) == 10 and "context-manager" not in FULL_10_AGENTS
     assert len(FULL_15_SKILLS) == 15
 
-    rules_ok = f"Agentes: {', '.join(sorted(FULL_10_AGENTS))}. 29 MCP nativas."
+    rules_ok = f"Agentes: {', '.join(sorted(FULL_10_AGENTS))}. 30 MCP nativas."
     orch_ok = f"Subagentes: {', '.join(sorted(FULL_10_AGENTS - {'orchestrator'}))}."
-    manifest_ok = {"description": "Suíte com 10 agentes, 15 skills e 29 ferramentas nativas."}
-    readme_ok = f"10 agentes: {', '.join(sorted(FULL_10_AGENTS))}. 15 skills: {', '.join(sorted(FULL_15_SKILLS))}. 29 ferramentas."
-    res = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=29)
+    manifest_ok = {"description": "Suíte com 10 agentes, 15 skills e 30 ferramentas nativas."}
+    readme_ok = f"10 agentes: {', '.join(sorted(FULL_10_AGENTS))}. 15 skills: {', '.join(sorted(FULL_15_SKILLS))}. 30 ferramentas."
+    res = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=30)
     assert res["ok"] is True
     assert res["violations"] == []
 
 
 def test_validate_mvi_context_detects_line_limit_header_nav_and_codebase_violations() -> None:
-    """Valida todas as violações de sincronia do catálogo 10/15/29 e todos os estados do hint."""
-    rules_full = f"Agentes: {', '.join(sorted(FULL_10_AGENTS))}. 29 MCP nativas."
+    """Valida todas as violações de sincronia do catálogo 10/15/30 e todos os estados do hint."""
+    rules_full = f"Agentes: {', '.join(sorted(FULL_10_AGENTS))}. 30 MCP nativas."
     orch_full = f"Subagentes: {', '.join(sorted(FULL_10_AGENTS - {'orchestrator'}))}."
-    manifest_full = {"description": "Suíte com 10 agentes, 15 skills e 29 ferramentas nativas."}
-    readme_full = f"10 agentes: {', '.join(sorted(FULL_10_AGENTS))}. 15 skills: {', '.join(sorted(FULL_15_SKILLS))}. 29 ferramentas."
+    manifest_full = {"description": "Suíte com 10 agentes, 15 skills e 30 ferramentas nativas."}
+    readme_full = f"10 agentes: {', '.join(sorted(FULL_10_AGENTS))}. 15 skills: {', '.join(sorted(FULL_15_SKILLS))}. 30 ferramentas."
 
-    miss_rules = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full.replace("doc-writer", ""), orch_full, manifest_full, readme_full, tool_count=29)
+    miss_rules = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full.replace("doc-writer", ""), orch_full, manifest_full, readme_full, tool_count=30)
     assert miss_rules["ok"] is False
     assert any("doc-writer" in v and "rules/AGENTS.md" in v for v in miss_rules["violations"])
 
-    miss_orch = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full, orch_full.replace("spec-reviewer", ""), manifest_full, readme_full, tool_count=29)
+    miss_orch = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full, orch_full.replace("spec-reviewer", ""), manifest_full, readme_full, tool_count=30)
     assert miss_orch["ok"] is False
     assert any("spec-reviewer" in v and "orchestrator.md" in v for v in miss_orch["violations"])
 
-    miss_readme = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full, orch_full, manifest_full, readme_full.replace("context-setup", ""), tool_count=29)
+    miss_readme = audit_plugin_catalog_sync(FULL_10_AGENTS, FULL_15_SKILLS, rules_full, orch_full, manifest_full, readme_full.replace("context-setup", ""), tool_count=30)
     assert miss_readme["ok"] is False
     assert any("context-setup" in v and "README.md" in v for v in miss_readme["violations"])
 
     bad_counts = audit_plugin_catalog_sync(
-        FULL_10_AGENTS, FULL_15_SKILLS, rules_full.replace("29 MCP", "28 MCP"), orch_full,
-        {"description": "Suíte com 11 agentes, 14 skills e 28 ferramentas."},
-        readme_full.replace("29 ferramentas", "28 ferramentas"), tool_count=29,
+        FULL_10_AGENTS, FULL_15_SKILLS, rules_full.replace("30 MCP", "29 MCP"), orch_full,
+        {"description": "Suíte com 11 agentes, 14 skills e 29 ferramentas."},
+        readme_full.replace("30 ferramentas", "29 ferramentas"), tool_count=30,
     )
     assert bad_counts["ok"] is False
     joined_counts = " | ".join(bad_counts["violations"])
     assert "10 agente" in joined_counts
     assert "15 skill" in joined_counts
-    assert "29 ferramenta" in joined_counts
-    assert "29 mcp" in joined_counts
+    assert "30 ferramenta" in joined_counts
+    assert "30 mcp" in joined_counts
     assert len(bad_counts["violations"]) == 5
 
     legacy_hint = format_session_start_hint("legacy_unmigrated")
@@ -111,27 +111,27 @@ def test_property_validate_mvi_context_line_and_header_invariants(
 def test_audit_plugin_catalog_sync_positive_and_negative_cases() -> None:
     agents = {"orchestrator", "coder", "test-engineer"}
     skills = {"context-setup", "smart-commit-worktrees"}
-    rules_ok = "Agentes: orchestrator, coder, test-engineer. 29 MCP nativas."
+    rules_ok = "Agentes: orchestrator, coder, test-engineer. 30 MCP nativas."
     orch_ok = "Delegue para coder e test-engineer."
-    manifest_ok = {"description": "Suíte com 3 agentes, 2 skills e 29 ferramentas nativas."}
-    readme_ok = "3 agentes: orchestrator, coder, test-engineer. 2 skills: context-setup, smart-commit-worktrees. 29 ferramentas."
+    manifest_ok = {"description": "Suíte com 3 agentes, 2 skills e 30 ferramentas nativas."}
+    readme_ok = "3 agentes: orchestrator, coder, test-engineer. 2 skills: context-setup, smart-commit-worktrees. 30 ferramentas."
 
-    ok_res = audit_plugin_catalog_sync(agents, skills, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=29)
+    ok_res = audit_plugin_catalog_sync(agents, skills, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=30)
     assert ok_res["ok"] is True
     assert ok_res["violations"] == []
-    bad_tools = audit_plugin_catalog_sync(agents, skills, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=28)
+    bad_tools = audit_plugin_catalog_sync(agents, skills, rules_ok, orch_ok, manifest_ok, readme_ok, tool_count=29)
     assert bad_tools["ok"] is False
     assert len(bad_tools["violations"]) == 3
     bad_res = audit_plugin_catalog_sync(
         agents, skills, "Agentes: orchestrator, coder. 16 MCP.", "Delegue apenas para coder.",
         {"description": "Suíte com 2 agentes, 1 skill e 16 ferramentas."},
-        "Agents: orchestrator, coder. Skills: context-setup. 16 ferramentas.", tool_count=29,
+        "Agents: orchestrator, coder. Skills: context-setup. 16 ferramentas.", tool_count=30,
     )
     assert bad_res["ok"] is False
     joined = " | ".join(bad_res["violations"])
     assert "test-engineer" in joined
     assert "smart-commit-worktrees" in joined
-    assert "29" in joined
+    assert "30" in joined
     assert len(bad_res["violations"]) >= 7
     assert format_session_start_hint("ok", presence_db_ok=True, venv_ready=True) == ""
     for kwargs, expected_token in (

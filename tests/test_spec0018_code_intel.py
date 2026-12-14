@@ -163,7 +163,7 @@ def test_code_intel_mcp_cli_parity_and_readonly_sandbox(tmp_path: Path) -> None:
     """0018-c4: 29a tool MCP code_intel, allowlists RO, dispatch_mcp_tool e paridade CLI code-intel."""
     tool_names = [t["name"] for t in TOOLS_CATALOG]
     assert "code_intel" in tool_names
-    assert len(TOOLS_CATALOG) == 29
+    assert len(TOOLS_CATALOG) == 30
     assert "code_intel" in SAFE_READONLY_MCP_TOOLS
     assert is_safe_readonly_mcp_tool("code_intel") is True
     assert "code-intel" in SAFE_SUITE_CLI_SUBCOMMANDS

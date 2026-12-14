@@ -4,6 +4,7 @@
 from typing import Any
 
 from suite.policies.project_mcp_tools_catalog import PROJECT_TOOLS_CATALOG
+from suite.policies.workspace_mcp_tools_catalog import WORKSPACE_TOOLS_CATALOG
 
 CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     {
@@ -245,4 +246,4 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
 )
 
-TOOLS_CATALOG: tuple[dict[str, Any], ...] = (*CORE_TOOLS_CATALOG, *PROJECT_TOOLS_CATALOG)
+TOOLS_CATALOG: tuple[dict[str, Any], ...] = (*CORE_TOOLS_CATALOG, *WORKSPACE_TOOLS_CATALOG, *PROJECT_TOOLS_CATALOG)
