@@ -38,13 +38,7 @@ def _extract_post_tool_meta(payload: dict[str, Any]) -> tuple[str, dict[str, Any
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     if not tool_call and isinstance(payload.get("tool_call"), dict):
         tool_call = payload["tool_call"]
-    tool_name = str(
-        tool_call.get("name")
-        or payload.get("tool_name")
-        or payload.get("toolName")
-        or payload.get("tool")
-        or ""
-    ).strip().lower()
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("toolName") or payload.get("tool") or "").strip().lower()
     raw_args = tool_call.get("args")
     if not isinstance(raw_args, dict):
         raw_args = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
@@ -55,13 +49,7 @@ def _resolve_telemetry_workspaces(payload: dict[str, Any]) -> list[str]:
     """Resolve workspaces candidatos isolando estritamente o repositório do file_path quando informado."""
     workspaces = [str(w).strip() for w in (payload.get("workspacePaths") or []) if w and str(w).strip()]
     _, tool_args = _extract_post_tool_meta(payload)
-    file_path = str(
-        tool_args.get("Path")
-        or tool_args.get("TargetFile")
-        or tool_args.get("file_path")
-        or tool_args.get("path")
-        or ""
-    ).strip()
+    file_path = str(tool_args.get("Path") or tool_args.get("TargetFile") or tool_args.get("file_path") or tool_args.get("path") or "").strip()
 
     if file_path:
         target_canon = canonicalize_fs_path(file_path)
@@ -129,26 +117,27 @@ def _capture_active_spec_from_pre_tool(payload: dict[str, Any], store: PresenceS
         VerificationStoreAdapter(store).set_active_spec(conv_id, spec_id)
 
 
-def _disarm_parent_async_wait_if_no_active_children(payload: dict[str, Any], store: PresenceStoreAdapter) -> None:
+def _disarm_parent_async_wait_if_no_active_children(
+    payload: dict[str, Any], store: PresenceStoreAdapter, *, allow_root: bool = False
+) -> None:
     """Desarma async_wait da raiz quando não restam filhos ativos nem spawns pendentes na árvore."""
-    conv_id = str(payload.get("conversationId") or "").strip()
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
     if not conv_id:
         return
     root_id, _ = store.get_session_identity(conv_id)
-    if not root_id or conv_id == root_id:
+    if not root_id or (not allow_root and conv_id == root_id):
         return
-    now_ts = time.time()
+    now_ts, excl = time.time(), ("" if allow_root else conv_id)
     with closing(store.connect()) as conn:
         other_active = conn.execute(
-            "SELECT 1 FROM agent_sessions "
-            "WHERE root_session_id = ? AND conversation_id != ? AND conversation_id != ? "
-            "AND status = 'ACTIVE' AND last_heartbeat_at >= ? LIMIT 1",
-            (root_id, root_id, conv_id, now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS),
+            "SELECT 1 FROM agent_sessions WHERE root_session_id = ? AND conversation_id != ? "
+            "AND conversation_id != ? AND status = 'ACTIVE' AND last_heartbeat_at >= ? LIMIT 1",
+            (root_id, root_id, excl, now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS),
         ).fetchone()
         pending_spawn = (
             conn.execute(
-                "SELECT 1 FROM subagent_spawns "
-                "WHERE (parent_id = ? OR root_session_id = ?) AND remaining_slots > 0 AND spawned_at >= ? LIMIT 1",
+                "SELECT 1 FROM subagent_spawns WHERE (parent_id = ? OR root_session_id = ?) "
+                "AND remaining_slots > 0 AND spawned_at >= ? LIMIT 1",
                 (root_id, root_id, now_ts - SUBAGENT_GRACE_SECONDS),
             ).fetchone()
             if other_active is None
@@ -173,11 +162,12 @@ def _format_session_start_notes(workspace_paths: list[Any]) -> str:
 def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Executa em processo único todos os subsistemas correspondentes ao evento do hook."""
     ev = (event_name or "").strip().lower()
+    post_tool_name = ""
     if ev == "post-tool":
-        tool_name, tool_args = _extract_post_tool_meta(payload)
-        if tool_name not in {"run_command", "invoke_subagent"}:
+        post_tool_name, tool_args = _extract_post_tool_meta(payload)
+        if post_tool_name not in {"run_command", "invoke_subagent", "run_workflow", "swarm"}:
             return {}
-        if tool_name == "run_command":
+        if post_tool_name == "run_command":
             cmd_line = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
             if is_safe_readonly_command(cmd_line):
                 return {}
@@ -225,6 +215,9 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
 
     if ev == "post-tool":
         presence.on_post_tool_use(payload)
+        if post_tool_name in {"run_workflow", "swarm"}:
+            _disarm_parent_async_wait_if_no_active_children(payload, store, allow_root=True)
+            return {}
         touched_signal: list[bool] = []
         res = process_post_tool_gate(payload, store=store, touched_signal=touched_signal)
         record_post_tool_session_activity(payload, store=store, touched_changed=bool(touched_signal and touched_signal[0]))

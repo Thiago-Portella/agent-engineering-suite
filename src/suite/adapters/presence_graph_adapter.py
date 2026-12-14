@@ -41,33 +41,50 @@ class PresenceGraphAdapter:
                 raise
         self.store.mark_initialized()
 
+    def clear_generic_workflow_spawns(self, parent_id: str, repo_root: str) -> int:
+        """Remove slots residuais de pool genérico de run_workflow/swarm daquele parent_id."""
+        if not parent_id:
+            return 0
+        with closing(self.store.connect()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if repo_root:
+                    cur = conn.execute(
+                        "DELETE FROM subagent_spawns WHERE parent_id = ? AND repo_root = ? "
+                        "AND agent_role IN ('', 'subagent', 'run_workflow', 'swarm')",
+                        (parent_id, repo_root),
+                    )
+                else:
+                    cur = conn.execute(
+                        "DELETE FROM subagent_spawns WHERE parent_id = ? "
+                        "AND agent_role IN ('', 'subagent', 'run_workflow', 'swarm')",
+                        (parent_id,),
+                    )
+                removed = cur.rowcount
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        self.store.mark_initialized()
+        return removed
+
     def list_active_peers(
-        self,
-        conversation_id: str,
-        repo_root: str,
-        now_ts: float,
-        active_ttl_sec: float = ACTIVE_HEARTBEAT_TTL_SECONDS,
-        idle_ttl_sec: float = IDLE_FILE_TTL_SECONDS,
+        self, conversation_id: str, repo_root: str, now_ts: float,
+        active_ttl_sec: float = ACTIVE_HEARTBEAT_TTL_SECONDS, idle_ttl_sec: float = IDLE_FILE_TTL_SECONDS,
     ) -> list[dict[str, Any]]:
         """Lista árvores de topo pares em consulta agregada sem N+1."""
         my_root = self.store.get_root_session_id(conversation_id)
-        idle_cutoff = now_ts - idle_ttl_sec
-        active_cutoff = now_ts - active_ttl_sec
+        idle_cutoff, active_cutoff = now_ts - idle_ttl_sec, now_ts - active_ttl_sec
         with closing(self.store.connect()) as conn:
             rows = conn.execute(
-                """
-                SELECT conversation_id, root_session_id, workspace_path, model_name,
-                       current_task, status, started_at, last_heartbeat_at
-                  FROM agent_sessions
-                 WHERE repo_root = ? AND root_session_id != ?
-                   AND last_heartbeat_at >= ? AND status != 'STOPPED'
-                 ORDER BY started_at ASC
-                """,
+                "SELECT conversation_id, root_session_id, workspace_path, model_name, current_task, "
+                "status, started_at, last_heartbeat_at FROM agent_sessions "
+                "WHERE repo_root = ? AND root_session_id != ? AND last_heartbeat_at >= ? AND status != 'STOPPED' "
+                "ORDER BY started_at ASC",
                 (repo_root, my_root, idle_cutoff),
             ).fetchall()
             if not rows:
                 return []
-
             groups: dict[str, dict[str, Any]] = {}
             member_to_root: dict[str, str] = {}
             for row in rows:
@@ -77,15 +94,10 @@ class PresenceGraphAdapter:
                 g = groups.get(r_id)
                 if g is None:
                     groups[r_id] = {
-                        "conversation_id": r_id,
-                        "root_session_id": r_id,
-                        "workspace_path": row["workspace_path"],
-                        "model_name": row["model_name"],
-                        "current_task": row["current_task"],
-                        "status": "ACTIVE" if is_live else "IDLE",
-                        "is_live_active": is_live,
-                        "started_at": row["started_at"],
-                        "last_heartbeat_at": row["last_heartbeat_at"],
+                        "conversation_id": r_id, "root_session_id": r_id, "workspace_path": row["workspace_path"],
+                        "model_name": row["model_name"], "current_task": row["current_task"],
+                        "status": "ACTIVE" if is_live else "IDLE", "is_live_active": is_live,
+                        "started_at": row["started_at"], "last_heartbeat_at": row["last_heartbeat_at"],
                         "member_ids": [row["conversation_id"]],
                     }
                 else:
@@ -95,11 +107,9 @@ class PresenceGraphAdapter:
                     if not g["current_task"] and row["current_task"]:
                         g["current_task"] = row["current_task"]
                     if is_live:
-                        g["status"] = "ACTIVE"
-                        g["is_live_active"] = True
+                        g["status"], g["is_live_active"] = "ACTIVE", True
                     if row["last_heartbeat_at"] > g["last_heartbeat_at"]:
                         g["last_heartbeat_at"] = row["last_heartbeat_at"]
-
             all_members = list(member_to_root.keys())
             ph = ",".join("?" for _ in all_members)
             file_rows = conn.execute(
@@ -107,30 +117,24 @@ class PresenceGraphAdapter:
                 f"WHERE repo_root = ? AND conversation_id IN ({ph}) ORDER BY touched_at DESC",
                 (repo_root, *all_members),
             ).fetchall()
-
             files_by_root: dict[str, list[str]] = {rid: [] for rid in groups}
             for fr in file_rows:
-                rid = member_to_root[fr["conversation_id"]]
-                rp = fr["rel_path"]
+                rid, rp = member_to_root[fr["conversation_id"]], fr["rel_path"]
                 if rp not in files_by_root[rid]:
                     files_by_root[rid].append(rp)
-
             root_ids = list(groups.keys())
             r_ph = ",".join("?" for _ in root_ids)
             hs_rows = conn.execute(
-                f"SELECT recipient_id, sent_at FROM agent_handshakes "
-                f"WHERE sender_id = ? AND recipient_id IN ({r_ph})",
+                f"SELECT recipient_id, sent_at FROM agent_handshakes WHERE sender_id = ? AND recipient_id IN ({r_ph})",
                 (my_root, *root_ids),
             ).fetchall()
             hs_map = {hr["recipient_id"]: hr["sent_at"] for hr in hs_rows}
-
             peers: list[dict[str, Any]] = []
             for r_id, g in groups.items():
                 touched = files_by_root.get(r_id, [])
                 if not g["is_live_active"] and not touched:
                     continue
-                g["touched_files"] = touched
-                g["handshake_sent_at"] = hs_map.get(r_id)
+                g["touched_files"], g["handshake_sent_at"] = touched, hs_map.get(r_id)
                 peers.append(g)
             return peers
 

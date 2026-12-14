@@ -29,7 +29,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|invoke_subagent",
+        "matcher": "run_command|invoke_subagent|run_workflow|swarm",
         "hooks": [
           {
             "type": "command",

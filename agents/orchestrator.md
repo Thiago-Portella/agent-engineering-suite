@@ -53,8 +53,13 @@ inheritMcp: true
 ### 3º Degrau — `define_subagent` (MCP externo sem especialista instalado)
 - Quando a tarefa exigir MCP externo sem especialista instalado (ex.: `chrome-devtools`), crie subagente focado via `define_subagent(EnableMCPTools=true)` com escopo e critérios binários claros.
 
-### 4º Degrau — `run_workflow` (fan-out determinístico)
-- Use `run_workflow` para fan-out determinístico em código sobre muitos itens independentes.
+### 4º Degrau — `run_workflow` (workflows nativos & fan-out determinístico)
+- **3 Workflows Prontos (via `ScriptPath`):**
+  - `skills/parallel-execution/scripts/dag_wave.py`: executa lotes disjuntos de `tasks_ready` disparando `coder` em `parallel()` com `workspace="inherit"`, `model="inherit"` e `schema` tipado.
+  - `skills/closed-loop-engineering/scripts/blind_review_gate.py`: impõe **Invocação Cega** mecânica rodando `spec-reviewer` + `security-reviewer` em paralelo apenas com `workspace` e `spec_id` (ignorando qualquer campo otimista extra).
+  - `skills/context-discovery/scripts/audit_fanout.py`: leitura/auditoria em leque sobre partições com `model="flash"` default (sobrescrevível via `Args.model`), filtrando itens limpos.
+- **Gatilhos para Tarefas de Usuário (`run_workflow`):** acione quando houver **`N >= 3` itens independentes** (arquivos, módulos, docs, checagens) ou **pipelines determinísticos de 2+ fases** (coleta → análise → síntese).
+- **Regras de Segurança em `run_workflow`:** envolva cada item em `try/except` dentro de `parallel()` (isolamento contra *fail-fast* em falha parcial), use `model="flash"` em fan-outs de leitura/auditoria (`model="inherit"` em escrita/revisão crítica) e exija `schema` tipado na saída de cada agente.
 
 ## 3. Fluxo Padrão Sem Falso-Verde
 1. Alinhe escopo ambíguo em linguagem simples via `ask_question`, consulte `workspace_doctor`/`project_query` e escolha **modo leve (`Approach` em 1–3 arquivos)** ou **fluxo completo** aplicando os **5 Movimentos** (condições/motivos, alternativas `Rejected`, plano em **Spec coesa de `<= 8` critérios**, `domain_scope` único e `vision_item_ids` vinculados em `spec_vision_links`, exemplo concreto e gravação estruturada via `project_upsert_spec` / `project_upsert_criterion` / `project_record_decision` com trava `**Decided**`). Os hooks mantêm `.tmp/sessions/` automaticamente.

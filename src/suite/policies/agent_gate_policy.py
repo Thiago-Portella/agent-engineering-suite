@@ -6,25 +6,21 @@ sandbox somente-leitura anti-chaining, anti-spoofing de vereditos e digest SHA-2
 
 import hashlib
 import re
+from typing import Any
 
 from suite.policies.code_hygiene_policy import is_production_code_file
 from suite.policies.sensitive_path_policy import is_sensitive_production_path
 
 READONLY_AGENT_ROLES = frozenset({"spec-reviewer", "security-reviewer", "context-scout"})
 REQUIRED_REVIEWER_ROLES = ("spec-reviewer", "security-reviewer")
+TOP_LEVEL_AGENT_ROLES: frozenset[str] = frozenset({"main", "orchestrator"})
+GENERIC_SPAWN_ROLES = frozenset({"", "main", "subagent", "run_workflow", "swarm", "self"})
+ELASTIC_WORKFLOW_MIN_SLOTS = 32
 
-SAFE_READONLY_MCP_TOOLS = frozenset(
-    {
-        "suite_status",
-        "presence_status",
-        "check_code_gates",
-        "gate_status",
-        "telemetry_scan",
-        "project_query",
-        "record_review_verdict",
-        "code_intel",
-    }
-)
+SAFE_READONLY_MCP_TOOLS = frozenset({
+    "suite_status", "presence_status", "check_code_gates", "gate_status",
+    "telemetry_scan", "project_query", "record_review_verdict", "code_intel",
+})
 
 QUOTED_STRING_RE = re.compile(r"""(?:'[^']*'|"[^"]*")""")
 TOKEN_SPLIT_RE = re.compile(r"""[^\s"']+|"[^"]*"|'[^']*'""")
@@ -50,41 +46,15 @@ SHELL_CHAIN_OR_INLINE_RE = re.compile(
 )
 
 SAFE_SUITE_CLI_SUBCOMMANDS = (
-    "status",
-    "presence status",
-    "check-gates",
-    "gate-status",
-    "review-verdict",
-    "telemetry scan",
-    "project query",
-    "code-intel",
+    "status", "presence status", "check-gates", "gate-status",
+    "review-verdict", "telemetry scan", "project query", "code-intel",
 )
 
 SAFE_READONLY_PREFIXES = (
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
-    "git rev-parse",
-    "rg ",
-    "grep ",
-    "ls",
-    "dir",
-    "get-childitem",
-    "get-content",
-    "select-string",
-    "type ",
-    "cat ",
-    "head ",
-    "tail ",
-    "wc ",
-    "pytest",
-    "cargo test",
-    "cargo check",
-    "go test",
-    "dotnet test",
-    "npm test",
-    "npx vitest",
+    "git status", "git diff", "git log", "git show", "git rev-parse",
+    "rg ", "grep ", "ls", "dir", "get-childitem", "get-content", "select-string",
+    "type ", "cat ", "head ", "tail ", "wc ", "pytest",
+    "cargo test", "cargo check", "go test", "dotnet test", "npm test", "npx vitest",
 )
 
 
@@ -92,6 +62,49 @@ def normalize_agent_role(raw_role: str) -> str:
     """Normaliza o identificador do papel do subagente em kebab-case minúsculo."""
     clean = (raw_role or "").strip().lower()
     return clean if clean else "main"
+
+
+def is_top_level_agent_role(role: str) -> bool:
+    """Retorna True se o papel explícito pertence a uma sessão coordenadora de topo."""
+    return (role or "").strip().lower() in TOP_LEVEL_AGENT_ROLES
+
+
+def compute_spawn_pool_params(tool_name: str, args: dict[str, Any]) -> tuple[str, int]:
+    """Calcula (agent_role, remaining_slots) elástico para workflows e spawns tipados."""
+    clean_tool = tool_name.strip().lower() if isinstance(tool_name, str) else ""
+    safe_args = args if isinstance(args, dict) else {}
+    is_workflow_pool = clean_tool in {"run_workflow", "swarm"}
+    candidates: list[int] = [ELASTIC_WORKFLOW_MIN_SLOTS if is_workflow_pool else 1]
+    for src in (safe_args, safe_args.get("Args"), safe_args.get("args")):
+        if isinstance(src, dict):
+            raw_n = src.get("n")
+            if type(raw_n) is int:
+                candidates.append(raw_n)
+            for key in ("tasks", "items", "partitions"):
+                seq = src.get(key)
+                if isinstance(seq, (list, tuple)):
+                    candidates.append(len(seq))
+    slots = max(candidates)
+    if is_workflow_pool:
+        return "subagent", slots
+    for key in ("TypeName", "name"):
+        val = safe_args.get(key)
+        if isinstance(val, str):
+            clean_val = val.strip()
+            if clean_val:
+                return normalize_agent_role(clean_val), slots
+    return "subagent", slots
+
+
+def resolve_preserved_role(existing_role: str, candidate_role: str) -> str:
+    """Preserva papel específico já atribuído, impedindo rebaixamento para papel genérico."""
+    norm_existing = existing_role.strip().lower() if isinstance(existing_role, str) else ""
+    norm_candidate = candidate_role.strip().lower() if isinstance(candidate_role, str) else ""
+    if norm_candidate not in GENERIC_SPAWN_ROLES:
+        return norm_candidate
+    if norm_existing not in GENERIC_SPAWN_ROLES:
+        return norm_existing
+    return normalize_agent_role(norm_existing if norm_existing else norm_candidate)
 
 
 def is_readonly_agent_role(agent_role: str) -> bool:
@@ -115,9 +128,9 @@ def _has_forbidden_unquoted_token(tokens: list[str], allow_summary_arg: bool) ->
         if allow_summary_arg and low_tok == "--summary":
             skip_next = True
             continue
-        if FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok):
-            return True
-        if low_tok.startswith("-c") and not low_tok.startswith("--color") and not low_tok.startswith("-color"):
+        if FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok) or (
+            low_tok.startswith("-c") and not low_tok.startswith("--color") and not low_tok.startswith("-color")
+        ):
             return True
     return False
 

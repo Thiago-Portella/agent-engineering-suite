@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
-from suite.policies.agent_gate_policy import normalize_agent_role
+from suite.policies.agent_gate_policy import normalize_agent_role, resolve_preserved_role
 
 if TYPE_CHECKING:
     from suite.adapters.presence_store_adapter import PresenceStoreAdapter
@@ -170,11 +170,18 @@ class SubagentBindingAdapter:
         clean_child, clean_root = (child_conv_id or "").strip(), (root_session_id or "").strip()
         if not clean_child or not clean_root:
             raise ValueError("child_conv_id e root_session_id não podem ser vazios.")
-        norm_role = normalize_agent_role(agent_role)
         with closing(self.store.connect()) as conn:
             ensure_bindings_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
             try:
+                prev_binding = lookup_binding(conn, clean_child)
+                sess_row = conn.execute(
+                    "SELECT agent_role FROM agent_sessions WHERE conversation_id = ?",
+                    (clean_child,),
+                ).fetchone()
+                sess_role = str(sess_row["agent_role"]) if sess_row is not None else ""
+                existing_role = resolve_preserved_role(sess_role, prev_binding[1]) if prev_binding is not None else sess_role
+                norm_role = resolve_preserved_role(existing_role, agent_role)
                 conn.execute(
                     "INSERT OR REPLACE INTO subagent_direct_bindings "
                     "(child_conversation_id, root_session_id, agent_role, bound_at) VALUES (?, ?, ?, ?)",

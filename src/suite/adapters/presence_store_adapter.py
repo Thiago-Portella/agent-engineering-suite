@@ -9,7 +9,7 @@ from pathlib import Path
 
 from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.subagent_binding_adapter import BINDINGS_SCHEMA_SQL, lookup_binding
-from suite.policies.agent_gate_policy import normalize_agent_role
+from suite.policies.agent_gate_policy import GENERIC_SPAWN_ROLES, is_top_level_agent_role, normalize_agent_role, resolve_preserved_role
 
 _LOGGER = logging.getLogger(__name__)
 PRESENCE_SCHEMA_VERSION = 3
@@ -18,7 +18,6 @@ IDLE_FILE_TTL_SECONDS = 1200.0
 SUBAGENT_GRACE_SECONDS = 120.0
 _DbStatKey = tuple[str, int, int, int, int]
 _INITIALIZED_DBS: set[_DbStatKey] = set()
-_GENERIC_ROLES = frozenset({"", "main", "subagent"})
 
 
 def _presence_db_stat_key(db_path: Path) -> _DbStatKey | None:
@@ -108,50 +107,60 @@ class PresenceStoreAdapter:
             conn.commit()
         self.mark_initialized()
 
-    def _find_root_from_spawn_or_tree(
-        self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float
-    ) -> str:
-        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
+    @staticmethod
+    def _consume_spawn_slot(conn: sqlite3.Connection, spawn: sqlite3.Row) -> str:
+        rem = int(spawn["remaining_slots"]) - 1
+        if rem <= 0:
+            conn.execute("DELETE FROM subagent_spawns WHERE rowid = ?", (spawn["rowid"],))
+        else:
+            conn.execute("UPDATE subagent_spawns SET remaining_slots = ? WHERE rowid = ?", (rem, spawn["rowid"]))
+        return str(spawn["root_session_id"] or spawn["parent_id"])
+
+    def _find_root_from_spawn_or_tree(self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float) -> str:
         spawn = conn.execute(
-            "SELECT parent_id, root_session_id FROM subagent_spawns "
-            "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 "
-            "ORDER BY spawned_at ASC LIMIT 1",
-            (repo_root, cutoff, conversation_id),
+            "SELECT parent_id, root_session_id FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? "
+            "AND parent_id != ? AND remaining_slots > 0 ORDER BY spawned_at ASC LIMIT 1",
+            (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, conversation_id),
         ).fetchone()
         if spawn is not None:
-            return spawn["root_session_id"] or spawn["parent_id"]
+            return str(spawn["root_session_id"] or spawn["parent_id"])
         top_active = conn.execute(
-            "SELECT DISTINCT root_session_id FROM agent_sessions "
-            "WHERE repo_root = ? AND conversation_id != ? "
+            "SELECT DISTINCT root_session_id FROM agent_sessions WHERE repo_root = ? AND conversation_id != ? "
             "AND status = 'ACTIVE' AND last_heartbeat_at >= ? AND current_task != ''",
             (repo_root, conversation_id, now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS),
         ).fetchall()
-        return top_active[0]["root_session_id"] if len(top_active) == 1 else conversation_id
+        return str(top_active[0]["root_session_id"]) if len(top_active) == 1 else conversation_id
 
     def _resolve_root_and_role_for_new_session(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str,
         current_task: str, now_ts: float, explicit_role: str = "",
     ) -> tuple[str, str]:
-        if (direct := lookup_binding(conn, conversation_id)) is not None:
-            return direct
         norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
-        if norm_explicit not in _GENERIC_ROLES:
-            return self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts), norm_explicit
+        if (direct := lookup_binding(conn, conversation_id)) is not None:
+            return direct[0], resolve_preserved_role(norm_explicit, direct[1])
+        if is_top_level_agent_role(norm_explicit):
+            return conversation_id, norm_explicit
+        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
+        if norm_explicit not in GENERIC_SPAWN_ROLES:
+            matched = conn.execute(
+                "SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns "
+                "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 "
+                "AND (agent_role = ? OR agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm')) "
+                "ORDER BY CASE WHEN agent_role = ? THEN 0 ELSE 1 END ASC, spawned_at ASC LIMIT 1",
+                (repo_root, cutoff, conversation_id, norm_explicit, norm_explicit),
+            ).fetchone()
+            root_id = self._consume_spawn_slot(conn, matched) if matched is not None else self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
+            return root_id, norm_explicit
         if current_task:
             return conversation_id, "main"
         spawn = conn.execute(
             "SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns "
             "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 "
-            "ORDER BY spawned_at ASC LIMIT 1",
-            (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, conversation_id),
+            "ORDER BY CASE WHEN agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm') THEN 1 ELSE 0 END ASC, spawned_at ASC LIMIT 1",
+            (repo_root, cutoff, conversation_id),
         ).fetchone()
         if spawn is not None:
-            rem = int(spawn["remaining_slots"]) - 1
-            if rem <= 0:
-                conn.execute("DELETE FROM subagent_spawns WHERE rowid = ?", (spawn["rowid"],))
-            else:
-                conn.execute("UPDATE subagent_spawns SET remaining_slots = ? WHERE rowid = ?", (rem, spawn["rowid"]))
-            return (spawn["root_session_id"] or spawn["parent_id"]), normalize_agent_role(spawn["agent_role"])
+            return self._consume_spawn_slot(conn, spawn), normalize_agent_role(spawn["agent_role"])
         root_id = self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
         return (root_id, "subagent") if root_id != conversation_id else (conversation_id, "main")
 
@@ -163,37 +172,35 @@ class PresenceStoreAdapter:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 existing = conn.execute(
-                    "SELECT conversation_id, root_session_id, agent_role, current_task "
-                    "FROM agent_sessions WHERE conversation_id = ?",
+                    "SELECT conversation_id, root_session_id, agent_role, current_task FROM agent_sessions WHERE conversation_id = ?",
                     (conversation_id,),
                 ).fetchone()
                 if existing is None:
-                    root_id, ag_role = self._resolve_root_and_role_for_new_session(
-                        conn, conversation_id, repo_root, current_task, now_ts, explicit_role
-                    )
+                    root_id, ag_role = self._resolve_root_and_role_for_new_session(conn, conversation_id, repo_root, current_task, now_ts, explicit_role)
                     conn.execute(
                         "INSERT INTO agent_sessions (conversation_id, root_session_id, agent_role, repo_root, "
-                        "workspace_path, model_name, current_task, status, started_at, last_heartbeat_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "workspace_path, model_name, current_task, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (conversation_id, root_id, ag_role, repo_root, workspace_path, model_name, current_task, status, now_ts, now_ts),
                     )
                 else:
                     direct = lookup_binding(conn, conversation_id)
                     norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
+                    root_id = existing["root_session_id"] or conversation_id
                     if direct is not None:
-                        root_id, ag_role = direct
-                    elif norm_explicit not in _GENERIC_ROLES:
-                        root_id = existing["root_session_id"] or conversation_id
-                        if root_id == conversation_id:
-                            root_id = self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
-                        ag_role = norm_explicit
+                        root_id = direct[0]
+                        ag_role = resolve_preserved_role(resolve_preserved_role(existing["agent_role"], norm_explicit), direct[1])
                     else:
-                        root_id = existing["root_session_id"] or conversation_id
-                        ag_role = normalize_agent_role(existing["agent_role"])
+                        top_session = (
+                            is_top_level_agent_role(norm_explicit)
+                            or is_top_level_agent_role(existing["agent_role"])
+                            or (root_id == conversation_id and bool(existing["current_task"]))
+                        )
+                        if not top_session and norm_explicit not in GENERIC_SPAWN_ROLES and root_id == conversation_id:
+                            root_id = self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
+                        ag_role = resolve_preserved_role(existing["agent_role"], norm_explicit if norm_explicit not in GENERIC_SPAWN_ROLES else "")
                     conn.execute(
-                        "UPDATE agent_sessions SET root_session_id = ?, agent_role = ?, repo_root = ?, "
-                        "workspace_path = ?, model_name = ?, current_task = ?, status = ?, last_heartbeat_at = ? "
-                        "WHERE conversation_id = ?",
+                        "UPDATE agent_sessions SET root_session_id = ?, agent_role = ?, repo_root = ?, workspace_path = ?, "
+                        "model_name = ?, current_task = ?, status = ?, last_heartbeat_at = ? WHERE conversation_id = ?",
                         (root_id, ag_role, repo_root, workspace_path, model_name, current_task or existing["current_task"], status, now_ts, conversation_id),
                     )
                 conn.execute("COMMIT")
@@ -204,16 +211,14 @@ class PresenceStoreAdapter:
         return root_id
 
     def get_session_identity(self, conversation_id: str) -> tuple[str, str]:
-        """Retorna (root_session_id, agent_role) priorizando subagent_direct_bindings."""
+        """Retorna (root_session_id, agent_role) reconciliando subagent_direct_bindings e agent_sessions."""
         if not conversation_id:
             return "default", "main"
         with closing(self.connect()) as conn:
-            if (direct := lookup_binding(conn, conversation_id)) is not None:
-                return direct
-            row = conn.execute(
-                "SELECT root_session_id, agent_role FROM agent_sessions WHERE conversation_id = ?",
-                (conversation_id,),
-            ).fetchone()
+            direct = lookup_binding(conn, conversation_id)
+            row = conn.execute("SELECT root_session_id, agent_role FROM agent_sessions WHERE conversation_id = ?", (conversation_id,)).fetchone()
+            if direct is not None:
+                return direct[0], (resolve_preserved_role(row["agent_role"], direct[1]) if row is not None else direct[1])
             return ((row["root_session_id"] or conversation_id), normalize_agent_role(row["agent_role"])) if row else (conversation_id, "main")
 
     def get_root_session_id(self, conversation_id: str) -> str:

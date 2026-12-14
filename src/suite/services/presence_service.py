@@ -11,23 +11,27 @@ from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import is_artifact_path, normalize_rel_path, resolve_repo_root
 from suite.adapters.subagent_binding_adapter import SubagentBindingAdapter, extract_subagent_binding_from_post_tool
-from suite.policies.agent_gate_policy import is_readonly_agent_role
+from suite.policies.agent_gate_policy import GENERIC_SPAWN_ROLES, compute_spawn_pool_params, is_readonly_agent_role
 from suite.policies.path_identity_policy import extract_task_summary
 from suite.services.checkpoint_service import auto_provision_worktree_on_collision, is_target_in_own_worktree
 
 WRITE_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 SPAWN_TOOLS = frozenset({"invoke_subagent", "run_workflow", "swarm"})
-_EXPLICIT_ROLE_KEYS = ("agentName", "agentRole", "agent", "subagentType", "agent_role", "typeName")
-_GENERIC_ROLES = frozenset({"", "main", "subagent"})
+_EXPLICIT_ROLE_KEYS = ("subagentType", "subagent_type", "typeName", "type_name", "agent_role", "agentRole", "agentName", "agent")
 
 
 def _extract_explicit_role(payload: dict[str, Any]) -> str:
-    """Extrai papel explícito do payload ignorando strings vazias ou genéricas."""
+    """Extrai papel explícito priorizando chaves canônicas de tipo sobre rótulos de UI."""
+    fallback = ""
     for key in _EXPLICIT_ROLE_KEYS:
         raw = payload.get(key)
-        if isinstance(raw, str) and (val := raw.strip()) and val.lower() not in _GENERIC_ROLES:
+        if not isinstance(raw, str) or not (val := raw.strip()):
+            continue
+        if not fallback:
+            fallback = val
+        if val.lower() not in GENERIC_SPAWN_ROLES:
             return val
-    return ""
+    return fallback
 
 
 class PresenceCoordService:
@@ -152,17 +156,14 @@ class PresenceCoordService:
             return {"decision": "allow"}
 
         if tool_name in SPAWN_TOOLS:
-            spawn_role = str(args.get("TypeName") or args.get("name") or tool_name).strip().lower()
-            slots = int(args.get("n") or len(args.get("tasks") or []) or (8 if tool_name == "run_workflow" else 1))
+            spawn_role, slots = compute_spawn_pool_params(tool_name, args)
             self.graph.record_subagent_spawn(conv_id, repo_root, now_ts, agent_role=spawn_role, slots=slots)
             return {"decision": "allow"}
 
         if tool_name not in WRITE_TOOLS:
             return {"decision": "allow"}
 
-        target_path = str(
-            args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or ""
-        )
+        target_path = str(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
         if not target_path or is_artifact_path(target_path, str(payload.get("artifactDirectoryPath") or "")):
             return {"decision": "allow"}
         if is_target_in_own_worktree(target_path, ws_path, conv_id):
@@ -171,15 +172,12 @@ class PresenceCoordService:
         peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
         pending = [p for p in peers if self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None]
         if pending:
-            ids_str = ", ".join(p["conversation_id"] for p in pending)
-            first = pending[0]
+            ids_str, first = ", ".join(p["conversation_id"] for p in pending), pending[0]
             return self._deny_with_worktree(ws_path, conv_id, (
-                f"[PRESENCE-MESH] BLOQUEIO DE COORDENAÇÃO: Há chat(s) de topo ativo(s) no "
-                f"mesmo diretório ({ids_str}) sem alinhamento prévio.\n"
+                f"[PRESENCE-MESH] BLOQUEIO DE COORDENAÇÃO: Há chat(s) de topo ativo(s) no mesmo diretório ({ids_str}) sem alinhamento prévio.\n"
                 f"Tarefa do par {first['conversation_id']}: {first['current_task'] or '(não informada)'}.\n"
-                f'Chame send_message(Recipient="{first["conversation_id"]}", '
-                f'Message="Olá! Meu ID é {conv_id}. Estou trabalhando em: {task or target_path}. '
-                f'Quero editar {target_path}.") antes de modificar arquivos.'
+                f'Chame send_message(Recipient="{first["conversation_id"]}", Message="Olá! Meu ID é {conv_id}. '
+                f'Estou trabalhando em: {task or target_path}. Quero editar {target_path}.") antes de modificar arquivos.'
             ))
 
         rel_path = normalize_rel_path(target_path, ws_path, repo_root)
@@ -190,9 +188,7 @@ class PresenceCoordService:
             return self._deny_with_worktree(ws_path, conv_id, (
                 f"[PRESENCE-MESH] COLISÃO DE ARQUIVO DETECTADA em '{rel_path}'!\n"
                 f"O chat {owner['conversation_id']} já modificou este arquivo neste diretório.\n"
-                f'Envie send_message(Recipient="{owner["conversation_id"]}", '
-                f'Message="Meu ID é {conv_id}; preciso editar também {rel_path}, podemos combinar?") '
-                "antes de continuar."
+                f'Envie send_message(Recipient="{owner["conversation_id"]}", Message="Meu ID é {conv_id}; preciso editar também {rel_path}, podemos combinar?") antes de continuar.'
             ))
 
         self.graph.record_touched_file(conv_id, repo_root, rel_path, now_ts)
@@ -203,6 +199,13 @@ class PresenceCoordService:
         if not tool_call and isinstance(payload.get("tool_call"), dict):
             tool_call = payload["tool_call"]
         tool_name = str(tool_call.get("name") or payload.get("toolName") or payload.get("tool_name") or "").strip().lower()
+        parent_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+        if tool_name in {"run_workflow", "swarm"}:
+            if not parent_id:
+                return {}
+            ws_paths = payload.get("workspacePaths") or payload.get("workspace_paths") or []
+            repo_root, _ = resolve_repo_root(ws_paths) if ws_paths else ("", "")
+            return {"cleared_workflow_spawns": self.graph.clear_generic_workflow_spawns(parent_id, repo_root)}
         if tool_name != "invoke_subagent":
             return {}
         binding = extract_subagent_binding_from_post_tool(payload)
@@ -211,7 +214,6 @@ class PresenceCoordService:
             append_diagnostic_log("subagent_binding", f"PostToolUse invoke_subagent sem binding extraído; chaves={keys}")
             return {}
         child_conv_id, exact_role = binding
-        parent_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
         root_id = self.store.get_root_session_id(parent_id) if parent_id else child_conv_id
         return SubagentBindingAdapter(self.store).bind_child_session(child_conv_id, root_id, exact_role, time.time())
 
@@ -220,21 +222,19 @@ class PresenceCoordService:
         if not conv_id:
             return {"decision": "allow"}
         now_ts = time.time()
-        root_id = self.store.upsert_session(conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts)
+        root_id = self.store.upsert_session(
+            conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts, explicit_role=_extract_explicit_role(payload)
+        )
         reason = str(payload.get("terminationReason") or "").upper()
         if reason == "NO_TOOL_CALL" and root_id == conv_id and self.graph.has_tree_touched_files(conv_id, repo_root):
             peers = self.graph.list_active_peers(conv_id, repo_root, now_ts)
             pending = [p for p in peers if self._is_blocking_peer(p, ws_path) and p["handshake_sent_at"] is None]
             if pending:
                 first = pending[0]
-                return {
-                    "decision": "continue",
-                    "reason": (
-                        f"[PRESENCE-MESH] O chat {first['conversation_id']} entrou no mesmo "
-                        "diretório durante o seu turno. Envie send_message informando seu ID e "
-                        "os arquivos concluídos antes de encerrar."
-                    ),
-                }
+                return {"decision": "continue", "reason": (
+                    f"[PRESENCE-MESH] O chat {first['conversation_id']} entrou no mesmo diretório durante o seu turno. "
+                    "Envie send_message informando seu ID e os arquivos concluídos antes de encerrar."
+                )}
         self.store.mark_session_status(conv_id, "IDLE", now_ts)
         return {"decision": "allow"}
 
