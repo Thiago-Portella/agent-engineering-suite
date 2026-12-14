@@ -171,6 +171,16 @@ def worktrees_dir(data_dir: Path | str | None = None) -> Path:
     return _normalize_base_dir(data_dir) / "worktrees"
 
 
+def eval_runs_dir(data_dir: Path | str | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para workspaces isolados de execuções de evals comportamentais."""
+    return _normalize_base_dir(data_dir) / "eval_runs"
+
+
+def eval_scorecards_dir(data_dir: Path | str | None = None) -> Path:
+    """Diretório em $PLUGIN_DATA para scorecards JSON e Markdown de evals comportamentais."""
+    return _normalize_base_dir(data_dir) / "eval_scorecards"
+
+
 if __name__ == "__main__":
     from suite.policies.update_schedule_policy import compute_requirements_digest
 

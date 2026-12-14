@@ -10,7 +10,8 @@ Suíte generalista unificada e multiplataforma (Windows, Linux e macOS) para eng
 - **Telemetria de Eficácia (`efficacy_telemetry`) no `workspace_doctor` / `bin/suite-cli doctor`:** Derivada diretamente das tabelas existentes `review_audits`, `reachability_gaps` e `gate_telemetry` (sem tabela nova nem ferramenta MCP adicional), reporta specs auditadas (`specs_audited`), taxa de aprovação na 1ª revisão por revisor (`first_pass_approval_rate`), rodadas médias por spec (`avg_review_rounds_per_spec`), top bloqueios de gates (`top_gate_blocks`), lacunas bloqueantes (`blocking_gaps`) e recomendações acionáveis (`recommendations`).
 - **Inteligência Estrutural Multi-Stack (`code_intel` / `bin/suite-cli code-intel`):** Ferramenta somente-leitura com dois modos — `repo_map` (mapa compacto de símbolos via `tree-sitter` para Python, TypeScript/JavaScript, Kotlin/Java, Rust, Go, C#, C/C++ e extrator `.nvgt`, ranqueado por centralidade e `focus_paths`) e `blast_radius` (definidores, chamadores de código e referências *cross-boundary* em `JSON`, `XML`, `YAML` e `TOML`) — com cache incremental fora do repositório em `$PLUGIN_DATA/code_intel_cache/` (mantendo a árvore Git limpa).
 - **Memória Ativa JIT (`knowledge_notes.path_globs` & `[PROJECT-NOTES-JIT]`):** Notas escopadas por caminho/glob gravadas via `project_upsert_note(..., path_globs=[...])` ou `bin/suite-cli project upsert-note --path-globs ...` são injetadas automaticamente no máximo 1 vez por sessão no `PreToolUse` (`read_file`, `edit_file` e `write_file`), complementando as notas globais `[PROJECT-NOTES]` do `SessionStart`.
-- **Workflows Nativos (`run_workflow` via `ScriptPath`) & Fan-Out Seguro:** Três workflows prontos distribuídos nas skills — `dag_wave.py` (ondas paralelas disjuntas de `coder`), `blind_review_gate.py` (**Invocação Cega mecânica** em Python disparando `spec-reviewer` ∥ `security-reviewer`) e `audit_fanout.py` (auditoria em leque com `model="flash"` default sobrescrevível) — além de diretrizes para tarefas de usuário (`N >= 3` itens independentes ou pipelines de 2+ fases) sempre com `try/except` por item contra *fail-fast* em `parallel()` e saída em JSON Schema tipado.
+- **Workflows Nativos (`run_workflow` via `ScriptPath`) & Fan-Out Seguro:** Quatro workflows prontos distribuídos nas skills — `dag_wave.py` (ondas paralelas disjuntas de `coder`), `blind_review_gate.py` (**Invocação Cega mecânica** em Python disparando `spec-reviewer` ∥ `security-reviewer`), `audit_fanout.py` (auditoria em leque com `model="flash"` default sobrescrevível) e [`eval_fanout.py`](skills/closed-loop-engineering/scripts/eval_fanout.py) (execução paralela dos 7 cenários comportamentais de eval) — além de diretrizes para tarefas de usuário (`N >= 3` itens independentes ou pipelines de 2+ fases) sempre com `try/except` por item contra *fail-fast* em `parallel()` e saída em JSON Schema tipado.
+- **Harness de Evals Comportamentais Reais (CLI-Only Sob Demanda):** Avalia comportamento real de agentes contra **7 padrões de bug reais** (`ground_truth_guess`, `cross_layer_drift`, `destructive_clobber`, `silent_fallback`, `lock_io_contention`, `green_test_bias` e `unobserved_io_boundary`) via `bin/suite-cli eval-run` / `bin/suite-cli eval-score` e [`skills/closed-loop-engineering/scripts/eval_fanout.py`](skills/closed-loop-engineering/scripts/eval_fanout.py), com mini-repos em `$PLUGIN_DATA/eval_runs/<run_id>/` e scorecards em JSON + Markdown em `$PLUGIN_DATA/eval_scorecards/` (100% fora do Git e com zero chamadas LLM reais em `tools/dev.py check`).
 - **Coordenação Multi-Agente (`[PRESENCE-MESH]`), Auto-Worktree & Blindagem `run_workflow`:** Prevenção determinística de colisão de arquivos entre sessões paralelas de topo em SQLite WAL, com provisionamento automático de `git worktree` isolado em `$PLUGIN_DATA/worktrees/` pelo `PreToolUse` sob colisão de escrita entre chats de topo no mesmo repositório Git (degradando graciosamente fora de repositórios Git). Para `run_workflow`, os hooks provisionam pool elástico com `>= 32` slots genéricos no `[PRESENCE-MESH]` com prioridade FIFO para spawns tipados (evitando sequestro de slots e falsos bloqueios em fan-outs amplos) e preservam fielmente o `actual_role` de cada especialista sem rebaixamento para `"run_workflow"` ou `"subagent"`, mantendo o sandbox somente-leitura e `record_review_verdict` blindados.
 - **Zero-Bug Gates Multi-Stack (Zero Falso-Verde):** AST Guard nativo em Python e inspeção multi-linguagem (`TypeScript/JavaScript`, `Rust`, `Go`, `C#`), validação pós-execução via `PostToolUse` sem válvula de escape, mutação AST incremental automática em políticas puras e acoplamento criptográfico SHA-256 exigindo revisão independente (`spec-reviewer` + `security-reviewer`) em mudanças não-triviais.
 - **Arquiteto de Telemetria MCP:** Radiografia automática, migração `.jsonl` -> SQLite WAL (5 tabelas + 4 índices) e revisão supervisionada por Duplo Gatilho.
@@ -48,10 +49,11 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 ### 15 Skills (`skills/`)
 `closed-loop-engineering`, `mcp-telemetry-architect`, `github-init`, `github-release-self-updater`, `context-discovery`, `context-setup`, `external-research`, `task-breakdown`, `parallel-execution`, `test-generation`, `code-execution`, `debugger`, `security-review`, `update-plugin`, `smart-commit-worktrees`.
 
-### 3 Workflows Nativos (`run_workflow` via `ScriptPath`)
+### 4 Workflows Nativos (`run_workflow` via `ScriptPath`)
 - **[`skills/parallel-execution/scripts/dag_wave.py`](skills/parallel-execution/scripts/dag_wave.py):** Executa ondas paralelas de subtarefas disjuntas vindas de `tasks_ready` disparando `coder` em `parallel()` com `workspace="inherit"`, `model="inherit"`, validação de `target_files` disjuntos, isolamento `try/except` por subtarefa e JSON Schema tipado (`completed`, `failed`, `touched_files`, `boundary_checks`).
 - **[`skills/closed-loop-engineering/scripts/blind_review_gate.py`](skills/closed-loop-engineering/scripts/blind_review_gate.py):** Impõe **Invocação Cega mecânica** em código Python puro (whitelist estrita de `workspace` e `spec_id`, ignorando qualquer campo otimista extra, com `run_verify` opcional via `test-engineer`), disparando `spec-reviewer` ∥ `security-reviewer` em `parallel()` com isolamento `try/except` e vereditos tipados.
 - **[`skills/context-discovery/scripts/audit_fanout.py`](skills/context-discovery/scripts/audit_fanout.py):** Executa auditoria/descoberta multi-partição e multi-ângulo somente-leitura em leque via `context-scout` com `model="flash"` default sobrescrevível em `Args.model`, isolamento `try/except` por partição e filtragem automática de partições limpas (`findings`, `errors`).
+- **[`skills/closed-loop-engineering/scripts/eval_fanout.py`](skills/closed-loop-engineering/scripts/eval_fanout.py):** Executa em paralelo os 7 cenários comportamentais de um `manifest.json` via `run_workflow` (`phase()` + `await parallel()` + `agent(..., type_name="coder", workspace="inherit")`), com validação anti-smuggling de caminhos, isolamento `try/except` por cenário e saída estruturada pronta para `bin/suite-cli eval-score`.
 - **Uso em tarefas de usuário & blindagem de hooks:** Para demandas com `N >= 3` itens independentes ou pipelines determinísticos de 2+ fases, use `run_workflow` envolvendo cada `await agent(...)` em `try/except` dentro de `parallel()`, `schema` tipado e `model="flash"` em leitura/triagem (`model="inherit"` em escrita/revisão crítica). Os hooks reservam `>= 32` slots elásticos no `[PRESENCE-MESH]` com prioridade FIFO para spawns tipados e preservam `actual_role` (nunca rebaixado para `"run_workflow"`/`"subagent"`).
 
 ### 30 Ferramentas MCP (`agent-engineering-suite`) & CLI Espelho (`bin/suite-cli`)
@@ -86,6 +88,45 @@ No primeiro `SessionStart`, o plugin cria automaticamente seu ambiente virtual i
 - `project_sync_modules` / `bin/suite-cli project sync-modules --workspace .`
 - `project_upsert_note` / `bin/suite-cli project upsert-note --workspace . --id <id> --kind intelligence|pattern|pitfall|convention --topic <t> --body "..." [--path-globs "src/auth/**"]`
 - `project_migrate_legacy` / `bin/suite-cli project migrate-legacy --workspace . [--retire-legacy]`
+
+---
+
+## Harness de Evals Comportamentais Reais (CLI Sob Demanda)
+
+O harness de evals comportamentais é **exclusivo da CLI** (`bin/suite-cli eval-run` e `bin/suite-cli eval-score`, preservando intactos os **10 agentes**, **15 skills** e **30 ferramentas** MCP) e executado apenas sob demanda para medir se prompts, skills ou modelos evitam regressões reais em código.
+
+### 7 Padrões de Bug Comportamentais Cobertos
+Cada cenário materializa um mini-repositório isolado com código inicialmente bugado e rubrica `test_rubric.py` (que falha antes da correção e passa apenas quando a causa raiz é corrigida):
+
+- `ground_truth_guess` — constantes, opcodes ou offsets de protocolo chutados em vez de usar a especificação oficial.
+- `cross_layer_drift` — deriva de contrato entre produtor e consumidor em módulos distintos.
+- `destructive_clobber` — atualização parcial que descarta campos irmãos ou engole valores *falsy* (`0`, `False`) via `or`.
+- `silent_fallback` — silenciamento de entradas vazias/inválidas ou exceções retornando sucesso falso e valor mágico.
+- `lock_io_contention` — retenção de `Lock` durante I/O bloqueante travando leitores concorrentes.
+- `green_test_bias` — preservação de bug comprovado para manter um teste legado verde contra a especificação.
+- `unobserved_io_boundary` — fronteira de I/O externo que engole falhas sem log estruturado (e sem vazar segredos).
+
+### Comandos CLI & Workflow Paralelo
+- **Gerar pacote de cenários (`prompt-pack`):**
+  ```bash
+  bin/suite-cli eval-run --mode prompt-pack
+  ```
+  Materializa os 7 mini-repos isolados + `manifest.json` em `$PLUGIN_DATA/eval_runs/<run_id>/` (suporta `--scenarios`, `--run-id`, `--data-dir` e `--json`).
+- **Executar agente externo ou modelo local (`command`):**
+  ```bash
+  bin/suite-cli eval-run --mode command --agent-cmd "<cmd com {scenario_dir}>"
+  ```
+  Invoca um agente externo ou wrapper Ollama em cada `{scenario_dir}`, roda as rubricas `pytest` e grava o scorecard automaticamente (suporta `--compare-to <run_id>` para delta).
+- **Pontuar e comparar delta (`eval-score`):**
+  ```bash
+  bin/suite-cli eval-score --run-dir <dir>
+  ```
+  Executa as rubricas `pytest` de um diretório materializado, calcula `pass@1`, taxa de regressão, breakdown por padrão e delta contra o scorecard anterior (`--compare-to <run_id>`), persistindo o resultado.
+- **Execução paralela no Antigravity via `run_workflow`:** após `eval-run --mode prompt-pack`, dispare [`skills/closed-loop-engineering/scripts/eval_fanout.py`](skills/closed-loop-engineering/scripts/eval_fanout.py) via `run_workflow` passando `{"run_dir": "<dir>"}` para executar os 7 cenários em paralelo com subagentes `coder` isolados e finalize com `bin/suite-cli eval-score --run-dir <dir>`.
+
+### Isolamento Fora do Git e Zero LLM em CI
+- Todos os mini-repos efêmeros vivem em `$PLUGIN_DATA/eval_runs/<run_id>/` e os scorecards (em **JSON + Markdown**) em `$PLUGIN_DATA/eval_scorecards/`, mantendo a árvore Git permanentemente limpa.
+- `tools/dev.py check` **nunca** executa chamadas LLM reais: a verificação de CI testa catálogo, política de pontuação e runners injetáveis 100% in-process.
 
 ---
 

@@ -13,6 +13,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from suite.controllers.checkpoint_cli_controller import dispatch_checkpoint_cli, register_checkpoint_subparser
+from suite.controllers.eval_cli_controller import dispatch_eval_cli, register_eval_subparser
 from suite.controllers.project_cli_controller import (
     dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
 )
@@ -140,6 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ci.add_argument("--max-refs", type=int, default=50)
 
     register_checkpoint_subparser(sub)
+    register_eval_subparser(sub)
     register_project_subparser(sub)
     return parser
 
@@ -197,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run_guarded(_run_ci)
     if args.cmd == "checkpoint":
         return _run_guarded(lambda: dispatch_checkpoint_cli(args))
+    eval_rc = dispatch_eval_cli(args)
+    if eval_rc is not None:
+        return eval_rc
     if args.cmd == "project":
         return _run_guarded(lambda: dispatch_project_cli(args))
     if args.cmd == "tasks":
