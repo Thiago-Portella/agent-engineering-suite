@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from suite.adapters import hook_ipc_adapter, project_db_core_adapter
+from suite.adapters.hook_ipc_fingerprint_adapter import compute_suite_code_fingerprint
 from suite.adapters.mutation_runner_adapter import parse_safe_test_argv
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
@@ -57,9 +58,9 @@ def _serve_single_raw_response(payload: bytes) -> tuple[int, threading.Thread, t
             srv_sock.settimeout(2.0)
             conn, _ = srv_sock.accept()
             with conn:
-                conn.settimeout(1.0); conn.recv(4096); conn.sendall(payload)
+                conn.settimeout(1.0); conn.recv(4096); conn.sendall(payload); done.set()
         finally:
-            srv_sock.close(); done.set()
+            srv_sock.close()
 
     th = threading.Thread(target=_worker, daemon=True)
     th.start()
@@ -72,15 +73,17 @@ def _serve_single_raw_response(payload: bytes) -> tuple[int, threading.Thread, t
 def test_ipc_error_or_truncated_line_returns_none_and_falls_back_locally(
     isolated_plugin_data: Path, monkeypatch: pytest.MonkeyPatch, raw_reply: bytes
 ) -> None:
+    # Descritor precisa do fingerprint atual (Spec 0023-c2) para exercitar o socket TCP real
+    fp = compute_suite_code_fingerprint()
     port, th, done = _serve_single_raw_response(raw_reply)
     desc = isolated_plugin_data / "hook_ipc.json"
-    desc.write_text(json.dumps({"port": port, "token": "tok-abc", "pid": os.getpid()}), encoding="utf-8")
+    desc.write_text(json.dumps({"port": port, "token": "tok-abc", "pid": os.getpid(), **fp}), encoding="utf-8")
     assert hook_ipc_adapter.try_dispatch_via_ipc("pre-tool", {"conversationId": "c-err"}, timeout_sec=0.5) is None
     th.join(timeout=2.0)
     assert done.is_set()
 
-    port2, th2, _ = _serve_single_raw_response(raw_reply)
-    desc.write_text(json.dumps({"port": port2, "token": "tok-abc", "pid": os.getpid()}), encoding="utf-8")
+    port2, th2, done2 = _serve_single_raw_response(raw_reply)
+    desc.write_text(json.dumps({"port": port2, "token": "tok-abc", "pid": os.getpid(), **fp}), encoding="utf-8")
     local_calls: list[str] = []
     out_chunks: list[str] = []
     monkeypatch.setattr(hook_dispatcher, "_read_stdin_payload", lambda: {"conversationId": "c-fb"})
@@ -90,6 +93,7 @@ def test_ipc_error_or_truncated_line_returns_none_and_falls_back_locally(
 
     assert hook_dispatcher.main(["pre-tool"]) == 0
     th2.join(timeout=2.0)
+    assert done2.is_set()
     assert local_calls == ["pre-tool"]
     assert json.loads("".join(out_chunks)) == {"decision": "deny", "reason": "local-guard"}
 

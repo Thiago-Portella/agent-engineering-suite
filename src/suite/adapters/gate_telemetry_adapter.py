@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
-from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
 from suite.policies.efficacy_telemetry_policy import summarize_efficacy_telemetry
 from suite.policies.gate_telemetry_policy import summarize_gate_telemetry
 from suite.policies.memory_notes_policy import _note_sort_key, normalize_path_globs
@@ -64,7 +64,7 @@ def _fetch_knowledge_notes_ro(workspace: str | Path, *, scoped_only: bool = Fals
                 rows = conn.execute(
                     "SELECT id, kind, priority, topic, body, '[]' AS path_globs, updated_at FROM knowledge_notes;"
                 ).fetchall()
-    except (sqlite3.Error, OSError, ValueError) as exc:
+    except (sqlite3.Error, OSError, ValueError, SchemaDowngradeError) as exc:
         _LOGGER.debug("Falha defensiva ao ler knowledge_notes em '%s': %s", workspace, exc)
         append_diagnostic_log("gate_telemetry", f"Falha ao ler knowledge_notes em '{workspace}': {exc}")
         return None
@@ -148,6 +148,15 @@ def record_gate_telemetry_hit(
         conn.execute("COMMIT;")
         ProjectDbCoreAdapter.export_deterministic_sql(workspace, conn=conn)
         return True
+    except SchemaDowngradeError as exc:
+        if conn is not None and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error as rb_exc:
+                _LOGGER.debug("Rollback defensivo falhou em gate_telemetry: %s", rb_exc)
+        _LOGGER.warning("gate_telemetry bloqueado por anti-downgrade em '%s': %s", workspace, exc)
+        append_diagnostic_log("gate_telemetry", f"gate_telemetry bloqueado por anti-downgrade em '{workspace}': {exc}")
+        return False
     except (sqlite3.Error, OSError, TimeoutError, ValueError) as exc:
         if conn is not None and conn.in_transaction:
             try:
@@ -173,6 +182,10 @@ def read_gate_telemetry_summary(workspace: str | Path, top_limit: int = 8) -> di
                     "SELECT gate_stage, rule_code, outcome, hit_count FROM gate_telemetry;"
                 ).fetchall()
             ]
+    except SchemaDowngradeError as exc:
+        _LOGGER.warning("Leitura de gate_telemetry bloqueada por anti-downgrade em '%s': %s", workspace, exc)
+        append_diagnostic_log("gate_telemetry", f"Leitura de gate_telemetry bloqueada por anti-downgrade em '{workspace}': {exc}")
+        return summarize_gate_telemetry([], top_limit=top_limit)
     except (sqlite3.Error, OSError, ValueError) as exc:
         _LOGGER.debug("Falha defensiva ao ler gate_telemetry em '%s': %s", workspace, exc)
         return summarize_gate_telemetry([], top_limit=top_limit)
@@ -203,7 +216,7 @@ def read_efficacy_telemetry_summary(workspace: str | Path) -> dict[str, Any]:
                     "SELECT gate_stage, rule_code, outcome, hit_count FROM gate_telemetry;"
                 ).fetchall()
             ]
-    except (sqlite3.Error, OSError, ValueError) as exc:
+    except (sqlite3.Error, OSError, ValueError, SchemaDowngradeError) as exc:
         _LOGGER.debug("Falha defensiva ao ler efficacy_telemetry em '%s': %s", workspace, exc)
         append_diagnostic_log("gate_telemetry", f"Falha ao ler efficacy_telemetry em '{workspace}': {exc}")
         return summarize_efficacy_telemetry([], [], [])

@@ -4,27 +4,30 @@
 import math
 from typing import Any
 
+from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.policies.agent_gate_policy import (
-    is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews,
-)
+from suite.policies.agent_gate_policy import is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews
+from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_dirty_tracked_file, relativize_to_workspace
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
 from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
-from suite.services.review_certification_service import (
-    collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
-)
+from suite.services.review_certification_service import collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm", "ask_question"})
 FORBIDDEN_READONLY_TOOLS = EDIT_TOOLS | frozenset({"invoke_subagent", "define_subagent", "run_workflow", "swarm", "schedule"})
+
+
+def _rel(path: str, ws_base: str | None, repo_root: str = "") -> str:
+    rel = relativize_to_workspace(path, ws_base)
+    return relativize_to_workspace(rel, repo_root) if repo_root else rel
 
 
 def on_pre_invocation_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> None:
@@ -58,7 +61,8 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
     """Aplica Sandbox Somente-Leitura, Gate U7/AST e captura snapshot pré-comando sem limpar dirty_code."""
     conv_id = str(payload.get("conversationId") or "default")
     workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
-    repo_root, _ = resolve_repo_root(workspaces)
+    repo_root, ws_canon = resolve_repo_root(workspaces)
+    ws_base = ws_canon if workspaces else None
     vstore = VerificationStoreAdapter(store=store or PresenceStoreAdapter())
     root_id, agent_role = vstore.resolve_tree_identity(conv_id)
 
@@ -97,7 +101,7 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
             vstore.save_pre_command_snapshot(conv_id, [])
             return {"decision": "allow"}
         tstate = vstore.get_tree_state(root_id)
-        entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
+        entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces), workspace=ws_base)
         vstore.save_pre_command_snapshot(conv_id, [("__armed__", "1"), *entries])
         return {"decision": "allow"}
 
@@ -107,21 +111,22 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
     file_path = str(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
     if not file_path or is_artifact_path(file_path, str(payload.get("artifactDirectoryPath") or "")):
         return {"decision": "allow"}
-    _, suffix, _ = extract_stem_and_suffix(file_path)
-    if suffix not in CODE_EXTENSIONS:
+    rel_path = _rel(file_path, ws_base, repo_root if workspaces else "")
+    if not is_dirty_tracked_file(rel_path):
         return {"decision": "allow"}
-
+    _, suffix, _ = extract_stem_and_suffix(rel_path)
     file_exists, existing_text = read_target_file_snapshot(file_path)
     is_new = not file_exists
-    proposed_content = simulate_proposed_edit(existing_text, args)
-    syntax_summary = summarize_polyglot_syntax(file_path, proposed_content)
-    old_syn = summarize_polyglot_syntax(file_path, existing_text) if file_exists and existing_text else None
-    violations = validate_code_hygiene(
-        file_path, proposed_content, is_new_file=is_new, existing_content=existing_text if file_exists else "",
-        syntax_summary=syntax_summary, existing_syntax_summary=old_syn,
-    )
-    if violations:
-        return {"decision": "deny", "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations)}
+    if suffix in CODE_EXTENSIONS:
+        proposed_content = simulate_proposed_edit(existing_text, args)
+        syntax_summary = summarize_polyglot_syntax(rel_path, proposed_content)
+        old_syn = summarize_polyglot_syntax(rel_path, existing_text) if file_exists and existing_text else None
+        violations = validate_code_hygiene(
+            rel_path, proposed_content, is_new_file=is_new, existing_content=existing_text if file_exists else "",
+            syntax_summary=syntax_summary, existing_syntax_summary=old_syn,
+        )
+        if violations:
+            return {"decision": "deny", "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations)}
 
     tstate = vstore.get_tree_state(root_id)
     git_dirty: set[str] | None = None
@@ -144,14 +149,14 @@ def process_post_tool_gate(
     root_id, _ = vstore.resolve_tree_identity(conv_id)
     tstate = vstore.get_tree_state(root_id)
     raw_snap = list(tstate.get("pre_cmd_snapshot") or [])
-    has_armed_snap = any(k == "__armed__" for k, _ in raw_snap)
-    if not has_armed_snap:
+    if not any(k == "__armed__" for k, _ in raw_snap):
         return {}
 
     pre_map = {k: v for k, v in raw_snap if k != "__armed__"}
     vstore.save_pre_command_snapshot(conv_id, [])
-    repo_root, _ = resolve_repo_root(workspaces)
-    post_entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces))
+    repo_root, ws_canon = resolve_repo_root(workspaces)
+    ws_base = ws_canon if workspaces else (repo_root or None)
+    post_entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces), workspace=ws_base)
     post_violations: list[str] = []
     git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)} if (not tstate["dirty_code"] and tstate["touched_files"] and repo_root) else None
     changed = False
@@ -159,10 +164,10 @@ def process_post_tool_gate(
         if pre_map.get(fpath) != fhash and not vstore.is_recent_peer_write(root_id, repo_root, fpath):
             is_new_sh = fpath not in pre_map
             vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root, git_dirty_paths=git_dirty)
-            git_dirty, changed = None, True
-            _, sh_txt = read_target_file_snapshot(fpath)
-            sh_syn = summarize_polyglot_syntax(fpath, sh_txt)
-            post_violations.extend(validate_code_hygiene(fpath, sh_txt, is_new_file=is_new_sh, syntax_summary=sh_syn))
+            git_dirty, changed, rel_fp = None, True, _rel(fpath, ws_base, repo_root)
+            if extract_stem_and_suffix(rel_fp)[1] in CODE_EXTENSIONS:
+                _, sh_txt = read_target_file_snapshot(fpath)
+                post_violations.extend(validate_code_hygiene(rel_fp, sh_txt, is_new_file=is_new_sh, syntax_summary=summarize_polyglot_syntax(rel_fp, sh_txt)))
     if touched_signal is not None:
         touched_signal.append(changed)
     if post_violations:
@@ -183,60 +188,55 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
         return {"decision": "allow"}
 
     tstate = vstore.get_tree_state(root_id)
-    candidate_files = collect_candidate_code_files(tstate)
+    repo_root, ws_canon = resolve_repo_root(workspaces)
+    ws_base = ws_canon if workspaces else (tstate.get("repo_root") or repo_root or None)
+    candidate_files = collect_candidate_code_files(tstate, workspace=ws_base)
     dirty_code = bool(tstate.get("dirty_code", False))
     if not candidate_files and not dirty_code:
         return {"decision": "allow"}
 
+    code_candidates = [fp for fp in candidate_files if extract_stem_and_suffix(_rel(fp, ws_base, repo_root))[1] in CODE_EXTENSIONS]
     new_prod_set = set(tstate.get("new_prod_files") or [])
     disk_violations = group_disk_violations(
-        candidate_files,
-        new_prod_set,
-        lambda fp, txt, is_new_file: validate_code_hygiene(
-            fp, txt, is_new_file=is_new_file, existing_content="", syntax_summary=summarize_polyglot_syntax(fp, txt)
-        ),
+        code_candidates, new_prod_set,
+        lambda fp, txt, is_new_file: validate_code_hygiene(_rel(fp, ws_base, repo_root), txt, is_new_file=is_new_file, existing_content="", syntax_summary=summarize_polyglot_syntax(fp, txt)),
     )
     if disk_violations:
         return {"decision": "continue", "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations)}
 
-    if conv_id != root_id:
-        return {"decision": "allow"}
-
-    if payload.get("fullyIdle") is False:
-        return {"decision": "allow"}
-
-    if vstore.consume_async_wait(conv_id):
+    if conv_id != root_id or payload.get("fullyIdle") is False or vstore.consume_async_wait(conv_id):
         return {"decision": "allow"}
 
     touched = list(tstate.get("touched_files") or [])
     new_prod = list(tstate.get("new_prod_files") or [])
-    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files)
+    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files, workspace=ws_base)
     digest_changed = bool(touched) and (tstate.get("last_verified_digest") != current_digest)
     if dirty_code or digest_changed:
         stack_id, dev_py = detect_workspace_stack(workspaces, touched or candidate_files)
         suggested = suggest_verification_command(stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py")
         return {
             "decision": "continue",
-            "reason": (
-                f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\n"
-                "Execute verify_full_suite (MCP) ou bin/suite-cli verify para limpar este portão "
-                "(comandos diretos via run_command como pytest, npm test ou cargo test NÃO limpam dirty_code).\n"
-                f"Referência da stack: {suggested}"
-            ),
+            "reason": f"[SUITE STOP GATE — VERIFICAÇÃO COMPLETA OBRIGATÓRIA ({stack_id})]\n"
+            "Execute verify_full_suite (MCP) ou bin/suite-cli verify para limpar este portão "
+            f"(comandos diretos via run_command como pytest, npm test ou cargo test NÃO limpam dirty_code).\nReferência da stack: {suggested}",
         }
 
-    proj_ws = resolve_repo_root(workspaces)[0] or (workspaces[0] if workspaces else ".")
-    need_reviews = requires_independent_reviews(touched, new_prod, sensitive_paths=read_project_sensitive_paths(proj_ws))
+    proj_ws = repo_root or (workspaces[0] if workspaces else ".")
+    rel_touched = [_rel(p, ws_base, repo_root) for p in touched]
+    rel_new_prod = [_rel(p, ws_base, repo_root) for p in new_prod]
+    sens = read_project_sensitive_paths(proj_ws)
+    need_reviews = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sens)
+    if not need_reviews and exceeds_substantial_change_threshold({p: 1 for p in rel_touched}, threshold=1):
+        changed_lines = measure_changed_lines_by_file(workspaces[0] if workspaces else proj_ws, touched)
+        need_reviews = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sens, changed_lines_by_file=changed_lines)
     if need_reviews:
         missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest)
         if missing:
             return {
                 "decision": "continue",
-                "reason": (
-                    "[SUITE STOP GATE — REVISÃO INDEPENDENTE OBRIGATÓRIA]\n"
-                    f"Impacto não-trivial detectado. Revisões pendentes/expiradas para o SHA-256 atual: {', '.join(missing)}.\n"
-                    "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict."
-                ),
+                "reason": "[SUITE STOP GATE — REVISÃO INDEPENDENTE OBRIGATÓRIA]\n"
+                f"Impacto não-trivial detectado. Revisões pendentes/expiradas para o SHA-256 atual: {', '.join(missing)}.\n"
+                "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict.",
             }
     active_spec = str(tstate.get("active_spec_id") or "").strip() or None
     ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws, active_spec_id=active_spec, check_active_specs=bool(active_spec or need_reviews))

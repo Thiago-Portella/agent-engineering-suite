@@ -6,8 +6,10 @@ sandbox somente-leitura anti-chaining, anti-spoofing de vereditos e digest SHA-2
 
 import hashlib
 import re
+from collections.abc import Mapping
 from typing import Any
 
+from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_critical_runtime_config, is_reviewable_entrypoint_or_tool
 from suite.policies.code_hygiene_policy import is_production_code_file
 from suite.policies.sensitive_path_policy import is_sensitive_production_path
 
@@ -169,20 +171,23 @@ def is_safe_readonly_command(cmd_line: str) -> bool:
     return False
 
 
+def _is_impact_file(path: str) -> bool:
+    return is_production_code_file(path) or is_critical_runtime_config(path) or is_reviewable_entrypoint_or_tool(path)
+
+
 def requires_independent_reviews(
     touched_files: list[str],
     new_prod_files: list[str],
     *,
     sensitive_paths: list[str] | tuple[str, ...] | None = None,
+    changed_lines_by_file: Mapping[str, int] | None = None,
 ) -> bool:
-    """Aplica o Gate Escalonado por Impacto: >= 2 arquivos de produção, módulo novo ou caminho sensível."""
-    unique_new = {p for p in new_prod_files if is_production_code_file(p)}
-    if unique_new:
+    """Gate Escalonado: módulo novo, >=2 arquivos, sensível, config crítica, entrypoint/tool ou >=30 linhas."""
+    if any(_is_impact_file(p) for p in new_prod_files) or len({p for p in touched_files if _is_impact_file(p)}) >= 2:
         return True
-    unique_prod = {p for p in touched_files if is_production_code_file(p)}
-    if len(unique_prod) >= 2:
+    if any(is_sensitive_production_path(p, sensitive_paths) or is_critical_runtime_config(p) or is_reviewable_entrypoint_or_tool(p) for p in touched_files):
         return True
-    return any(is_sensitive_production_path(p, sensitive_paths) for p in touched_files)
+    return bool(changed_lines_by_file) and exceeds_substantial_change_threshold(changed_lines_by_file)
 
 
 def compute_files_snapshot_digest(file_entries: list[tuple[str, str]]) -> str:

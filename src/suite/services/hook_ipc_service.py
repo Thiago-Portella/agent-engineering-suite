@@ -17,7 +17,7 @@ def try_remote_hook_dispatch(
     payload: dict[str, Any],
     timeout_sec: float = 0.15,
 ) -> dict[str, Any] | None:
-    """Tenta despachar evento de hook via servidor MCP residente em loopback."""
+    """Tenta despachar evento via servidor MCP residente com fingerprint válido; cai em None se defasado."""
     return try_dispatch_via_ipc(event_name, payload, timeout_sec=timeout_sec)
 
 

@@ -113,14 +113,12 @@ def _install_shared_sql_state_cache() -> None:
 
     orig_compute, orig_record, orig_read = psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256
     orig_lock, orig_open_rw, orig_write_sql = pdca._project_store_lock, pdca._open_initialized_rw, pdca._write_sql_payload
-    orig_ws_key, orig_is_div = psra.workspace_state_key, psra.is_db_divergent_from_sql
+    orig_ws_key, orig_is_div, orig_probe_sql = psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version
     tpl_project_db = Path(_BOOT_ISOLATION_DIR) / "template_project_v13.db"
     v13_inos: set[tuple[int, int]] = set()
-
     def _fast_ws_key(db_path: Path) -> str:
         if not _using_shared_pdata(): return orig_ws_key(db_path)
         return hashlib.sha256(os.path.normcase(os.path.abspath(str(db_path.parent.parent))).encode("utf-8")).hexdigest()[:16]
-
     def _fast_compute(sql_path: Path) -> str:
         if not _using_shared_pdata(): return orig_compute(sql_path)
         try: st = sql_path.stat()
@@ -132,23 +130,26 @@ def _install_shared_sql_state_cache() -> None:
         if len(_SHARED_SHA_MEMO) >= 512: _SHARED_SHA_MEMO.clear()
         _SHARED_SHA_MEMO[key] = val
         return val
-
+    def _fast_probe_sql(sql_path: Path) -> int | None:
+        if not _using_shared_pdata() or not sql_path.is_file(): return orig_probe_sql(sql_path)
+        try: st = sql_path.stat()
+        except OSError: return orig_probe_sql(sql_path)
+        cached = pdca._LAST_SQL_EXPORT.get(os.path.normcase(os.path.abspath(str(sql_path))))
+        if cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns: return psra.parse_project_sql_versions(cached[2][:512])[1]
+        return orig_probe_sql(sql_path)
     def _fast_record(db_path: Path, sql_path: Path) -> None:
         if not _using_shared_pdata(): orig_record(db_path, sql_path); return
         if not sql_path.is_file() or not (digest := _fast_compute(sql_path)): return
         _SHARED_SQL_SHA[_fast_ws_key(db_path)] = digest
         psra._invalidate_sync_cache(db_path)
-
     def _fast_read(db_path: Path) -> str:
         return _SHARED_SQL_SHA.get(_fast_ws_key(db_path), "") if _using_shared_pdata() else orig_read(db_path)
-
     def _remember_v13(db_path: Path) -> None:
         try: st = db_path.stat()
         except OSError: return
         if st.st_ino:
             if len(v13_inos) >= 512: v13_inos.clear()
             v13_inos.add((st.st_dev, st.st_ino))
-
     def _fast_is_div(db_path: Path, sql_path: Path, expected_user_version: int = 13) -> bool:
         if _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and db_path.is_file():
             try: st = db_path.stat()
@@ -160,14 +161,12 @@ def _install_shared_sql_state_cache() -> None:
         if not res and _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and db_path.is_file():
             _remember_v13(db_path)
         return res
-
     @contextmanager
     def _fast_lock(store_dir: Path) -> Iterator[None]:
         if not _using_shared_pdata():
             with orig_lock(store_dir): yield
             return
         store_dir.mkdir(parents=True, exist_ok=True); yield
-
     def _fast_open_rw(db_path: Path) -> sqlite3.Connection:
         if _using_shared_pdata() and not db_path.is_file():
             if not tpl_project_db.is_file():
@@ -182,13 +181,11 @@ def _install_shared_sql_state_cache() -> None:
         if _using_shared_pdata() and db_path.is_file() and (db_path.stat().st_dev, db_path.stat().st_ino) in v13_inos:
             conn.execute("PRAGMA journal_mode = MEMORY;")
         return conn
-
     def _fast_write_sql(sql_path: Path, payload: str) -> None:
         if not _using_shared_pdata(): orig_write_sql(sql_path, payload); return
         sql_path.parent.mkdir(parents=True, exist_ok=True)
         sql_path.write_text(payload, encoding="utf-8", newline="\n")
-
-    psra.workspace_state_key, psra.is_db_divergent_from_sql = _fast_ws_key, _fast_is_div
+    psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version = _fast_ws_key, _fast_is_div, _fast_probe_sql
     psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256 = _fast_compute, _fast_record, _fast_read
     pdca.record_applied_sql_sha256, pdca.is_db_divergent_from_sql, pdca._project_store_lock = _fast_record, _fast_is_div, _fast_lock
     pdca._open_initialized_rw, pdca._write_sql_payload = _fast_open_rw, _fast_write_sql

@@ -2,6 +2,7 @@
 """DDL canônico e ordem determinística do banco estruturado de estado de projeto (.agents/project.sql)."""
 
 PROJECT_SCHEMA_VERSION: int = 1
+PROJECT_DB_USER_VERSION: int = 13
 
 PROJECT_SCHEMA_SQL: str = """\
 PRAGMA foreign_keys = ON;

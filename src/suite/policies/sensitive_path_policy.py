@@ -7,6 +7,7 @@ import json
 import re
 from typing import Any
 
+from suite.policies.change_impact_policy import is_critical_runtime_config
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 
@@ -32,6 +33,7 @@ NON_PROD_DIR_PARTS: frozenset[str] = frozenset(
         "fixtures",
         "examples",
         "scratch",
+        ".agents",
         ".git",
         ".venv",
         "venv",
@@ -60,9 +62,9 @@ def _is_test_file_stem(stem_lower: str) -> bool:
 
 
 def _is_eligible_sensitive_code_file(file_path: str) -> bool:
-    """Retorna True se file_path é código de produção elegível (inclui migrations e entrypoints)."""
+    """Retorna True se file_path é código de produção ou config crítico elegível (exclui testes e .agents)."""
     stem, suffix, parts = extract_stem_and_suffix(file_path)
-    if not parts or suffix not in CODE_EXTENSIONS:
+    if not parts or (suffix not in CODE_EXTENSIONS and not is_critical_runtime_config(file_path)):
         return False
     dir_parts = {p.lower() for p in parts[:-1]}
     if dir_parts & NON_PROD_DIR_PARTS:

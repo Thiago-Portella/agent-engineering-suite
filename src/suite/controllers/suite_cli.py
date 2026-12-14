@@ -174,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-gates":
         return _emit_status(check_file_gates(args.file_path, is_new_file=True if args.new_file else None))
     if args.cmd == "verify":
-        return _emit_status(verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))
+        return _run_guarded(lambda: verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))
     if args.cmd == "review-verdict":
         return _run_guarded(
             lambda: submit_review_verdict(

@@ -15,6 +15,7 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.verify_command_adapter import resolve_project_verify_command
+from suite.policies.change_impact_policy import is_dirty_tracked_file
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
 from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
 from suite.policies.verify_command_policy import detect_zero_test_pass
@@ -45,22 +46,24 @@ def read_target_file_snapshot(file_path: str) -> tuple[bool, str]:
 
 
 def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
-    """Lista arquivos de código modificados ou não-rastreados no workspace."""
+    """Lista arquivos rastreados (código e config/runtime) modificados ou não-rastreados no workspace."""
     root = Path(workspace_dir)
     if not root.is_dir():
         return []
+    root_res = root.resolve()
     if any((d / ".git").exists() for d in (root, *root.parents)):
         try:
-            proc = run_silent(["git", "status", "--porcelain"], cwd=root, timeout=5.0)
+            proc = run_silent(["git", "-c", "core.quotePath=false", "status", "--porcelain"], cwd=root, timeout=5.0)
             if proc.returncode == 0:
                 found: list[Path] = []
                 for raw_line in proc.stdout.splitlines():
                     if len(raw_line) < 4 or "D" in raw_line[:2]:
                         continue
-                    cand = (root / raw_line[3:].strip().split(" -> ")[-1].strip().strip('"')).resolve()
+                    raw_rel = raw_line[3:].strip().split(" -> ")[-1].strip().strip('"')
+                    cand = (root / raw_rel).resolve()
                     if cand.is_dir():
-                        found.extend(sub for sub in cand.rglob("*") if sub.is_file() and sub.suffix.lower() in CODE_EXTENSIONS)
-                    elif cand.suffix.lower() in CODE_EXTENSIONS and cand.is_file():
+                        found.extend(sub for sub in cand.rglob("*") if sub.is_file() and is_dirty_tracked_file(sub.relative_to(root_res).as_posix() if sub.is_relative_to(root_res) else str(sub)))
+                    elif cand.is_file() and is_dirty_tracked_file(cand.relative_to(root_res).as_posix() if cand.is_relative_to(root_res) else raw_rel):
                         found.append(cand)
                 return found
         except OSError as exc:
@@ -70,7 +73,7 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     for sub in root.rglob("*"):
         if any(p in sub.parts for p in (".git", "node_modules", "__pycache__", ".venv", "venv")):
             continue
-        if sub.is_file() and sub.suffix.lower() in CODE_EXTENSIONS:
+        if sub.is_file() and is_dirty_tracked_file(sub.relative_to(root).as_posix()):
             fallback.append(sub.resolve())
             if len(fallback) >= 1500:
                 break

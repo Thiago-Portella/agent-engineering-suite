@@ -4,6 +4,8 @@
 from typing import Any
 
 from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
+from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
+from suite.adapters.repo_root_adapter import canonicalize_fs_path
 from suite.adapters.verification_state_adapter import (
     execute_full_workspace_verification,
     execute_mutation_trial,
@@ -17,20 +19,38 @@ from suite.policies.agent_gate_policy import (
     requires_independent_reviews,
     validate_review_verdict_submission,
 )
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+from suite.policies.change_impact_policy import (
+    exceeds_substantial_change_threshold,
+    is_dirty_tracked_file,
+    relativize_to_workspace,
+)
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.services.project_gate_service import read_project_sensitive_paths, validate_and_record_project_review
 
 
-def collect_candidate_code_files(tree_state: dict[str, Any], _workspace_paths: list[str] | None = None) -> list[str]:
-    """Reúne de forma estrita apenas os arquivos de código efetivamente tocados pela árvore da sessão."""
+def _resolve_ws_base(workspace: Any, tree_state: dict[str, Any] | None = None) -> str | None:
+    raw = ""
+    if isinstance(workspace, (list, tuple)):
+        raw = next((str(w).strip() for w in workspace if w and str(w).strip()), "")
+    elif workspace is not None:
+        raw = str(workspace).strip()
+    if not raw and tree_state:
+        raw = str(tree_state.get("repo_root") or "").strip()
+    return canonicalize_fs_path(raw) if raw else None
+
+
+def collect_candidate_code_files(tree_state: dict[str, Any], workspace: Any = None) -> list[str]:
+    """Reúne de forma estrita os arquivos rastreados (código e config/runtime) efetivamente tocados pela sessão."""
+    ws_base = _resolve_ws_base(workspace, tree_state)
     seen: set[str] = set()
     candidates: list[str] = []
     for raw_path in tree_state.get("touched_files") or []:
-        _, suffix, _ = extract_stem_and_suffix(raw_path)
+        rel_path = relativize_to_workspace(raw_path, ws_base)
+        if not is_dirty_tracked_file(rel_path) or raw_path in seen:
+            continue
         exists, _ = read_target_file_snapshot(raw_path)
-        if suffix in CODE_EXTENSIONS and exists and raw_path not in seen:
+        if exists:
             seen.add(raw_path)
             candidates.append(raw_path)
     return candidates
@@ -38,7 +58,7 @@ def collect_candidate_code_files(tree_state: dict[str, Any], _workspace_paths: l
 
 def collect_shell_watch_files(tree_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
     """Combina touched_files e alterações locais do workspace apenas para diff pré/pós de run_command."""
-    candidates = collect_candidate_code_files(tree_state)
+    candidates = collect_candidate_code_files(tree_state, workspace=workspace_paths)
     seen = set(candidates)
     for ws in workspace_paths:
         for p in inspect_git_modified_code_files(ws):
@@ -75,13 +95,13 @@ def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> di
     vstore = VerificationStoreAdapter()
     root_id, _ = vstore.resolve_tree_identity(conv_id)
     tstate = vstore.get_tree_state(root_id)
-    candidates = collect_candidate_code_files(tstate, [workspace])
+    candidates = collect_candidate_code_files(tstate, workspace=workspace)
     res = execute_full_workspace_verification(
         workspace=workspace,
         touched_files=list(tstate.get("touched_files") or candidates),
         new_prod_files=list(tstate.get("new_prod_files") or []),
     )
-    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
     if res.get("ok") is True:
         vstore.mark_tree_verified(
             conv_id,
@@ -131,8 +151,8 @@ def submit_review_verdict(
             _record_certification_block(workspace, "review_verdict", dup_err, "blocked")
             return {"ok": False, "error": dup_err}
 
-    candidates = collect_candidate_code_files(tstate, [workspace])
-    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    candidates = collect_candidate_code_files(tstate, workspace=workspace)
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
     ok_proj, proj_msg, proj_meta = validate_and_record_project_review(
         workspace=workspace, spec_id=spec_id, files_digest=digest, reviewer_role=norm_role,
         reviewer_conv_id=conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
@@ -153,10 +173,19 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
     vstore = VerificationStoreAdapter()
     root_id, role = vstore.resolve_tree_identity(conv_id)
     tstate = vstore.get_tree_state(root_id)
-    candidates = collect_candidate_code_files(tstate, [workspace])
-    _, digest = vstore.compute_candidate_entries_and_digest(candidates)
+    ws_base = _resolve_ws_base(workspace, tstate)
+    candidates = collect_candidate_code_files(tstate, workspace=workspace)
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
+    touched, new_prod = tstate["touched_files"], tstate["new_prod_files"]
+    rel_touched = [relativize_to_workspace(p, ws_base) for p in touched]
+    rel_new_prod = [relativize_to_workspace(p, ws_base) for p in new_prod]
     sensitive_paths = read_project_sensitive_paths(workspace)
-    needs_rev = requires_independent_reviews(tstate["touched_files"], tstate["new_prod_files"], sensitive_paths=sensitive_paths)
+    needs_rev = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sensitive_paths)
+    if not needs_rev and exceeds_substantial_change_threshold({p: 1 for p in rel_touched}, threshold=1):
+        changed_lines = measure_changed_lines_by_file(workspace, touched)
+        needs_rev = requires_independent_reviews(
+            rel_touched, rel_new_prod, sensitive_paths=sensitive_paths, changed_lines_by_file=changed_lines
+        )
     missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest) if needs_rev else []
     return {
         "root_session_id": root_id,

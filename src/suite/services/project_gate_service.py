@@ -4,7 +4,7 @@
 import logging
 import re
 from typing import Any
-from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
 from suite.adapters.project_db_write_adapter import ProjectDbWriteAdapter
 from suite.adapters.project_legacy_scanner_adapter import scan_disk_modules
 from suite.adapters.review_verification_adapter import count_spec_criteria, read_spec_verification_context, record_review_audit_and_verifications_atomic, verify_code_refs_on_disk
@@ -26,9 +26,7 @@ def _resolve_active_spec_scope(snapshot: dict[str, Any], spec_id: str | None) ->
 
 
 def _validate_gaps_payload(gaps: Any) -> str | None:
-    if gaps is not None and (not isinstance(gaps, list) or any(not isinstance(item, dict) for item in gaps)):
-        return "gaps deve ser uma lista de objetos JSON."
-    return None
+    return "gaps deve ser uma lista de objetos JSON." if gaps is not None and (not isinstance(gaps, list) or any(not isinstance(item, dict) for item in gaps)) else None
 
 def _merge_candidate_gaps(existing_gaps: list[dict[str, Any]], incoming_gaps: list[dict[str, Any]] | None, default_spec_id: str | None, *, forbid_blocking_downgrade: bool = False) -> list[dict[str, Any]]:
     """Combina lacunas abertas atuais com novas lacunas recebidas na revisão antes da checagem matemática."""
@@ -68,9 +66,9 @@ def _resolve_verification_spec_id(core: ProjectDbCoreAdapter, workspace: str, sn
         return clean_sid, None, True
     if len(active_ids) == 1: return active_ids[0], None, True
     if len(active_ids) > 1: return None, f"Múltiplas specs ativas ({', '.join(active_ids)}): informe spec_id explícito na revisão.", True
-    if not (core.execute_readonly_query(workspace, "SELECT id FROM specs ORDER BY id", limit=2)).get("rows"):
+    if not core.execute_readonly_query(workspace, "SELECT id FROM specs WHERE status = 'draft' ORDER BY id", limit=2).get("rows"):
         return None, None, False
-    return None, "Existem specs cadastradas sem spec ativa única: informe spec_id explícito na aprovação de spec-reviewer.", True
+    return None, "Existem specs em rascunho sem spec ativa única: informe spec_id explícito na aprovação de spec-reviewer.", True
 
 def _has_approved_spec_audit(core: ProjectDbCoreAdapter, workspace: str, spec_id: str) -> bool:
     rows = core.execute_readonly_query(workspace, "SELECT verdict FROM review_audits WHERE spec_id = ? AND reviewer_role = 'spec-reviewer' ORDER BY id DESC", params=(spec_id,), limit=1).get("rows") or []
@@ -202,46 +200,47 @@ _LOGGER = logging.getLogger(__name__)
 
 def read_project_sensitive_paths(workspace: str) -> list[str] | None:
     """Lê project_meta.sensitive_paths em modo RO; retorna None se ausente ou sem banco."""
-    if not workspace or not ProjectDbCoreAdapter.has_project_store(workspace):
-        return None
+    if not workspace or not ProjectDbCoreAdapter.has_project_store(workspace): return None
     try:
-        rows = ProjectDbCoreAdapter.execute_readonly_query(
-            workspace, "SELECT value FROM project_meta WHERE key = 'sensitive_paths'", limit=1
-        ).get("rows") or []
+        rows = ProjectDbCoreAdapter.execute_readonly_query(workspace, "SELECT value FROM project_meta WHERE key = 'sensitive_paths'", limit=1).get("rows") or []
         return normalize_sensitive_paths(rows[0].get("value")) if rows else None
-    except (ValueError, OSError) as exc:
-        _LOGGER.debug("Falha ao ler sensitive_paths de '%s': %s", workspace, exc)
+    except (SchemaDowngradeError, ValueError, OSError) as exc:
+        _LOGGER.warning("Falha ao ler sensitive_paths de '%s': %s", workspace, exc)
         return None
 
 
-def evaluate_project_stop_gate(
-    workspace: str, *, active_spec_id: str | None = None, check_active_specs: bool = True
-) -> tuple[bool, list[str]]:
+def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = None, check_active_specs: bool = True) -> tuple[bool, list[str]]:
     """Avalia sincronia de módulos e, quando aplicável, portões matemáticos e verifications da spec ativa."""
     core = ProjectDbCoreAdapter()
     if not core.has_project_store(workspace): return True, []
-    snapshot = ProjectDbWriteAdapter(core).read_gate_snapshot(workspace)
-    disk_modules, db_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}, set(snapshot.get("db_modules") or set())
-    if not check_active_specs:
-        _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules)
+    try:
+        snapshot = ProjectDbWriteAdapter(core).read_gate_snapshot(workspace)
+        disk_modules, db_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}, set(snapshot.get("db_modules") or set())
+        if not check_active_specs:
+            _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules)
+            return not failures, failures
+        clean_sid = str(active_spec_id or "").strip()
+        active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
+        if clean_sid and (matched_specs := [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == clean_sid]):
+            active_specs = matched_specs
+            criteria = [c for c in criteria if isinstance(c, dict) and str(c.get("spec_id") or "").strip() == clean_sid]
+            open_gaps = [g for g in open_gaps if isinstance(g, dict) and str(g.get("spec_id") or "").strip() in ("", clean_sid)]
+        _, failures = evaluate_project_math_gates(
+            active_specs=active_specs, criteria=criteria, open_gaps=open_gaps,
+            disk_modules=disk_modules, db_modules=db_modules, spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
+        )
+        if not active_specs and (draft_rows := core.execute_readonly_query(workspace, "SELECT id FROM specs WHERE status = 'draft' ORDER BY id", limit=5).get("rows")):
+            draft_ids = ", ".join(str(r.get("id") or "") for r in draft_rows)
+            failures.append(f"Existem specs em rascunho ({draft_ids}) sem spec ativa: informe spec_id explícito ou ative a spec.")
+        failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
+        require_all_active = _has_any_approved_audit_or_verif(core, workspace)
+        for spec in active_specs:
+            sid = str(spec.get("id") or "").strip() if isinstance(spec, dict) else ""
+            if not sid: continue
+            persisted = read_spec_verification_context(workspace, sid)["persisted_verifications"]
+            if require_all_active or persisted or _has_approved_spec_audit(core, workspace, sid):
+                _, v_errs = _validate_line_verifications(workspace, sid, persisted)
+                failures.extend(f"Spec '{sid}': {err}" for err in v_errs)
         return not failures, failures
-    clean_sid = str(active_spec_id or "").strip()
-    active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
-    if clean_sid and (matched_specs := [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == clean_sid]):
-        active_specs = matched_specs
-        criteria = [c for c in criteria if isinstance(c, dict) and str(c.get("spec_id") or "").strip() == clean_sid]
-        open_gaps = [g for g in open_gaps if isinstance(g, dict) and str(g.get("spec_id") or "").strip() in ("", clean_sid)]
-    _, failures = evaluate_project_math_gates(
-        active_specs=active_specs, criteria=criteria, open_gaps=open_gaps,
-        disk_modules=disk_modules, db_modules=db_modules, spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
-    )
-    failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
-    require_all_active = _has_any_approved_audit_or_verif(core, workspace)
-    for spec in active_specs:
-        sid = str(spec.get("id") or "").strip() if isinstance(spec, dict) else ""
-        if not sid: continue
-        persisted = read_spec_verification_context(workspace, sid)["persisted_verifications"]
-        if require_all_active or persisted or _has_approved_spec_audit(core, workspace, sid):
-            _, v_errs = _validate_line_verifications(workspace, sid, persisted)
-            failures.extend(f"Spec '{sid}': {err}" for err in v_errs)
-    return not failures, failures
+    except SchemaDowngradeError as exc:
+        return False, [f"Trava anti-downgrade de schema acionada: {exc}"]

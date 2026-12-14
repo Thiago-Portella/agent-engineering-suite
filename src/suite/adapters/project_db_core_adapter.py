@@ -9,31 +9,37 @@ from pathlib import Path
 from typing import Any, Iterator
 from urllib.parse import quote
 
-from suite.adapters.project_schema_repair_adapter import _sql_is_newer, ensure_schema_synced_with_repair, is_db_divergent_from_sql, record_applied_sql_sha256
-from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_SCHEMA_SQL, PROJECT_SCHEMA_VERSION
+from suite.adapters.project_schema_repair_adapter import (
+    SchemaDowngradeError as SchemaDowngradeError, _raise_if_downgrade, _sql_is_newer,
+    assert_no_schema_downgrade, ensure_schema_synced_with_repair, is_db_divergent_from_sql, record_applied_sql_sha256,
+)
+from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_DB_USER_VERSION, PROJECT_SCHEMA_SQL, PROJECT_SCHEMA_VERSION
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
-_PROJECT_DB_USER_VERSION = 13
+_PROJECT_DB_USER_VERSION = PROJECT_DB_USER_VERSION
 _REPLACE_ATTEMPTS, _REPLACE_BACKOFF_SEC = 5, 0.02
 _LOCK_STALE_SEC, _LOCK_TIMEOUT_SEC, _LOCK_POLL_SEC = 30.0, 5.0, 0.02
-_DbStatKey = tuple[str, int, int, int, int]
+_DbStatKey = tuple[str, int, int, int, int, tuple[int, int] | None]
 _INITIALIZED_PROJECT_DBS: set[_DbStatKey] = set()
 _LAST_SQL_EXPORT: dict[str, tuple[int, int, str]] = {}
 
 def _resolve_root(workspace: str | Path) -> Path: return Path(os.path.abspath(os.path.expanduser(str(workspace))))
 def _db_stat_key(db_path: Path) -> _DbStatKey | None:
-    try:
-        st = db_path.stat()
+    try: st = db_path.stat()
     except OSError as exc:
-        _LOGGER.debug("Falha transitória ao inspecionar '%s': %s", db_path.name, exc)
-        return None
-    return None if st.st_ino == 0 else (os.path.normcase(os.path.abspath(str(db_path))), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        _LOGGER.debug("Falha transitória ao inspecionar '%s': %s", db_path.name, exc); return None
+    if st.st_ino == 0: return None
+    wal_path, wal_sig = Path(f"{db_path}-wal"), None
+    if wal_path.is_file():
+        try: wal_st = wal_path.stat(); wal_sig = (wal_st.st_mtime_ns, wal_st.st_size) if wal_st.st_size > 0 else None
+        except OSError as exc:
+            _LOGGER.debug("Falha transitória ao inspecionar WAL '%s': %s", wal_path.name, exc); return None
+    return (os.path.normcase(os.path.abspath(str(db_path))), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, wal_sig)
 def _remember_sql_export(sql_key: str, entry: tuple[int, int, str]) -> None:
     if len(_LAST_SQL_EXPORT) >= 64: _LAST_SQL_EXPORT.clear()
     _LAST_SQL_EXPORT[sql_key] = entry
-def _is_db_initialized(db_path: Path) -> bool:
-    return db_path.is_file() and (key := _db_stat_key(db_path)) is not None and key in _INITIALIZED_PROJECT_DBS
+def _is_db_initialized(db_path: Path) -> bool: return db_path.is_file() and (key := _db_stat_key(db_path)) is not None and key in _INITIALIZED_PROJECT_DBS
 def _mark_db_initialized(db_path: Path) -> None:
     if db_path.is_file() and (key := _db_stat_key(db_path)) is not None:
         if len(_INITIALIZED_PROJECT_DBS) >= 256: _INITIALIZED_PROJECT_DBS.clear()
@@ -56,23 +62,16 @@ def _project_store_lock(store_dir: Path) -> Iterator[None]:
     store_dir.mkdir(parents=True, exist_ok=True)
     lock_path, deadline = store_dir / ".project_db.lock", time.monotonic() + _LOCK_TIMEOUT_SEC
     while True:
-        try:
-            os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR))
-            break
+        try: os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR)); break
         except FileExistsError:
             try:
                 if lock_path.is_file() and (time.time() - lock_path.stat().st_mtime) > _LOCK_STALE_SEC:
-                    lock_path.unlink(missing_ok=True)
-                    continue
-            except OSError as exc:
-                _LOGGER.debug("Lock '%s' alterado durante checagem de órfão: %s", lock_path.name, exc)
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Tempo esgotado aguardando lock '{lock_path.name}'.")
+                    lock_path.unlink(missing_ok=True); continue
+            except OSError as exc: _LOGGER.debug("Lock '%s' alterado durante checagem de órfão: %s", lock_path.name, exc)
+            if time.monotonic() >= deadline: raise TimeoutError(f"Tempo esgotado aguardando lock '{lock_path.name}'.")
             time.sleep(_LOCK_POLL_SEC)
-    try:
-        yield
-    finally:
-        _unlink_best_effort(lock_path)
+    try: yield
+    finally: _unlink_best_effort(lock_path)
 
 def _sql_literal(value: Any) -> str:
     if value is None: return "NULL"
@@ -89,8 +88,7 @@ def _open_file_ro(db_path: Path) -> sqlite3.Connection:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only = ON;"); conn.execute("PRAGMA busy_timeout = 5000;")
         return conn
-    except Exception:
-        conn.close(); raise
+    except Exception: conn.close(); raise
 
 def _configure_rw_connection(conn: sqlite3.Connection, *, init_wal: bool = False) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
@@ -141,6 +139,7 @@ def _write_sql_payload(sql_path: Path, payload: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle: handle.write(payload)
         _replace_with_retry(tmp_path, sql_path)
     finally: _unlink_best_effort(tmp_path)
+
 def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
     if _is_db_initialized(db_path):
         conn = sqlite3.connect(str(db_path))
@@ -151,9 +150,11 @@ def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path))
     try:
         _configure_rw_connection(conn, init_wal=not existed)
-        if existed and int(conn.execute("PRAGMA user_version;").fetchone()[0]) >= _PROJECT_DB_USER_VERSION:
-            _mark_db_initialized(db_path); return conn
-        if existed: conn.execute("PRAGMA journal_mode = WAL;")
+        if existed:
+            cur_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            _raise_if_downgrade(cur_ver, None, _PROJECT_DB_USER_VERSION)
+            if cur_ver == _PROJECT_DB_USER_VERSION: _mark_db_initialized(db_path); return conn
+            conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(PROJECT_SCHEMA_SQL); _ensure_v11_schema(conn)
         conn.execute(f"PRAGMA user_version = {_PROJECT_DB_USER_VERSION};"); conn.execute("PRAGMA foreign_keys = ON;"); conn.commit()
         _mark_db_initialized(db_path); return conn
@@ -186,8 +187,11 @@ class ProjectDbCoreAdapter:
     @classmethod
     def connect_ro(cls, workspace: str | Path) -> sqlite3.Connection:
         db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        fresh = db_path.is_file() and not _sql_is_newer(db_path, sql_path) and not is_db_divergent_from_sql(db_path, sql_path, _PROJECT_DB_USER_VERSION)
-        return _open_file_ro(db_path) if fresh else _open_memory_ro(sql_path if sql_path.is_file() else None)
+        if db_path.is_file() and not _sql_is_newer(db_path, sql_path):
+            if not is_db_divergent_from_sql(db_path, sql_path, _PROJECT_DB_USER_VERSION): return _open_file_ro(db_path)
+        else:
+            assert_no_schema_downgrade(db_path, sql_path, _PROJECT_DB_USER_VERSION)
+        return _open_memory_ro(sql_path if sql_path.is_file() else None)
     @classmethod
     def execute_readonly_query(cls, workspace: str | Path, sql: str, params: list[Any] | tuple[Any, ...] = (), limit: int = 200) -> dict[str, Any]:
         is_valid, result_or_err = validate_readonly_sql(sql)
@@ -200,22 +204,21 @@ class ProjectDbCoreAdapter:
             with closing(cls.connect_ro(workspace)) as conn:
                 cursor = conn.execute(result_or_err, tuple(params))
                 columns, fetched = [desc[0] for desc in (cursor.description or ())], cursor.fetchmany(bounded_limit + 1)
-        except sqlite3.Error as exc:
-            raise ValueError(f"Erro SQL: {exc}") from exc
+        except sqlite3.Error as exc: raise ValueError(f"Erro SQL: {exc}") from exc
         rows = [dict(zip(columns, tuple(row))) for row in fetched[:bounded_limit]]
         return {"ok": True, "columns": columns, "rows": rows, "row_count": len(rows), "truncated": len(fetched) > bounded_limit}
     @classmethod
     def export_deterministic_sql(cls, workspace: str | Path, *, conn: sqlite3.Connection | None = None) -> Path:
-        db_path, sql_path = (cls.project_db_path(workspace) if conn is not None else cls.ensure_db(workspace)), cls.project_sql_path(workspace)
-        _mark_db_initialized(db_path)
+        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
+        if conn is None: db_path = cls.ensure_db(workspace)
         with _project_store_lock(sql_path.parent):
-            lines = [f"-- agent-engineering-suite project store (schema_version={PROJECT_SCHEMA_VERSION})", "BEGIN TRANSACTION;"]
+            lines = [f"-- agent-engineering-suite project store (schema_version={PROJECT_SCHEMA_VERSION}, user_version={_PROJECT_DB_USER_VERSION})", "BEGIN TRANSACTION;"]
             active = conn if conn is not None else _open_file_ro(db_path)
             started_tx = False
             try:
-                if not active.in_transaction:
-                    active.execute("BEGIN DEFERRED;")
-                    started_tx = True
+                assert_no_schema_downgrade(db_path, sql_path, _PROJECT_DB_USER_VERSION, conn=active)
+                _mark_db_initialized(db_path)
+                if not active.in_transaction: active.execute("BEGIN DEFERRED;"); started_tx = True
                 for table, columns, order_by_sql in DUMP_TABLE_ORDER:
                     cols_sql = ", ".join(columns)
                     for row in active.execute(f"SELECT {cols_sql} FROM {table} ORDER BY {order_by_sql};"):
@@ -229,8 +232,7 @@ class ProjectDbCoreAdapter:
                 same = (cached[2] == payload) if (cached and cached[0] == st_sql.st_size and cached[1] == st_sql.st_mtime_ns) else (sql_path.read_text(encoding="utf-8") == payload)
                 if same:
                     if st_sql.st_mtime > (db_mtime := db_path.stat().st_mtime):
-                        os.utime(sql_path, (db_mtime, db_mtime))
-                        st_sql = sql_path.stat()
+                        os.utime(sql_path, (db_mtime, db_mtime)); st_sql = sql_path.stat()
                     _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
                     return sql_path
             _write_sql_payload(sql_path, payload)
@@ -239,8 +241,7 @@ class ProjectDbCoreAdapter:
             _remember_sql_export(sql_key, (st_new.st_size, st_new.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
             return sql_path
     @classmethod
-    def mark_initialized(cls, workspace: str | Path) -> None:
-        _mark_db_initialized(cls.project_db_path(workspace))
+    def mark_initialized(cls, workspace: str | Path) -> None: _mark_db_initialized(cls.project_db_path(workspace))
     @classmethod
     def check_integrity(cls, workspace: str | Path) -> dict[str, Any]:
         with closing(cls.connect_ro(workspace)) as conn:

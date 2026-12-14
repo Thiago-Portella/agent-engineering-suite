@@ -9,7 +9,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
-from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable
 from suite.policies.verify_command_policy import validate_verify_cmd_tokens
 
@@ -49,7 +49,7 @@ def resolve_project_verify_command(ws_root: Path) -> tuple[list[str] | None, str
             row = conn.execute("SELECT value FROM project_meta WHERE key = 'verify_cmd';").fetchone()
             if row is not None and row[0] is not None:
                 raw_cmd = str(row[0]).strip()
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, SchemaDowngradeError) as exc:
         return None, f"Falha ao ler project_meta.verify_cmd: {exc}"
 
     if not raw_cmd:

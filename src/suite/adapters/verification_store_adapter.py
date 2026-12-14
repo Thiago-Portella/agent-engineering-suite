@@ -1,11 +1,7 @@
 # Role: adapter
 """Adaptador SQLite WAL transacional (BEGIN IMMEDIATE) sem conexão aninhada e com unicidade de conversa revisora."""
 
-import hashlib
-import json
-import os
-import sqlite3
-import time
+import hashlib, json, os, sqlite3, time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -13,7 +9,8 @@ from typing import Any
 
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.policies.agent_gate_policy import compute_files_snapshot_digest, normalize_agent_role, validate_review_verdict_submission
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file
+from suite.policies.change_impact_policy import is_dirty_tracked_file, relativize_to_workspace
+from suite.policies.code_hygiene_policy import is_production_code_file
 
 
 def _sha256_file(path: Path) -> str:
@@ -181,7 +178,7 @@ class VerificationStoreAdapter:
                     conn.execute("DELETE FROM review_verdicts WHERE root_session_id = ?", (root_id,))
             if norm_path not in touched:
                 touched.append(norm_path)
-            if is_new_file and is_production_code_file(norm_path) and norm_path not in new_prod:
+            if is_new_file and is_production_code_file(relativize_to_workspace(norm_path, repo_root or None)) and norm_path not in new_prod:
                 new_prod.append(norm_path)
             conn.execute(
                 "INSERT INTO verification_trees (root_session_id, repo_root, dirty_code, new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, last_edit_ts, last_verified_ts, last_verified_cmd, last_verified_digest, async_wait_ts) "
@@ -209,14 +206,15 @@ class VerificationStoreAdapter:
                 (root_id, time.time(), command[:300], files_digest, int(mutants_survived)),
             )
 
-    def compute_candidate_entries_and_digest(self, candidate_paths: list[str]) -> tuple[list[tuple[str, str]], str]:
+    def compute_candidate_entries_and_digest(self, candidate_paths: list[str], workspace: str | Path | None = None) -> tuple[list[tuple[str, str]], str]:
         """Calcula [(caminho_abs_norm, sha256)] e o digest consolidado SHA-256."""
+        ws_str = str(Path(workspace).resolve(strict=False)) if (workspace is not None and str(workspace).strip()) else None
         entries: list[tuple[str, str]] = []
         seen: set[str] = set()
         for raw in candidate_paths:
             p = Path(raw).resolve(strict=False)
             key = str(p)
-            if key not in seen and p.suffix.lower() in CODE_EXTENSIONS and p.is_file():
+            if key not in seen and is_dirty_tracked_file(relativize_to_workspace(key, ws_str)) and p.is_file():
                 seen.add(key); entries.append((key, _sha256_file(p)))
         return entries, compute_files_snapshot_digest(entries)
 
