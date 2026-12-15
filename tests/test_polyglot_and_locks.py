@@ -13,11 +13,11 @@ def test_polyglot_locks_and_sneaky_except_guard(tmp_path: Path) -> None:
     assert tree_sitter_adapter is not None
     assert verification_state_adapter is not None
 
-    # Omissão de Role: (ou na linha 7 > 5), > 250 linhas, changelog e _ = str(exc)
+    # Omissão de Role: (ou na linha 7 > 5), > 350 linhas, changelog e _ = str(exc)
     late_role = "\n\n\n\n\n# Role: policy\ndef f() -> int:\n    return 1\n"
     assert dispatch_hook_event("pre-tool", {"conversationId": "c4", "toolCall": {"name": "write_file", "args": {"Path": "src/a.py", "Content": late_role}}})["decision"] == "deny"
 
-    too_long = "# Role: policy\n" + "\n".join(f"X_{i} = {i}" for i in range(255))
+    too_long = "# Role: policy\n" + "\n".join(f"X_{i} = {i}" for i in range(355))
     assert dispatch_hook_event("pre-tool", {"conversationId": "c4", "toolCall": {"name": "write_file", "args": {"Path": "src/long_mod.py", "Content": too_long, "Overwrite": True}}})["decision"] == "deny"
 
     changelog_py = "# Role: policy\n# mudou no PR anterior\ndef f() -> int:\n    return 1\n"

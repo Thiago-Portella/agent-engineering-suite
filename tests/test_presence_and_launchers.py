@@ -144,7 +144,7 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
     (ws / "src").mkdir(parents=True, exist_ok=True)
     (ws / "tests").mkdir(parents=True, exist_ok=True)
     (ws / "src" / "order_policy.py").write_text("# Role: policy\ndef a() -> int:\n    return 2\n", encoding="utf-8")
-    (ws / "tests" / "test_order_policy.py").write_text("import pytest\ndef test_order_policy() -> None:\n    assert 2 == 2\n", encoding="utf-8")
+    (ws / "tests" / "test_order_policy.py").write_text("from src.order_policy import a\ndef test_order_policy() -> None:\n    assert a() == 2\n", encoding="utf-8")
     dispatch_hook_event(
         "post-tool",
         {"conversationId": "chat-A", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest"}}},

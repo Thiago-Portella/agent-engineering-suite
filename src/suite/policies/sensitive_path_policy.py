@@ -9,7 +9,7 @@ from typing import Any
 
 from suite.policies.change_impact_policy import is_critical_runtime_config
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
-from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.policies.path_identity_policy import extract_stem_and_suffix, is_test_module_path
 
 DEFAULT_SENSITIVE_PATHS: tuple[str, ...] = (
     "hook",
@@ -46,19 +46,8 @@ NON_PROD_DIR_PARTS: frozenset[str] = frozenset(
     }
 )
 
-_TEST_FILE_SUFFIXES: tuple[str, ...] = ("_test", ".test", ".spec", "tests")
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _TOKEN_SPLIT_RE = re.compile(r"[_.-]+")
-
-
-def _is_test_file_stem(stem_lower: str) -> bool:
-    return any(
-        (
-            stem_lower == "conftest",
-            stem_lower.startswith("test_"),
-            stem_lower.endswith(_TEST_FILE_SUFFIXES),
-        )
-    )
 
 
 def _is_eligible_sensitive_code_file(file_path: str) -> bool:
@@ -69,7 +58,9 @@ def _is_eligible_sensitive_code_file(file_path: str) -> bool:
     dir_parts = {p.lower() for p in parts[:-1]}
     if dir_parts & NON_PROD_DIR_PARTS:
         return False
-    return not _is_test_file_stem(stem.lower())
+    if stem.lower() == "conftest":
+        return False
+    return not is_test_module_path(file_path, include_conftest=True)
 
 
 def _extract_path_tokens(segment: str) -> tuple[str, ...]:

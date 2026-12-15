@@ -50,7 +50,7 @@ def _exec_workflow_script(script_path: Path, runtime_globals: dict[str, Any]) ->
     assert script_path.is_file(), f"Workflow ausente: {script_path}"
     src = script_path.read_text(encoding="utf-8")
     lines = src.splitlines()
-    assert len(lines) <= 250, f"{script_path.name} excedeu 250 linhas ({len(lines)})"
+    assert len(lines) <= 350, f"{script_path.name} excedeu 350 linhas ({len(lines)})"
     assert any("# Role: controller" in ln for ln in lines[:5]), f"{script_path.name} sem '# Role: controller'"
     code = compile(src, str(script_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
     ns: dict[str, Any] = {"__name__": "__workflow__", "__file__": str(script_path), **runtime_globals}

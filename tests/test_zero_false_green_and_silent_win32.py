@@ -102,7 +102,7 @@ def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(t
     (ws / "src").mkdir(parents=True, exist_ok=True); (ws / "tests").mkdir(parents=True, exist_ok=True)
     f1, f2 = ws / "src" / "a_policy.py", ws / "src" / "b_policy.py"
     c1, c2 = "# Role: policy\ndef a() -> int:\n    return 1\n", "# Role: policy\ndef b() -> int:\n    return 2\n"
-    (ws / "tests" / "test_ab_policy.py").write_text("import pytest\ndef test_ab() -> None:\n    # a_policy b_policy\n    assert 1 + 2 == 3\n", encoding="utf-8")
+    (ws / "tests" / "test_ab_policy.py").write_text("from src.a_policy import a\nfrom src.b_policy import b\ndef test_ab() -> None:\n    assert a() + b() == 3\n", encoding="utf-8")
 
     dispatch_hook_event("session-start", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "lastUserInput": "Feature AB"})
     dispatch_hook_event("pre-tool", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "coder"}}})

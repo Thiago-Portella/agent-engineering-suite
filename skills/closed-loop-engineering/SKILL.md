@@ -14,7 +14,7 @@ Regula especificações estruturadas verificáveis em `.agents/project.db` + `.a
 - **Fonte Única de Verdade (14 Tabelas Canônicas):** Visão (`vision_items`), specs (`specs`), vínculos de visão (`spec_vision_links`), critérios (`acceptance_criteria`), decisões congeladas (`decisions`), catálogo de módulos (`modules`), lacunas (`reachability_gaps`), tarefas DAG (`tasks` / `task_dependencies`), notas (`knowledge_notes`, com re-injeção ativa `[PROJECT-NOTES]` no `SessionStart`), revisões, verificações linha a linha (`review_verifications`) e telemetria determinística de bloqueios dos gates (`gate_telemetry`, exposta no `workspace_doctor`) vivem em `.agents/project.db` (WAL no `.gitignore`) com dump determinístico `.agents/project.sql` versionado no Git. `README.md` é o único Markdown público (aposentando `specs/`, `docs/ARCHITECTURE.md`, `.agents/context/*.md` e `.tmp/tasks/`).
 1. **Condições e Motivos:** Declare o que precisa ser verdadeiro no domínio e *por que* antes de propor classes ou tabelas.
 2. **Alternativas `Rejected`:** Registre descartes em `rejected_alternatives` via `project_upsert_spec`.
-3. **Plano Explícito & Spec Coesa:** Exponha etapas verificáveis em **Spec coesa (`<= 8` critérios**, `domain_scope` único e `vision_item_ids` vinculados em `spec_vision_links`, salvo decisão humana), módulos com papéis estritos (`entity | value | policy | port | adapter | service | controller`), zero `utils`/`helpers` e teto `<= 250` linhas por módulo novo.
+3. **Plano Explícito & Spec Coesa:** Exponha etapas verificáveis em **Spec coesa (`<= 8` critérios**, `domain_scope` único e `vision_item_ids` vinculados em `spec_vision_links`, salvo decisão humana), módulos com papéis estritos (`entity | value | policy | port | adapter | service | controller`), zero `utils`/`helpers` e teto **350L prod / 500L testes** (`<= 350` linhas produção, `<= 500` linhas testes).
 4. **Exemplo Concreto de Uso:** Reimprima o snippet exato sempre que uma decisão alterar assinatura pública, API ou CLI até aprovação humana.
 5. **Trava `**Decided**` & Escalonamento Fora de Silo:** Escolhas aprovadas são gravadas via `project_record_decision(..., status="decided")` e são imutáveis sem `approved_by_human=true`. Nunca reabra nem contorne uma decisão `**Decided**` dentro de uma subtarefa em silo; pare, apresente evidência ao humano e só persista alteração com `approved_by_human=true`.
 
@@ -27,7 +27,7 @@ Regula especificações estruturadas verificáveis em `.agents/project.db` + `.a
 ## 3. Instrumento de Voo Único (`tools/dev.py doctor` e `check`)
 1. **`doctor`:** Valida versão do runtime, dependências, ausência de artefatos indevidos e integridade SQLite (`PRAGMA integrity_check == [('ok',)]` e `PRAGMA foreign_key_check == []`).
 2. **`build --if-stale` (quando aplicável):** Compara `mtime` real das fontes contra artefatos empacotados (nunca apenas `exists()`).
-3. **`check`:** Executa `doctor`, valida `Role:`, limite de 250 linhas, ausência de `utils`/`helpers`, higiene de comentários, sincronia de módulos e links Markdown de `README.md`, `test_manual_sync`, **Orçamento de Velocidade de Testes** (AST anti-`venv`/`sleep` + `--durations=5`) e 100% da suíte sem filtros.
+3. **`check`:** Executa `doctor`, valida `Role:`, limite **350L prod / 500L testes**, ausência de `utils`/`helpers`, higiene de comentários, **AST Anti-Mock / Anti-Shallow-Assert** (bloqueando tautologias, funções 100% rasas, over-mocking `>= 4` mocks e self-canceling SUT mocking), **cobertura AST real de imports**, sincronia de módulos e links Markdown de `README.md`, `test_manual_sync`, **Orçamento de Velocidade de Testes** (AST anti-`venv`/`sleep` + `--durations=5`) e 100% da suíte sem filtros.
 
 ## 4. As 4 Perguntas Anti-Procrastinação (Ferramentas Internas)
 Antes de interromper o produto para construir uma ferramenta própria, responda por escrito:
@@ -38,7 +38,7 @@ Antes de interromper o produto para construir uma ferramenta própria, responda 
 
 ## 5. Lotes de Confiança (`2 → 1 → 1 → 3 → 4 → 9`), Propriedades e Mutação AST
 - Inicie domínios novos em `Lote = 2`; em falha na revisão, caia para `1 → 1` após reformar o gate; expanda (`3 → 4 → 9`) mantendo revisão `spec-reviewer` + `security-reviewer` ao fim de cada onda.
-- Políticas puras críticas exigem testes de propriedades (`hypothesis`/`@given`), contratos (`@icontract`) e sobrevivência zero de mutantes via `run_mutation_check` (`suite-cli mutation-check`).
+- Políticas puras críticas exigem testes de propriedades (`hypothesis`/`@given`) e contratos (`@icontract`); em `verify`/`run_mutation_check` (`suite-cli mutation-check`), os **6 papéis concretos** (`policy`/`value`/`entity`/`service`/`adapter`/`controller`) passam por **mutação AST diff-scoped** (`mutants_survived == 0`) e **`diff-coverage >= 80%`** sobre linhas executáveis alteradas.
 
 ## 6. Engenharia Defensiva (Ground Truth & Anti-Viés de Teste Verde)
 - **Ground Truth Fail-Closed:** Proibido chutar constantes externas, protocolos, offsets ou formatos sem evidência comprovada (código, doc oficial ou captura real); na ausência de **Ground Truth**, falhe fechado e abra lacuna em `reachability_gaps`.

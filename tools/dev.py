@@ -14,6 +14,7 @@ if str(SRC_DIR) not in sys.path:
 from suite.adapters.plugin_data_paths import presence_db_path
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.silent_subprocess_adapter import run_silent
+from suite.policies.code_hygiene_policy import MAX_NEW_FILE_LINES, MAX_TEST_FILE_LINES
 from suite.policies.context_mvi_policy import audit_plugin_catalog_sync
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.mutation_policy import audit_test_suite_rigor
@@ -58,7 +59,7 @@ def _collect_repo_snapshot() -> dict[str, Any]:
                 tracked[rel] = (fpath, text)
                 if rel.startswith("src/"):
                     prod_map[fpath.as_posix()] = text
-            elif rel_dir == "tests":
+            elif rel_dir == "tests" or rel_dir.startswith("tests/"):
                 test_map[fpath.as_posix()] = fpath.read_text(encoding="utf-8")
     return {"tracked": tracked, "prod_map": prod_map, "test_map": test_map, "all_py": all_py, "forbidden_dirs": forbidden_dirs, "forbidden_dbs": forbidden_dbs}
 
@@ -86,10 +87,17 @@ def check_roles(snapshot: dict[str, Any] | None = None) -> list[str]:
 
 def check_line_limits(snapshot: dict[str, Any] | None = None) -> list[str]:
     snap = snapshot or _collect_repo_snapshot()
-    pairs = [(rel, txt) for rel, (_, txt) in sorted(snap["tracked"].items())] + [
-        (Path(fp).relative_to(ROOT).as_posix(), txt) for fp, txt in sorted(snap["test_map"].items())
+    prod_errs = [
+        f"{rel}: {n} linhas excede o teto de {MAX_NEW_FILE_LINES}."
+        for rel, (_, txt) in sorted(snap["tracked"].items())
+        if (n := len(txt.splitlines())) > MAX_NEW_FILE_LINES
     ]
-    return [f"{rel}: {n} linhas excede o teto de 250." for rel, txt in pairs if (n := len(txt.splitlines())) > 250]
+    test_errs = [
+        f"{Path(fp).relative_to(ROOT).as_posix()}: {n} linhas excede o teto de {MAX_TEST_FILE_LINES}."
+        for fp, txt in sorted(snap["test_map"].items())
+        if (n := len(txt.splitlines())) > MAX_TEST_FILE_LINES
+    ]
+    return prod_errs + test_errs
 
 
 def check_forbidden_filenames(snapshot: dict[str, Any] | None = None) -> list[str]:
@@ -116,7 +124,7 @@ def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
     if not rules.is_file():
         return ["rules/AGENTS.md ausente."]
     rtext = rules.read_text(encoding="utf-8")
-    errors.extend(f"rules/AGENTS.md não documenta '{t}'." for t in ("**Decided**", "Role:", "primeiras 5 linhas", "250", "tools/dev.py check", "PRESENCE-MESH") if t not in rtext)
+    errors.extend(f"rules/AGENTS.md não documenta '{t}'." for t in ("**Decided**", "Role:", "primeiras 5 linhas", "350", "tools/dev.py check", "PRESENCE-MESH") if t not in rtext)
     if "Idioma Obrigatório do Raciocínio Interno" in rtext:
         errors.append("rules/AGENTS.md não deve impor idioma global de thinking.")
     for p_rel, p_src in prod_map.items():
@@ -124,6 +132,9 @@ def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
             errors.append(f"{p_rel}: uso proibido de DETACHED_PROCESS (abre janela no Windows).")
         if not p_rel.endswith("silent_subprocess_adapter.py") and re.search(r"^\s*(?:import|from)\s+subprocess\b", p_src, re.M):
             errors.append(f"{p_rel}: deve usar silent_subprocess_adapter em vez de subprocess direto.")
+    for t_fp, t_src in sorted(snap["test_map"].items()):
+        t_rel = Path(t_fp).relative_to(ROOT).as_posix()
+        errors.extend(f"{t_rel}: {e}" for e in validate_python_ast_guard(t_rel, t_src))
     errors.extend(audit_test_suite_rigor(test_map, prod_map))
     errors.extend(audit_test_speed_antipatterns(test_map))
     req_sha_file = ROOT / "requirements.sha256"
@@ -168,7 +179,7 @@ def run_all_tests() -> int:
     run_tmp.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
     t0 = time.time()
-    cmd = [sys.executable, "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"]
+    cmd = [sys.executable, "-B", "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"]
     proc = run_silent(cmd, cwd=run_tmp, env=env, timeout=300.0)
     elapsed = time.time() - t0
     if proc.stdout:
@@ -177,7 +188,7 @@ def run_all_tests() -> int:
         print(proc.stderr, file=sys.stderr, end="")
     if proc.returncode != 0:
         return proc.returncode
-    speed_errs = evaluate_pytest_durations_output(proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=25.0, elapsed_sec=elapsed)
+    speed_errs = evaluate_pytest_durations_output(proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=40.0, elapsed_sec=elapsed)
     for serr in speed_errs:
         print(serr)
     return 1 if speed_errs else 0

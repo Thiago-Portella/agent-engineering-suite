@@ -44,7 +44,10 @@ def audit_test_speed_antipatterns(test_files_content: dict[str, str]) -> list[st
         fname = path.replace("\\", "/").rsplit("/", 1)[-1]
         try:
             tree = ast.parse(content)
-        except SyntaxError:
+        except SyntaxError as exc:
+            violations.append(
+                f"{fname}:{exc.lineno or 1}: erro de sintaxe impede auditoria de velocidade ({exc.msg})."
+            )
             continue
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):

@@ -1,13 +1,13 @@
 # Role: policy
 """
 Política pura universal Gate U7: cabeçalho Role: nas primeiras 5 linhas,
-proibição de utils/helpers, teto de 250 linhas, higiene de comentários e AST Guards.
+proibição de utils/helpers, teto de 350 linhas (produção) / 500 linhas (testes), higiene de comentários e AST Guards.
 """
 
 import re
 from typing import Any
 
-from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.policies.path_identity_policy import extract_stem_and_suffix, is_test_module_path
 from suite.policies.polyglot_ast_guard import validate_polyglot_guard
 from suite.policies.python_ast_guard import validate_python_ast_guard
 
@@ -26,7 +26,19 @@ CHANGELOG_COMMENT_PATTERN = re.compile(
     r")\b",
     re.IGNORECASE,
 )
-MAX_NEW_FILE_LINES = 250
+MAX_NEW_FILE_LINES = 350
+MAX_TEST_FILE_LINES = 500
+_IGNORED_TEST_TREE_PARTS = frozenset({"node_modules", ".git", "__pycache__"})
+
+
+def is_test_code_file(file_path: str) -> bool:
+    """Retorna True se o caminho representa código de teste sujeito ao teto de 500 linhas."""
+    _, suffix, parts = extract_stem_and_suffix(file_path)
+    if not parts or suffix not in CODE_EXTENSIONS:
+        return False
+    if {p.lower() for p in parts} & _IGNORED_TEST_TREE_PARTS:
+        return False
+    return is_test_module_path(file_path, include_conftest=False)
 
 
 def is_production_code_file(file_path: str) -> bool:
@@ -34,13 +46,11 @@ def is_production_code_file(file_path: str) -> bool:
     stem, suffix, parts = extract_stem_and_suffix(file_path)
     if not parts or suffix not in CODE_EXTENSIONS:
         return False
-    lower_parts = {p.lower() for p in parts}
-    if lower_parts & EXEMPT_PATH_PARTS:
+    if {p.lower() for p in parts} & EXEMPT_PATH_PARTS:
         return False
-    stem_l = stem.lower()
-    if stem_l.startswith("test_") or stem_l.endswith("_test") or stem_l.endswith(".test") or stem_l.endswith(".spec"):
+    if stem.lower() in {"__init__", "conftest", "setup", "mod", "lib", "index"}:
         return False
-    return stem_l not in {"__init__", "conftest", "setup", "mod", "lib", "index"}
+    return not is_test_module_path(file_path, include_conftest=True)
 
 
 def simulate_proposed_edit(existing_text: str, tool_input: dict[str, Any]) -> str:
@@ -85,11 +95,23 @@ def validate_code_hygiene(
         )
     )
 
-    if not is_production_code_file(file_path):
-        return violations
-
     stem, _, parts = extract_stem_and_suffix(file_path)
     file_name = parts[-1] if parts else file_path
+    lines = content.splitlines()
+
+    if not is_production_code_file(file_path):
+        if is_test_code_file(file_path):
+            if is_new_file and len(lines) > MAX_TEST_FILE_LINES:
+                violations.append(
+                    f"Arquivo de teste novo '{file_name}' possui {len(lines)} linhas, excedendo o teto de {MAX_TEST_FILE_LINES}."
+                )
+            elif not is_new_file and existing_content:
+                old_line_count = len(existing_content.splitlines())
+                if len(lines) > MAX_TEST_FILE_LINES and len(lines) > old_line_count:
+                    violations.append(
+                        f"Arquivo de teste '{file_name}' excedeu o limite de {MAX_TEST_FILE_LINES} linhas ({old_line_count} -> {len(lines)})."
+                    )
+        return violations
 
     if stem.lower() in FORBIDDEN_MODULE_STEMS:
         violations.append(
@@ -97,7 +119,6 @@ def validate_code_hygiene(
             "(utils, helpers, common, shared, misc) são proibidas."
         )
 
-    lines = content.splitlines()
     if is_new_file and len(lines) > MAX_NEW_FILE_LINES:
         violations.append(
             f"Arquivo novo '{file_name}' possui {len(lines)} linhas, excedendo o teto de {MAX_NEW_FILE_LINES}."

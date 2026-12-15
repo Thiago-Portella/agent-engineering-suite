@@ -131,14 +131,14 @@ def test_shell_created_file_over_250_lines_is_caught_in_post_tool_and_stop_gate(
     dispatch_hook_event("pre-tool", {"conversationId": "sh-1", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "python gen.py"}}})
 
     huge_file = ws / "src" / "huge_policy.py"
-    huge_file.write_text("# Role: policy\n" + "\n".join(f"V_{i} = {i}" for i in range(260)) + "\n", encoding="utf-8")
+    huge_file.write_text("# Role: policy\n" + "\n".join(f"V_{i} = {i}" for i in range(360)) + "\n", encoding="utf-8")
 
     post_res = dispatch_hook_event("post-tool", {"conversationId": "sh-1", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": "python gen.py"}}})
     assert "violations" in json.dumps(post_res).lower() or post_res == {}
 
     stop_res = dispatch_hook_event("stop", {"conversationId": "sh-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
     assert stop_res["decision"] == "continue"
-    assert "250" in stop_res["reason"]
+    assert "350" in stop_res["reason"]
 
 
 def test_retire_legacy_blocks_symlink_or_junction_parent_and_cli_query_error_is_structured(

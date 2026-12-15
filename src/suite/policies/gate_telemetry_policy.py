@@ -26,7 +26,7 @@ _STAGE_RULES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
         (("orchestrator", "mcp", "servidor externo"), "orchestrator_mcp_guard"),
         (("readonly", "read-only", "somente-leitura", "sandbox"), "readonly_sandbox"),
         (("red_green", "red-green", "tdd", "failing test"), "red_green_lock"),
-        (("role:", "250", "genérico", "generico", "utils", "helpers", "ast", "u7", "except", "noqa", "type: ignore", "skip", "xfail"), "code_hygiene_u7_ast"),
+        (("role:", "250", "350", "500", "tautológ", "rasa", "mock", "genérico", "generico", "utils", "helpers", "ast", "u7", "except", "noqa", "type: ignore", "skip", "xfail"), "code_hygiene_u7_ast"),
     ),
     "Stop": (
         (("presence-mesh", "presence", "handshake", "pendente — obrigatório contatar"), "presence_mesh"),
@@ -41,6 +41,7 @@ _STAGE_RULES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
         (("zero-test", "zero test", "0 test", "nenhum teste"), "zero_test_pass"),
         (("mutante", "mutant", "mutation"), "mutants_survived"),
         (("novo módulo", "novo modulo", "untested", "sem teste"), "untested_new_module"),
+        (("diff-coverage", "diff_coverage", "cobertura"), "diff_coverage_low"),
     ),
     "review_verdict": (
         (("spoof", "actual_role", "claimed_role", "identidade", "session"), "anti_spoofing"),

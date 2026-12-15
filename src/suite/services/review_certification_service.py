@@ -91,7 +91,7 @@ def _record_certification_block(workspace: str, gate_stage: str, reason: str, ou
 
 
 def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
-    """Executa suíte completa na raiz, checa cobertura de novos módulos, mutação em policy/value e grava recibo."""
+    """Executa suíte completa na raiz, checa imports AST, mutação AST diff-scoped, diff-coverage e grava recibo."""
     vstore = VerificationStoreAdapter()
     root_id, _ = vstore.resolve_tree_identity(conv_id)
     tstate = vstore.get_tree_state(root_id)
@@ -216,7 +216,11 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
 
 
 def run_incremental_mutation_check(
-    target_file: str, test_command: str, max_mutants: int = 12, timeout_sec: int = 20, fast: bool = False
+    target_file: str,
+    test_command: str,
+    max_mutants: int = 12,
+    timeout_sec: int = 20,
+    fast: bool = False,
 ) -> dict[str, Any]:
     """Delega ao adaptador a execução segura de mutação AST na raiz do repositório."""
     return execute_mutation_trial(

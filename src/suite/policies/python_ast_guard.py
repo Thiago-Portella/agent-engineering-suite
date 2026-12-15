@@ -10,7 +10,8 @@ import io
 import re
 import tokenize
 
-from suite.policies.path_identity_policy import extract_stem_and_suffix
+from suite.policies.path_identity_policy import extract_stem_and_suffix, is_test_module_path
+from suite.policies.test_rigor_policy import audit_python_test_rigor
 
 FORBIDDEN_IO_IMPORTS_IN_PURE_ROLES = frozenset(
     {
@@ -40,10 +41,8 @@ JUSTIFICATION_RE = re.compile(r"(?:--|—|(?<!\S)-\s+|\bporque\b|\breason\s*:)",
 JUDGE_REQUIRED_TOKENS = ("check_roles", "check_line_limits", "check_forbidden_filenames", "run_all_tests")
 
 
-def _is_test_path(stem: str, parts: list[str]) -> bool:
-    lower_parts = {p.lower() for p in parts}
-    stem_l = stem.lower()
-    return "tests" in lower_parts or "test" in lower_parts or stem_l.startswith("test_") or stem_l.endswith("_test")
+def _is_test_path(file_path: str) -> bool:
+    return is_test_module_path(file_path, include_conftest=True)
 
 
 def _is_judge_path(parts: list[str]) -> bool:
@@ -61,24 +60,21 @@ def _extract_declared_role(content: str) -> str | None:
     return None
 
 
-def _count_test_assertions(tree: ast.AST) -> tuple[dict[str, int], list[str]]:
+def _count_test_assertions(tree: ast.AST) -> dict[str, int]:
     counts: dict[str, int] = {}
-    tautologies: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             count = 0
             for child in ast.walk(node):
                 if isinstance(child, ast.Assert):
                     count += 1
-                    if isinstance(child.test, ast.Constant) and child.test.value is True:
-                        tautologies.append(f"Linha {child.lineno}: assert True tautológico em '{node.name}'.")
                 elif isinstance(child, ast.Call):
                     func = child.func
                     attr = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
                     if attr.startswith("assert") or attr in {"raises", "warns"}:
                         count += 1
             counts[node.name] = count
-    return counts, tautologies
+    return counts
 
 
 def _check_test_file_ast(tree: ast.AST, existing_content: str) -> list[str]:
@@ -93,8 +89,8 @@ def _check_test_file_ast(tree: ast.AST, existing_content: str) -> list[str]:
             if "mark." in full or "unittest." in full:
                 violations.append(f"Linha {node.lineno}: marcador proibido '{full}'.")
 
-    counts, tautologies = _count_test_assertions(tree)
-    violations.extend(tautologies)
+    violations.extend(audit_python_test_rigor(tree))
+    counts = _count_test_assertions(tree)
     for fn_name, total in counts.items():
         if total == 0:
             violations.append(f"Função de teste '{fn_name}' não possui nenhuma asserção real.")
@@ -105,7 +101,7 @@ def _check_test_file_ast(tree: ast.AST, existing_content: str) -> list[str]:
         except SyntaxError:
             old_tree = None
         if old_tree is not None:
-            old_counts, _ = _count_test_assertions(old_tree)
+            old_counts = _count_test_assertions(old_tree)
             for fn_name, old_total in old_counts.items():
                 if fn_name not in counts:
                     violations.append(f"Red-Green Lock: proibido remover teste existente '{fn_name}'.")
@@ -202,7 +198,7 @@ def _check_production_ast(tree: ast.AST, content: str) -> list[str]:
 
 def validate_python_ast_guard(file_path: str, content: str, existing_content: str = "") -> list[str]:
     """Executa todas as verificações AST aplicáveis a arquivos .py."""
-    stem, suffix, parts = extract_stem_and_suffix(file_path)
+    _, suffix, parts = extract_stem_and_suffix(file_path)
     if suffix != ".py":
         return []
     try:
@@ -215,7 +211,7 @@ def validate_python_ast_guard(file_path: str, content: str, existing_content: st
         for token in JUDGE_REQUIRED_TOKENS:
             if token in existing_content and token not in content:
                 violations.append(f"Judge Lock: proibido remover etapa '{token}' de tools/dev.py.")
-    if _is_test_path(stem, parts):
+    if _is_test_path(file_path):
         violations.extend(_check_test_file_ast(tree, existing_content))
     else:
         violations.extend(_check_production_ast(tree, content))

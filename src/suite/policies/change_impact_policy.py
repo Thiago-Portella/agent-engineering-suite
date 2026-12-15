@@ -7,7 +7,7 @@ import re
 from collections.abc import Collection, Mapping
 
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
-from suite.policies.path_identity_policy import extract_stem_and_suffix, normalize_posix_path
+from suite.policies.path_identity_policy import extract_stem_and_suffix, is_test_module_path, normalize_posix_path
 
 DIRTY_TRACKED_EXTENSIONS: frozenset[str] = CODE_EXTENSIONS | frozenset(
     {".json", ".yaml", ".yml", ".toml", ".sql", ".html", ".css", ".sh", ".ps1", ".cmd", ".bat"}
@@ -42,8 +42,6 @@ _DIRTY_IGNORED_DIRS: frozenset[str] = frozenset(
 _NON_RUNTIME_DIRS: frozenset[str] = frozenset(
     {".git", ".tmp", ".agents", "tests", "test", "__tests__", "node_modules", "scratch", "build", "dist", ".venv", "venv"}
 )
-_TEST_DIR_PARTS: frozenset[str] = frozenset({"tests", "test", "__tests__"})
-_TEST_STEM_SUFFIXES: tuple[str, ...] = ("_test", ".test", ".spec")
 
 _NUMSTAT_LINE_RE = re.compile(r"^(\d+)\t(\d+)\t(.+)$", re.ASCII)
 _SQL_SCHEMA_VERSION_RE = re.compile(r"\bschema_version\s*=\s*(\d+)\b")
@@ -82,15 +80,7 @@ def _extract_runtime_parts(file_path: str) -> tuple[str, str, set[str]]:
 
 
 def _is_test_file_path(file_path: str) -> bool:
-    stem, _, parts = extract_stem_and_suffix(file_path)
-    dir_parts = {p.lower() for p in parts[:-1]}
-    stem_l = stem.lower()
-    return (
-        bool(dir_parts & _TEST_DIR_PARTS)
-        or stem_l == "conftest"
-        or stem_l.startswith("test_")
-        or stem_l.endswith(_TEST_STEM_SUFFIXES)
-    )
+    return is_test_module_path(file_path, include_conftest=True)
 
 
 def is_dirty_tracked_file(file_path: str) -> bool:

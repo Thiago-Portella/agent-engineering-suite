@@ -11,10 +11,10 @@ description: >-
 Transforma logs `.jsonl`/monolitos em um Servidor MCP completo de observabilidade e controle em tempo real, ou projeta um Servidor MCP do zero.
 
 ## 1. Fase 0 — Radiografia Automática (`telemetry_scan`)
-Execute `telemetry_scan(project_dir="<caminho>")` (ou `suite-cli telemetry scan "<caminho>"`) antes da 1ª pergunta de `ask_question`, usando o perfil detectado, `.jsonl` legados e módulos `> 250` linhas para fundamentar cada opção `(Recommended)`.
+Execute `telemetry_scan(project_dir="<caminho>")` (ou `suite-cli telemetry scan "<caminho>"`) antes da 1ª pergunta de `ask_question`, usando o perfil detectado, `.jsonl` legados e módulos `> 350` linhas para fundamentar cada opção `(Recommended)`.
 
 ## 2. Árvore `/grill-me` em 6 Eixos (1 Pergunta por Vez via `ask_question`)
-1. **Escopo e Migração:** Importação de `.jsonl` com `telemetry_migrate_jsonl` + fatiamento de monolitos em módulos `<= 250` linhas com fachada fina.
+1. **Escopo e Migração:** Importação de `.jsonl` com `telemetry_migrate_jsonl` + fatiamento de monolitos em módulos `<= 350` linhas com fachada fina.
 2. **IPC Bidirecional Thread-Safe:** Transporte local (`127.0.0.1` Socket, WebSocket, UDP no tick ou Stdio) retornando delta correlacionado por `trace_id`.
 3. **SQLite WAL (5 Tabelas + 4 Índices):** `telemetry_sessions`, `telemetry_events`, `telemetry_perf_samples`, `telemetry_bug_snapshots`, `telemetry_mcp_commands` com `PRAGMA foreign_keys=ON` e proteção de sessões com marcadores de bug.
 4. **Diagnósticos (`diagnostics_policy.py`):** Seleção das regras puras conforme os 5 perfis abaixo.
@@ -32,6 +32,6 @@ Execute `telemetry_scan(project_dir="<caminho>")` (ou `suite-cli telemetry scan 
 | **5. `CLI_SERVICE`** | CLIs, bibliotecas, pipelines e workers batch | `NON_ZERO_EXIT`, `SUBPROCESS_TIMEOUT`, `IO_BOTTLENECK`, `SCHEMA_DRIFT` | Stdio / Socket Local com captura estruturada |
 
 ## 4. Execução Supervisionada por Duplo Gatilho (10 Minutos + Tarefa)
-1. Divida em 5 tarefas (`<= 250` linhas e `Role:`): (1) emissor fatiado, (2) repositório SQLite WAL, (3) `diagnostics_policy` + ponte IPC, (4) `mcp/telemetry_server/server.py` injetando `_ROOT_DIR` em `sys.path`, (5) `.agents/project.db` + `README.md` + `tools/dev.py check`.
+1. Divida em 5 tarefas (`<= 350` linhas e `Role:`): (1) emissor fatiado, (2) repositório SQLite WAL, (3) `diagnostics_policy` + ponte IPC, (4) `mcp/telemetry_server/server.py` injetando `_ROOT_DIR` em `sys.path`, (5) `.agents/project.db` + `README.md` + `tools/dev.py check`.
 2. Exija `send_message` ao concluir cada tarefa e agende `schedule(DurationSeconds=600, TimerCondition="<id_do_subagente>")`.
 3. Finalize com `spec-reviewer`, `telemetry_verify` e registro opcional via `telemetry_register_plugin`.

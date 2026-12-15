@@ -67,7 +67,7 @@ def test_scenario_5_multi_stack_stop_gate_recognizes_full_suites_and_rejects_sub
     (rust_ws / "Cargo.toml").write_text('[package]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
     rs_file = rust_ws / "src" / "pricing_policy.rs"
     content = "// Role: policy\npub fn add(a: i32, b: i32) -> i32 { a + b }\n"
-    (rust_ws / "tests" / "pricing_test.rs").write_text("// covers pricing_policy\n", encoding="utf-8")
+    (rust_ws / "tests" / "pricing_test.rs").write_text("use demo::pricing_policy::add;\n#[test]\nfn covers_add() { assert_eq!(add(1, 2), 3); }\n", encoding="utf-8")
 
     res_edit = dispatch_hook_event(
         "pre-tool",

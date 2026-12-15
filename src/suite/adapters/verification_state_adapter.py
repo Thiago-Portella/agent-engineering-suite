@@ -2,9 +2,12 @@
 """Adaptador de inspeção Git, mutação AST isolada e certificação completa sem shell=True."""
 
 import ast, os, re, shlex, time
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable
 
+from suite.adapters.diff_coverage_adapter import measure_python_diff_coverage
+from suite.adapters.git_diff_stats_adapter import measure_changed_line_numbers_by_file
 from suite.adapters.mutation_runner_adapter import ALLOWED_TEST_RUNNERS, parse_safe_test_argv, resolve_execution_cwd, run_isolated_mutation_trial
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.repo_root_adapter import detect_workspace_stack
@@ -13,45 +16,40 @@ from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
 from suite.adapters.static_analysis_adapter import run_repo_static_checks
 from suite.adapters.verify_command_adapter import _normalize_executable, guard_executable_not_in_workspace, resolve_project_verify_command, sanitize_env_path
 from suite.policies.change_impact_policy import is_dirty_tracked_file
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_test_code_file
 from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
+from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.policies.verify_command_policy import detect_zero_test_pass
 
 _DEFAULT_RUN_SILENT = run_silent
+_SKIP_TEST_WALK_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".hypothesis", ".tmp"})
 PURE_ROLE_RE = re.compile(r"^\s*#\s*Role:\s*(policy|value)\b", re.IGNORECASE)
+MUTABLE_ROLE_RE = re.compile(r"^\s*#\s*Role:\s*(policy|value|entity|service|adapter|controller)\b", re.IGNORECASE)
 _ARGV_STACK_MAP = {
     "python": "python", "python3": "python", "py": "python", "pytest": "python", "unittest": "python", "tox": "python", "nox": "python",
     "npm": "node", "npx": "node", "pnpm": "node", "yarn": "node", "bun": "node", "vitest": "node", "jest": "node", "mocha": "node", "node": "node",
     "cargo": "rust", "go": "go", "nvgt": "nvgt", "dotnet": "dotnet",
 }
 _PLAIN_RUNNER = (
-    "import importlib.util,sys;ws=sys.argv[1];sys.path[:0]=[ws,ws+'/src']\n"
-    "for p in sys.argv[2:]:\n"
+    "import importlib.util,sys;ws=sys.argv[1];sys.path[:0]=[ws,ws+'/src']\nfor p in sys.argv[2:]:\n"
     " sp=importlib.util.spec_from_file_location('t',p);m=importlib.util.module_from_spec(sp)\n"
-    " try: sp.loader.exec_module(m)\n"
-    " except ModuleNotFoundError:\n"
-    "  import site;site.main();m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
-    " for k,v in vars(m).items():\n"
-    "  if k.startswith('test_') and callable(v): v()"
+    " try: sp.loader.exec_module(m)\n except ModuleNotFoundError:\n  import site;site.main();m=importlib.util.module_from_spec(sp);sp.loader.exec_module(m)\n"
+    " for k,v in vars(m).items():\n  if k.startswith('test_') and callable(v): v()"
 )
 _resolve_execution_cwd = resolve_execution_cwd
 
-
 def _parse_safe_test_argv(test_command: str) -> list[str]:
     return parse_safe_test_argv(test_command, python_resolver=resolve_real_python_executable)
-
 
 def read_target_file_snapshot(file_path: str) -> tuple[bool, str]:
     """Lê a existência e o conteúdo textual atual de um arquivo no disco."""
     target = Path(file_path)
     return (True, target.read_text(encoding="utf-8", errors="replace")) if target.is_file() else (False, "")
 
-
 def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     """Lista arquivos rastreados (código e config/runtime) modificados ou não-rastreados no workspace."""
     root = Path(workspace_dir)
-    if not root.is_dir():
-        return []
+    if not root.is_dir(): return []
     root_res = root.resolve()
     if any((d / ".git").exists() for d in (root, *root.parents)):
         try:
@@ -59,8 +57,7 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
             if proc.returncode == 0:
                 found: list[Path] = []
                 for raw_line in proc.stdout.splitlines():
-                    if len(raw_line) < 4 or "D" in raw_line[:2]:
-                        continue
+                    if len(raw_line) < 4 or "D" in raw_line[:2]: continue
                     raw_rel = raw_line[3:].strip().split(" -> ")[-1].strip().strip('"')
                     cand = (root / raw_rel).resolve()
                     if cand.is_dir():
@@ -73,51 +70,45 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     # Fallback ultrarrápido com teto seguro para diretórios temporários sem Git
     fallback: list[Path] = []
     for sub in root.rglob("*"):
-        if any(p in sub.parts for p in (".git", "node_modules", "__pycache__", ".venv", "venv")):
-            continue
+        if any(p in sub.parts for p in (".git", "node_modules", "__pycache__", ".venv", "venv")): continue
         if sub.is_file() and is_dirty_tracked_file(sub.relative_to(root).as_posix()):
             fallback.append(sub.resolve())
-            if len(fallback) >= 1500:
-                break
+            if len(fallback) >= 1500: break
     return fallback
 
-
 def execute_mutation_trial(
-    target_file: str, test_command: str, max_mutants: int = 10, timeout_sec: int = 20,
-    allowed_root: Path | None = None, cwd_override: Path | None = None,
-    disable_plugin_autoload: bool = False, stop_on_first_survivor: bool = False,
-    *, fast: bool = False, use_cache: bool = True,
-    runner: Callable[..., Any] | None = None, python_resolver: Callable[[], str] | None = None,
+    target_file: str, test_command: str, max_mutants: int = 10, timeout_sec: int = 20, allowed_root: Path | None = None,
+    cwd_override: Path | None = None, disable_plugin_autoload: bool = False, stop_on_first_survivor: bool = False, *,
+    fast: bool = False, use_cache: bool = True, runner: Callable[..., Any] | None = None,
+    python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
 ) -> dict[str, Any]:
     """Delega a mutação AST isolada preservando compatibilidade com monkeypatches do módulo."""
+    eff_runner = runner if runner is not None else (run_silent if run_silent is not _DEFAULT_RUN_SILENT else None)
     return run_isolated_mutation_trial(
-        target_file=target_file, test_command=test_command, max_mutants=max_mutants, timeout_sec=timeout_sec,
-        allowed_root=allowed_root, cwd_override=cwd_override, disable_plugin_autoload=disable_plugin_autoload,
-        stop_on_first_survivor=stop_on_first_survivor, fast=fast, use_cache=use_cache,
-        runner=runner or run_silent, python_resolver=python_resolver or resolve_real_python_executable,
+        target_file=target_file, test_command=test_command, max_mutants=max_mutants, timeout_sec=timeout_sec, allowed_root=allowed_root,
+        cwd_override=cwd_override, disable_plugin_autoload=disable_plugin_autoload, stop_on_first_survivor=stop_on_first_survivor,
+        fast=fast, use_cache=use_cache, runner=eff_runner, python_resolver=python_resolver or resolve_real_python_executable, target_lines=target_lines,
     )
 
-
 def _collect_workspace_test_map(root: Path) -> dict[Path, str]:
-    tmap: dict[Path, str] = {}
-    for f in root.rglob("*"):
-        if any(p in f.parts for p in (".git", "node_modules", "__pycache__", ".venv", ".pytest_cache", ".hypothesis")):
-            continue
-        if f.is_file() and f.suffix.lower() in CODE_EXTENSIONS:
-            low_parts, stem = {pt.lower() for pt in f.parts}, f.stem.lower()
-            if {"tests", "test", "__tests__"} & low_parts or stem.startswith("test_") or stem.endswith(("_test", ".test", ".spec")):
+    tmap, root_res = {}, root.resolve()
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_TEST_WALK_DIRS)
+        base, rel_dir = Path(dirpath), Path(dirpath).relative_to(root).as_posix()
+        for fname in sorted(filenames):
+            f = base / fname
+            rel_posix = fname if rel_dir == "." else f"{rel_dir}/{fname}"
+            rel_low = rel_posix.lower()
+            is_conf = rel_low == "conftest.py" or (rel_low.endswith("/conftest.py") and "src" not in rel_low.split("/")[:-1])
+            if f.suffix.lower() in CODE_EXTENSIONS and (is_test_code_file(rel_posix) or is_conf) and f.resolve(strict=False).is_relative_to(root_res) and f.is_file():
                 tmap[f] = f.read_text(encoding="utf-8", errors="ignore")
     return tmap
 
-
 def _can_run_plain_python_tests(test_map: dict[Path, str]) -> bool:
-    if not test_map:
-        return False
+    if not test_map: return False
     for path, src in test_map.items():
-        if path.suffix.lower() != ".py" or any(tok in src for tok in ("pytest", "hypothesis", "unittest")):
-            return False
-        try:
-            tree = ast.parse(src)
+        if path.suffix.lower() != ".py" or any(tok in src for tok in ("pytest", "hypothesis", "unittest")): return False
+        try: tree = ast.parse(src)
         except SyntaxError as exc:
             append_diagnostic_log("verification", f"AST erro em {path}: {exc}")
             return False
@@ -125,32 +116,27 @@ def _can_run_plain_python_tests(test_map: dict[Path, str]) -> bool:
             return False
     return True
 
-
 def _run_plain_tests_subproc(py_exe: str, ws_root: Path, test_paths: list[Path], timeout_sec: float = 30.0, *, env: dict[str, str] | None = None):
-    argv = [py_exe, "-B", "-S", "-c", _PLAIN_RUNNER, str(ws_root), *[str(p) for p in test_paths]]
-    return run_silent(argv, cwd=ws_root, env=env, timeout=timeout_sec)
-
+    return run_silent([py_exe, "-B", "-S", "-c", _PLAIN_RUNNER, str(ws_root), *[str(p) for p in test_paths]], cwd=ws_root, env=env, timeout=timeout_sec)
 
 def _resolve_effective_stack(ws_root: Path, touched_files: list[str], stack_id: str, custom_argv: list[str] | None) -> str:
     """Resolve stack real para análise estática e smoke mesmo com runners genéricos ou versionados."""
-    if not custom_argv:
-        return stack_id
+    if not custom_argv: return stack_id
     stem = Path(custom_argv[0]).stem.lower()
-    if stem in _ARGV_STACK_MAP:
-        return _ARGV_STACK_MAP[stem]
-    if stem.startswith("python") and stem[6:].replace(".", "").isdigit():
-        return "python"
+    if stem in _ARGV_STACK_MAP: return _ARGV_STACK_MAP[stem]
+    if stem.startswith("python") and stem[6:].replace(".", "").isdigit(): return "python"
     return detect_workspace_stack([str(ws_root)], touched_files)[0]
 
+def _fail_verify(command: str, error: str, *, static_passed: bool = False, mutants_survived: int = 0, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "command": command, "mutants_survived": mutants_survived, "static_passed": static_passed, "smoke_passed": False, "smoke_cmd": "", **extra, "error": error}
 
 def execute_full_workspace_verification(
     workspace: str, touched_files: list[str], new_prod_files: list[str], max_auto_mutants: int = 4
 ) -> dict[str, Any]:
-    """Roda análise estática, suíte completa, mutação AST em policy/value e smoke real isolado."""
+    """Roda análise estática, suíte completa, mutação AST diff-scoped, diff-coverage e smoke real isolado."""
     ws_root, py_exe = Path(workspace).resolve(), resolve_real_python_executable()
     custom_argv, custom_err = resolve_project_verify_command(ws_root)
-    if custom_err:
-        return {"ok": False, "command": "", "mutants_survived": 0, "static_passed": False, "smoke_passed": False, "smoke_cmd": "", "error": custom_err}
+    if custom_err: return _fail_verify("", custom_err)
     stack_id, dev_py = ("custom", None) if custom_argv is not None else detect_workspace_stack([str(ws_root)], touched_files)
     if custom_argv is not None:
         argv, cmd_label = custom_argv, " ".join(custom_argv)
@@ -159,7 +145,7 @@ def execute_full_workspace_verification(
     elif stack_id == "nvgt":
         nvgt_suite = next((rel for rel in ("tests/run_all_tests.nvgt", "tests/test_suite.nvgt") if (ws_root / rel).is_file()), "")
         if not nvgt_suite:
-            return {"ok": False, "command": "nvgt", "mutants_survived": 0, "static_passed": False, "smoke_passed": False, "smoke_cmd": "", "error": "Projeto NVGT sem verify_cmd configurado nem tests/run_all_tests.nvgt encontrado; defina project_meta.verify_cmd."}
+            return _fail_verify("nvgt", "Projeto NVGT sem verify_cmd configurado nem tests/run_all_tests.nvgt encontrado; defina project_meta.verify_cmd.")
         argv, cmd_label = _normalize_executable(["nvgt", nvgt_suite, "--headless"], ws_root=ws_root), f"nvgt {nvgt_suite} --headless"
     elif stack_id in {"rust", "go", "dotnet", "node"}:
         raw_argv, cmd_label = {"rust": (["cargo", "test"], "cargo test"), "go": (["go", "test", "./..."], "go test ./..."), "dotnet": (["dotnet", "test"], "dotnet test"), "node": (["npm", "test"], "npm test")}[stack_id]
@@ -167,80 +153,93 @@ def execute_full_workspace_verification(
     else:
         argv, cmd_label = [py_exe, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider", "--tb=no"], f'"{py_exe}" -m pytest'
 
-    test_map = _collect_workspace_test_map(ws_root)
-    untested_new = [Path(nf).name for nf in new_prod_files if Path(nf).is_file() and Path(nf).stem != "__init__" and not any(Path(nf).stem in t for t in test_map.values())]
-    if untested_new:
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": False, "smoke_passed": False, "smoke_cmd": "", "error": f"Novos módulos de produção sem referência em testes: {', '.join(untested_new)}"}
+    raw_test_map = _collect_workspace_test_map(ws_root)
+    test_map, rel_test_sources, rel_to_path = {}, {}, {}
+    for p, txt in raw_test_map.items():
+        p_res = p.resolve(strict=False)
+        if not p_res.is_relative_to(ws_root): continue
+        rel_key = p_res.relative_to(ws_root).as_posix()
+        test_map[p], rel_test_sources[rel_key], rel_to_path[rel_key] = txt, txt, p
+    conftest_sources = [txt for rel, txt in rel_test_sources.items() if Path(rel).name.lower() == "conftest.py"]
+    py_exec_test_sources = {rel: txt for rel, txt in rel_test_sources.items() if rel.lower().endswith(".py") and is_test_code_file(rel) and ((st := Path(rel).stem.lower()).startswith("test_") or st.endswith("_test"))}
+    new_prod_rel = [
+        (np_res.relative_to(ws_root).as_posix() if np_res.is_relative_to(ws_root) else str(nf).replace("\\", "/"))
+        for nf in new_prod_files
+        if (np_res := (Path(nf).resolve() if Path(nf).is_absolute() else (ws_root / nf).resolve())).is_file() and np_res.stem != "__init__"
+    ]
+    untested_new = find_untested_modules_ast(new_prod_rel, rel_test_sources) if new_prod_rel else []
+    if untested_new: return _fail_verify(cmd_label, f"Novos módulos de produção sem referência em testes: {', '.join(untested_new)}")
 
     # Propaga runner monkeypatched em testes unitários, preservando monkeypatch direto nos adaptadores.
     patched_runner = run_silent if run_silent is not _DEFAULT_RUN_SILENT else None
     eff_stack = _resolve_effective_stack(ws_root, touched_files, stack_id, custom_argv)
     static_res = run_repo_static_checks(ws_root, eff_stack, runner=patched_runner)
-    if not static_res["ok"]:
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": False, "smoke_passed": False, "smoke_cmd": "", "error": f"Análise estática falhou: {static_res['error']}"}
+    if not static_res["ok"]: return _fail_verify(cmd_label, f"Análise estática falhou: {static_res['error']}")
 
     plain_mode = custom_argv is None and dev_py is None and stack_id == "python" and _can_run_plain_python_tests(test_map)
     lean_pytest = custom_argv is None and dev_py is None and stack_id == "python" and should_disable_pytest_autoload(test_map.values())
     if patched_runner is None and (guard_err := guard_executable_not_in_workspace(argv[0] if argv else "", ws_root, allow_node_bin=True)):
         append_diagnostic_log("verification", f"{guard_err} cmd='{cmd_label}' root='{ws_root}'")
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": guard_err}
+        return _fail_verify(cmd_label, guard_err, static_passed=True)
     py_path = Path(py_exe) if py_exe else None
-    py_prefix_dirs = (str(py_path.parent), *(str(py_path.parent / s) for s in ("Scripts", "bin") if (py_path.parent / s).is_dir())) if py_path is not None and py_path.is_absolute() else ()
+    safe_py = py_path is not None and py_path.is_absolute() and not py_path.resolve(strict=False).is_relative_to(ws_root) and not py_path.parent.resolve(strict=False).is_relative_to(ws_root)
+    py_prefix_dirs = (str(py_path.parent), *(str(py_path.parent / s) for s in ("Scripts", "bin") if (py_path.parent / s).is_dir())) if safe_py else ()
     suite_env, t0 = ({**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"} if lean_pytest else dict(os.environ)), time.time()
     suite_env["PATH"] = sanitize_env_path(ws_root, prepend_dirs=py_prefix_dirs)
     try:
         suite_proc = _run_plain_tests_subproc(py_exe, ws_root, list(test_map), env=suite_env) if plain_mode else run_silent(argv, cwd=ws_root, env=suite_env, timeout=180.0)
     except OSError as exc:
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": f"Falha ao executar '{cmd_label}': {exc}"}
+        return _fail_verify(cmd_label, f"Falha ao executar '{cmd_label}': {exc}", static_passed=True)
     mut_timeout = max(30, int((time.time() - t0) * 1.8) + 15)
-    if suite_proc.returncode != 0:
-        out_tail = (suite_proc.stdout + "\n" + suite_proc.stderr).strip()[-600:]
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": f"Suíte falhou (exit {suite_proc.returncode}): {out_tail}"}
-    if zero_reason := detect_zero_test_pass(suite_proc.stdout, suite_proc.stderr):
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": zero_reason}
+    if suite_proc.returncode != 0: return _fail_verify(cmd_label, f"Suíte falhou (exit {suite_proc.returncode}): {(suite_proc.stdout + chr(10) + suite_proc.stderr).strip()[-600:]}", static_passed=True)
+    if zero_reason := detect_zero_test_pass(suite_proc.stdout, suite_proc.stderr): return _fail_verify(cmd_label, zero_reason, static_passed=True)
 
-    rel_test_sources = {str(p.resolve().relative_to(ws_root)).replace("\\", "/"): txt for p, txt in test_map.items()}
-    rel_to_path = {str(p.resolve().relative_to(ws_root)).replace("\\", "/"): p for p in test_map}
+    diff_lines_map = measure_changed_line_numbers_by_file(ws_root, touched_files, runner=patched_runner)
+    diff_lines_cf = {k.replace("\\", "/").casefold(): v for k, v in diff_lines_map.items()}
     use_custom_mut = bool(custom_argv) and "pytest" not in cmd_label.lower() and "dev.py" not in cmd_label.lower()
-    custom_mut_cmd = shlex.join(custom_argv) if use_custom_mut and custom_argv else ""
-    total_survived, survived_details = 0, []
+    custom_mut_cmd, total_survived, survived_details = (shlex.join(custom_argv) if use_custom_mut and custom_argv else ""), 0, []
     for tf in touched_files:
         raw_tp = Path(tf)
         tp = raw_tp.resolve() if raw_tp.is_absolute() else (ws_root / raw_tp).resolve()
-        if tp.suffix.lower() != ".py" or not tp.is_file() or not tp.is_relative_to(ws_root):
-            continue
-        if not PURE_ROLE_RE.search("\n".join(tp.read_text(encoding="utf-8", errors="ignore").splitlines()[:5])):
-            continue
+        if tp.suffix.lower() != ".py" or not tp.is_file() or not tp.is_relative_to(ws_root): continue
         target_rel = str(tp.relative_to(ws_root)).replace("\\", "/")
-        selected_rel = find_referencing_test_files(target_rel, rel_test_sources)
-        rel_paths = [rel_to_path[k] for k in selected_rel if k in rel_to_path] or list(test_map)
-        selected_sources = [rel_test_sources[k] for k in selected_rel if k in rel_test_sources]
+        if target_rel in rel_to_path or is_test_code_file(target_rel): continue
+        hdr = "\n".join(tp.read_text(encoding="utf-8", errors="ignore").splitlines()[:5])
+        is_pure = bool(PURE_ROLE_RE.search(hdr))
+        if not (is_pure or MUTABLE_ROLE_RE.search(hdr)): continue
+        diff_lines = diff_lines_cf.get(target_rel.casefold())
+        if not is_pure and not diff_lines: continue
+        selected_rel = find_referencing_test_files(target_rel, py_exec_test_sources) if py_exec_test_sources else []
+        rel_paths = [rel_to_path[k] for k in (selected_rel or sorted(py_exec_test_sources)) if k in rel_to_path]
+        if not custom_mut_cmd and not rel_paths: continue
+        selected_sources = [py_exec_test_sources[k] for k in selected_rel if k in py_exec_test_sources] or list(py_exec_test_sources.values())
         mut_argv = [py_exe.replace("\\", "/"), "-B", "-m", "pytest", *(str(p).replace("\\", "/") for p in rel_paths), "-q", "-p", "no:cacheprovider", "--tb=no"]
         mres = execute_mutation_trial(
             str(tp), custom_mut_cmd or shlex.join(mut_argv), max_mutants=max_auto_mutants, timeout_sec=mut_timeout,
-            cwd_override=ws_root, disable_plugin_autoload=should_disable_pytest_autoload(selected_sources),
-            stop_on_first_survivor=True, fast=True, use_cache=True,
+            cwd_override=ws_root, disable_plugin_autoload=should_disable_pytest_autoload([*selected_sources, *conftest_sources]),
+            stop_on_first_survivor=True, fast=True, use_cache=True, target_lines=(diff_lines if diff_lines else None),
         )
         surv = list(mres.get("survived") or [])
         if not mres.get("success", False) and not surv:
             mut_err = str(mres.get("error") or f"Erro interno na mutação de '{tp.name}'.")
             append_diagnostic_log("verification", f"Mutação falhou em {tp.name}: {mut_err}")
-            return {"ok": False, "command": cmd_label, "mutants_survived": 0, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": f"Falha na mutação automática de '{tp.name}': {mut_err}"}
+            return _fail_verify(cmd_label, f"Falha na mutação automática de '{tp.name}': {mut_err}", static_passed=True)
         total_survived += len(surv)
         survived_details.extend({"file": tp.name, **s} for s in surv)
-        if total_survived > 0:
-            break
+        if total_survived > 0: break
     if total_survived > 0:
-        return {"ok": False, "command": cmd_label, "mutants_survived": total_survived, "survived_details": survived_details, "static_passed": True, "smoke_passed": False, "smoke_cmd": "", "error": f"Testes fracos: {total_survived} mutante(s) sobreviveram em policy/value."}
+        return _fail_verify(cmd_label, f"Testes fracos: {total_survived} mutante(s) sobreviveram na mutação AST.", static_passed=True, mutants_survived=total_survived, survived_details=survived_details)
+    diff_cov: dict[str, Any] = {"ok": True, "available": False, "ratio": 1.0, "min_ratio": 0.8, "covered_lines": 0, "total_lines": 0, "uncovered_by_file": {}}
+    if eff_stack == "python" and diff_lines_map:
+        diff_cov = measure_python_diff_coverage(ws_root, diff_lines_map, rel_test_sources, rel_to_path, py_exe=py_exe, timeout_sec=mut_timeout, runner=patched_runner, env_base=suite_env)
+        if not diff_cov.get("ok", True):
+            uncov = ", ".join(f"{f}:{lns[:10]}" for f, lns in sorted((diff_cov.get("uncovered_by_file") or {}).items())) or str(diff_cov.get("error") or "")
+            return _fail_verify(cmd_label, f"Diff-coverage insuficiente ({float(diff_cov.get('ratio', 0.0)) * 100:.1f}% < {float(diff_cov.get('min_ratio', 0.8)) * 100:.0f}%): {uncov}", static_passed=True, survived_details=survived_details, diff_coverage=diff_cov)
     smoke_res = execute_isolated_smoke_probe(ws_root, runner=patched_runner, stack_id=eff_stack)
     smoke_cmd = str(smoke_res.get("command", ""))
     if not smoke_res.get("ok", False):
         smoke_err = str(smoke_res.get("error") or smoke_res.get("stderr_excerpt") or f"exit {smoke_res.get('exit_code')}")
-        return {"ok": False, "command": cmd_label, "mutants_survived": 0, "survived_details": survived_details, "static_passed": True, "smoke_passed": False, "smoke_cmd": smoke_cmd, "error": f"Smoke real falhou: {smoke_err}"}
-    return {"ok": True, "command": cmd_label, "mutants_survived": 0, "survived_details": survived_details, "static_passed": True, "smoke_passed": bool(smoke_res.get("ok", False)), "smoke_cmd": smoke_cmd, "error": ""}
+        return _fail_verify(cmd_label, f"Smoke real falhou: {smoke_err}", static_passed=True, survived_details=survived_details, smoke_cmd=smoke_cmd, diff_coverage=diff_cov)
+    return {"ok": True, "command": cmd_label, "mutants_survived": 0, "survived_details": survived_details, "static_passed": True, "smoke_passed": bool(smoke_res.get("ok", False)), "smoke_cmd": smoke_cmd, "diff_coverage": diff_cov, "error": ""}
 
-
-__all__ = [
-    "ALLOWED_TEST_RUNNERS", "execute_full_workspace_verification", "execute_mutation_trial",
-    "inspect_git_modified_code_files", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent",
-]
+__all__ = ["ALLOWED_TEST_RUNNERS", "execute_full_workspace_verification", "execute_mutation_trial", "inspect_git_modified_code_files", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent"]

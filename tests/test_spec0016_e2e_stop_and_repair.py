@@ -195,7 +195,7 @@ def test_c4_e2e_stop_gate_sensitive_and_non_sensitive_single_file_edits(tmp_path
         ("src/auth_service/login.py", "# Role: service\ndef login() -> bool:\n    return True\n", True),
         ("src/dashboard/view.py", "# Role: controller\ndef render() -> str:\n    return 'ok'\n", False),
         ("src/author/bio.py", "# Role: entity\ndef bio() -> str:\n    return 'ok'\n", False),
-        ("tests/test_auth.py", "# Role: adapter\ndef test_a() -> None:\n    assert 1 == 1\n", False),
+        ("tests/test_auth.py", "# Role: adapter\ndef test_a() -> None:\n    token = 'ok'\n    assert token == 'ok'\n", False),
     ]
     for idx, (rel, body, expect_review) in enumerate(cases):
         ws = tmp_path / f"ws_c4_{idx}"

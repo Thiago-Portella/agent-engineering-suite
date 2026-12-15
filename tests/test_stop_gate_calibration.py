@@ -126,14 +126,14 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     from suite.policies.agent_gate_policy import is_safe_readonly_command
     from suite.services.lifecycle_service import dispatch_hook_event
 
-    # 1) Arquivo legado pré-existente com 260 linhas: Overwrite reduzindo para 255 passa, inflando para 265 nega
-    ws = tmp_path / "legacy_260"
+    # 1) Arquivo legado pré-existente com 360 linhas: Overwrite reduzindo para 355 passa, inflando para 365 nega
+    ws = tmp_path / "legacy_360"
     (ws / "src").mkdir(parents=True)
     legacy = ws / "src" / "big_adapter.py"
-    legacy.write_text("# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(259)) + "\n", encoding="utf-8")
+    legacy.write_text("# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(359)) + "\n", encoding="utf-8")
     dispatch_hook_event("session-start", {"conversationId": "c18", "workspacePaths": [str(ws)], "lastUserInput": "Trim"})
-    smaller = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(254)) + "\n"
-    larger = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(264)) + "\n"
+    smaller = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(354)) + "\n"
+    larger = "# Role: adapter\n" + "\n".join(f"V_{i} = {i}" for i in range(364)) + "\n"
     assert dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": smaller, "Overwrite": True}}})["decision"] == "allow"
     assert dispatch_hook_event("pre-tool", {"conversationId": "c18", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(legacy), "Content": larger, "Overwrite": True}}})["decision"] == "deny"
 
@@ -224,7 +224,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     dirty_paths.clear()
     assert dirty_paths == []
     assert m1.exists() and m2.exists()
-    tfile, t_body = fast_git_repo / "tests" / "test_only.py", "def test_one():\n    assert 1 == 1\n"
+    tfile, t_body = fast_git_repo / "tests" / "test_only.py", "def test_one():\n    x = 2\n    assert x == 2\n"
     tfile.parent.mkdir(exist_ok=True)
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "peer-top", "Message": "Oi peer-top, alinhado"}}})
     assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(tfile), "Content": t_body}}})["decision"] == "allow"
@@ -240,7 +240,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     assert dirty_paths == [] and tfile.exists()
     sh_file = fast_git_repo / "tests" / "test_shell_wave2.py"
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
-    sh_file.write_text("def test_w2():\n    assert 2 == 2\n", encoding="utf-8")
+    sh_file.write_text("def test_w2():\n    y = 2\n    assert y == 2\n", encoding="utf-8")
     dirty_paths.append(sh_file)
     dispatch_hook_event("post-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
     st_shell = get_tree_gate_status(ws, "r19")

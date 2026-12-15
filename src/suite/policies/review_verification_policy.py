@@ -4,6 +4,8 @@
 import re
 from typing import Any
 
+from suite.policies.path_identity_policy import is_test_module_path
+
 MAX_CRITERIA_PER_SPEC = 8
 MIN_TARGET_ID_LEN = 2
 MIN_NOTES_LEN = 8
@@ -18,8 +20,6 @@ GENERIC_NOTE_PLACEHOLDERS = frozenset(
         "pass", "passed", "todo", "tbd", "placeholder", "-", "...",
     }
 )
-_TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "testes"})
-_TEST_FILE_RE = re.compile(r"^(?:test_.*|.*(?:_test|\.test|\.spec)\.[^./]+)$", re.IGNORECASE)
 _MULTI_DOMAIN_RE = re.compile(r"(?:[,;+/|]|(?:\s+(?:e|and|&)\s+))", re.IGNORECASE)
 _CANONICAL_ID_RE = re.compile(r"^(?=.*[\d._:-])[A-Za-z0-9][A-Za-z0-9._:-]*$")
 # Exige caminho relativo sem espaços seguido de :linha ou :inicio-fim positivos (sem zero à esquerda).
@@ -92,9 +92,8 @@ def _is_facade_overlap(first: tuple[str, int, int], second: tuple[str, int, int]
 
 
 def is_test_path(rel_path: str) -> bool:
-    """Reconhece caminhos reais de teste por diretório dedicado ou convenção de nome de arquivo."""
-    parts = [seg.lower() for seg in rel_path.replace("\\", "/").split("/") if seg]
-    return bool(parts) and (any(seg in _TEST_DIR_SEGMENTS for seg in parts[:-1]) or bool(_TEST_FILE_RE.match(parts[-1])))
+    """Reconhece caminhos reais de teste delegando à política única de identidade de caminho."""
+    return is_test_module_path(rel_path, include_conftest=True)
 
 
 def normalize_and_validate_verification_rows(verifications: object) -> tuple[list[dict[str, str]], list[str]]:

@@ -32,5 +32,5 @@ inheritMcp: true
 ## Fase 2: Execução Supervisionada por Duplo Gatilho (10 Minutos + Tarefa)
 1. Formalize a Tríade `specs/NNNN-mcp-telemetry-{proposal,behaviour,tech}.md` e divida a entrega em 5 tarefas curtas delegadas ao subagente implementador (`coder` + `test-engineer`).
 2. Exija `send_message` ao fim de cada tarefa e agende `schedule(DurationSeconds=600, TimerCondition="<id_do_subagente>")`.
-3. Audite cada entrega contra a Spec (`Role:`, `<= 250` linhas, 5 tabelas SQLite WAL, 4 índices, sanitização de segredos e injeção de `_ROOT_DIR` em `sys.path`).
+3. Audite cada entrega contra a Spec (`Role:`, `<= 350` linhas, 5 tabelas SQLite WAL, 4 índices, sanitização de segredos e injeção de `_ROOT_DIR` em `sys.path`).
 4. Finalize certificando com `verify_full_suite`, acionando `security-reviewer` + `spec-reviewer` (com `record_review_verdict`), validando com `telemetry_verify` e empacotando com `telemetry_register_plugin`.

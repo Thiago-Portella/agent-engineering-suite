@@ -6,16 +6,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 import pytest
-from hypothesis import settings
+from hypothesis import Phase, settings
 from hypothesis.internal import scrutineer as _hyp_scrutineer
-# Corrige detecção de user-site no Windows para Hypothesis não reparsear 180+ módulos de site-packages na coleta
 if (_user_site := site.getusersitepackages()) and (_user_site_path := Path(_user_site).resolve()) not in _hyp_scrutineer.SITE_PACKAGES_DIRS:
     _hyp_scrutineer.SITE_PACKAGES_DIRS = set(_hyp_scrutineer.SITE_PACKAGES_DIRS) | {_user_site_path}; _hyp_scrutineer.ModuleLocation.from_path.cache_clear()
-ROOT_DIR = Path(__file__).resolve().parent.parent
-SRC_DIR, _BOOT_ISOLATION_DIR = ROOT_DIR / "src", tempfile.mkdtemp(prefix="suite_boot_data_")
+ROOT_DIR = Path(__file__).resolve().parent.parent; SRC_DIR, _BOOT_ISOLATION_DIR = ROOT_DIR / "src", tempfile.mkdtemp(prefix="suite_boot_data_")
 atexit.register(shutil.rmtree, _BOOT_ISOLATION_DIR, True)
 os.environ.update({"SUITE_DATA_DIR": _BOOT_ISOLATION_DIR, "PLUGIN_DATA": _BOOT_ISOLATION_DIR, "PLUGIN_ROOT": str(ROOT_DIR), "SUITE_DISABLE_BG_SPAWN": "1"})
-settings.register_profile("suite_clean_tree", database=None, max_examples=20, deadline=None); settings.load_profile("suite_clean_tree")
+settings.register_profile("suite_clean_tree", database=None, max_examples=20, deadline=None, phases=(Phase.explicit, Phase.generate, Phase.shrink)); settings.load_profile("suite_clean_tree")
 if str(SRC_DIR) not in sys.path: sys.path.insert(0, str(SRC_DIR))
 @pytest.fixture(scope="session")
 def template_git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
@@ -55,18 +53,15 @@ class _PooledConnectionProxy:
         if self._conn.in_transaction: self._conn.execute("ROLLBACK")
     def __getattr__(self, name: str): return getattr(self._conn, name)
 def _close_shared_conn() -> None:
-    global _SHARED_CONN
-    conn, _SHARED_CONN = _SHARED_CONN, None
+    global _SHARED_CONN; conn, _SHARED_CONN = _SHARED_CONN, None
     if conn is not None: conn.close()
 atexit.register(_close_shared_conn)
 def _install_shared_presence_pool() -> None:
-    """Mantém aberta uma única conexão para o presence_mesh.db compartilhado dos testes, evitando milhares de open/close WAL no Windows."""
     from suite.adapters import repo_root_adapter as rra
     orig_resolve_root, orig_has_git, temp_stop = rra.resolve_repo_root, rra.has_git_marker, os.path.normcase(os.path.abspath(tempfile.gettempdir()))
     def _temp_ancestors(abs_p: str) -> list[Path] | None:
         if not os.path.normcase(abs_p).startswith(temp_stop): return None
-        cur, out = Path(abs_p), []
-        if cur.is_file(): cur = cur.parent
+        cur = Path(abs_p); cur = cur.parent if cur.is_file() else cur; out = []
         while (nc := os.path.normcase(str(cur))).startswith(temp_stop) and nc != temp_stop:
             out.append(cur); nxt = cur.parent
             if nxt == cur: break
@@ -126,20 +121,17 @@ def _install_shared_presence_pool() -> None:
     srsa.SessionRuntimeStateAdapter._ensure_schema = lambda self: None if _shared_ok(self.store.db_path) else orig_f_ensure(self)  # type: ignore[method-assign] -- aceleração isolada do banco compartilhado de testes
 _install_shared_presence_pool()
 def _install_shared_sql_state_cache() -> None:
-    """Acelera estado SHA-256, template project.db e escrita SQL só no PLUGIN_DATA compartilhado (nunca em isolated_plugin_data)."""
     from suite.adapters import project_db_core_adapter as pdca, project_schema_repair_adapter as psra
     orig_compute, orig_record, orig_read = psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256
-    orig_lock, orig_open_rw, orig_open_mem_ro, orig_write_sql, orig_mark_init = pdca._project_store_lock, pdca._open_initialized_rw, pdca._open_memory_ro, pdca._write_sql_payload, pdca._mark_db_initialized
+    orig_lock, orig_open_rw, orig_open_mem_ro, orig_open_file_ro, orig_write_sql, orig_mark_init = pdca._project_store_lock, pdca._open_initialized_rw, pdca._open_memory_ro, pdca._open_file_ro, pdca._write_sql_payload, pdca._mark_db_initialized
     orig_ws_key, orig_is_div, orig_probe_sql, orig_probe_db = psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version, psra._probe_db_user_version
-    tpl_project_db, tpl_bytes, v13_inos, v13_sigs = Path(_BOOT_ISOLATION_DIR) / "template_project_v13.db", b"", set(), {}
+    tpl_project_db, tpl_bytes, v13_inos, v13_sigs, ro_cache = Path(_BOOT_ISOLATION_DIR) / "template_project_v13.db", b"", set(), {}, {}; atexit.register(lambda: [c.close() for _, c in ro_cache.values()])
     def _stat_or_none(p: Path):
         try: return p.stat()
         except OSError: return None
-    def _fast_ws_key(db_path: Path) -> str:
-        return hashlib.sha256(os.path.normcase(os.path.abspath(str(db_path.parent.parent))).encode("utf-8")).hexdigest()[:16] if _using_shared_pdata() else orig_ws_key(db_path)
+    def _fast_ws_key(db_path: Path) -> str: return hashlib.sha256(os.path.normcase(os.path.abspath(str(db_path.parent.parent))).encode("utf-8")).hexdigest()[:16] if _using_shared_pdata() else orig_ws_key(db_path)
     def _fast_compute(sql_path: Path) -> str:
-        if not _using_shared_pdata(): return orig_compute(sql_path)
-        if (st := _stat_or_none(sql_path)) is None: return ""
+        if not _using_shared_pdata() or (st := _stat_or_none(sql_path)) is None: return orig_compute(sql_path) if not _using_shared_pdata() else ""
         key = (str(sql_path), st.st_size, st.st_mtime_ns)
         if (hit := _SHARED_SHA_MEMO.get(key)) is not None: return hit
         cached = pdca._LAST_SQL_EXPORT.get(os.path.normcase(os.path.abspath(str(sql_path))))
@@ -156,9 +148,7 @@ def _install_shared_sql_state_cache() -> None:
             v13_inos.add((st.st_dev, st.st_ino)); v13_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
     def _fast_probe_db(db_path: Path) -> int | None:
         if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and st.st_ino and v13_sigs.get((st.st_dev, st.st_ino)) == (st.st_size, st.st_mtime_ns): return pdca._PROJECT_DB_USER_VERSION
-        ver = orig_probe_db(db_path)
-        if ver == pdca._PROJECT_DB_USER_VERSION and _using_shared_pdata(): _remember_v13(db_path)
-        return ver
+        ver = orig_probe_db(db_path); (_remember_v13(db_path) if ver == pdca._PROJECT_DB_USER_VERSION and _using_shared_pdata() else None); return ver
     def _fast_record(db_path: Path, sql_path: Path) -> None:
         if not _using_shared_pdata(): orig_record(db_path, sql_path); return
         if not sql_path.is_file() or not (digest := _fast_compute(sql_path)): return
@@ -187,14 +177,27 @@ def _install_shared_sql_state_cache() -> None:
         orig_mark_init(db_path)
     def _ensure_tpl() -> bytes:
         nonlocal tpl_bytes
-        if not tpl_bytes:
-            c = orig_open_rw(tpl_project_db); c.execute("PRAGMA journal_mode = DELETE;"); c.close(); pdca._remove_sidecars(tpl_project_db); tpl_bytes = tpl_project_db.read_bytes()
+        if not tpl_bytes: c = orig_open_rw(tpl_project_db); c.execute("PRAGMA journal_mode = DELETE;"); c.close(); pdca._remove_sidecars(tpl_project_db); tpl_bytes = tpl_project_db.read_bytes()
         return tpl_bytes
     def _fast_open_rw(db_path: Path) -> sqlite3.Connection:
-        if _using_shared_pdata() and not db_path.is_file():
-            db_path.parent.mkdir(parents=True, exist_ok=True); db_path.write_bytes(_ensure_tpl()); orig_mark_init(db_path); _remember_v13(db_path); return _open_mem_rw(db_path)
+        if (old := ro_cache.pop(os.path.normcase(os.path.abspath(str(db_path))), None)) is not None: old[1].close()
+        if _using_shared_pdata() and not db_path.is_file(): db_path.parent.mkdir(parents=True, exist_ok=True); db_path.write_bytes(_ensure_tpl()); orig_mark_init(db_path); _remember_v13(db_path); return _open_mem_rw(db_path)
         if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos: return _open_mem_rw(db_path)
         return orig_open_rw(db_path)
+    def _fast_open_file_ro(db_path: Path) -> sqlite3.Connection:
+        if not _using_shared_pdata() or (st := _stat_or_none(db_path)) is None or (db_path.parent / (db_path.name + "-wal")).exists(): return orig_open_file_ro(db_path)
+        norm_p, sig = os.path.normcase(os.path.abspath(str(db_path))), (st.st_size, st.st_mtime_ns)
+        if (hit := ro_cache.get(norm_p)) is not None and hit[0] == sig: return _PooledConnectionProxy(hit[1])  # type: ignore[return-value] -- proxy RO em memória nos testes
+        try: raw = db_path.read_bytes()
+        except OSError: return orig_open_file_ro(db_path)
+        if len(raw) < 100 or raw[18] != 1 or raw[19] != 1: return orig_open_file_ro(db_path)
+        c = sqlite3.connect(":memory:")
+        try:
+            c.deserialize(raw); c.row_factory = sqlite3.Row; c.execute("PRAGMA query_only = ON;")
+            if len(ro_cache) >= 8: [v[1].close() for v in ro_cache.values()]; ro_cache.clear()
+            elif hit is not None: hit[1].close()
+            ro_cache[norm_p] = (sig, c); return _PooledConnectionProxy(c)  # type: ignore[return-value] -- proxy RO em memória nos testes
+        except (OSError, sqlite3.Error): c.close(); return orig_open_file_ro(db_path)
     def _fast_open_mem_ro(sql_path: Path | None) -> sqlite3.Connection:
         if not _using_shared_pdata(): return orig_open_mem_ro(sql_path)
         conn = sqlite3.connect(":memory:")
@@ -208,11 +211,10 @@ def _install_shared_sql_state_cache() -> None:
     def _fast_write_sql(sql_path: Path, payload: str) -> None:
         if not _using_shared_pdata(): orig_write_sql(sql_path, payload); return
         sql_path.parent.mkdir(parents=True, exist_ok=True); sql_path.write_text(payload, encoding="utf-8", newline="\n")
-    psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version, psra._probe_db_user_version = _fast_ws_key, _fast_is_div, _fast_probe_sql, _fast_probe_db
+    psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version, psra._probe_db_user_version, psra._open_probe_ro = _fast_ws_key, _fast_is_div, _fast_probe_sql, _fast_probe_db, _fast_open_file_ro
     psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256 = _fast_compute, _fast_record, _fast_read
-    pdca.record_applied_sql_sha256, pdca.is_db_divergent_from_sql, pdca._project_store_lock, pdca._mark_db_initialized, pdca._open_initialized_rw, pdca._open_memory_ro, pdca._write_sql_payload = _fast_record, _fast_is_div, _fast_lock, _fast_mark_init, _fast_open_rw, _fast_open_mem_ro, _fast_write_sql
-    from suite.adapters import workspace_session_adapter as wsa
-    from suite.services import workspace_doctor_service as wds
+    pdca.record_applied_sql_sha256, pdca.is_db_divergent_from_sql, pdca._project_store_lock, pdca._mark_db_initialized, pdca._open_initialized_rw, pdca._open_file_ro, pdca._open_memory_ro, pdca._write_sql_payload = _fast_record, _fast_is_div, _fast_lock, _fast_mark_init, _fast_open_rw, _fast_open_file_ro, _fast_open_mem_ro, _fast_write_sql
+    from suite.adapters import workspace_session_adapter as wsa; from suite.services import workspace_doctor_service as wds
     orig_check, orig_write_manifest = wsa.check_presence_db_integrity, wsa.write_session_manifest
     wsa.check_presence_db_integrity = wds.check_presence_db_integrity = lambda: {"exists": True, "ok": True, "path": str(_SHARED_DB_PATH), "integrity": "ok", "foreign_key_errors": 0, "error": ""} if (_SHARED_CONN is not None and os.path.normcase(os.path.abspath(str(wsa.presence_db_path()))) == _SHARED_DB_NORM) else orig_check()
     def _fast_write_manifest(workspace: str, session_id: str, manifest: dict[str, object]) -> Path:
@@ -223,11 +225,9 @@ _install_shared_sql_state_cache()
 from suite.adapters.project_schema_repair_adapter import _SYNC_CHECK_CACHE as _PSRA_SYNC_CACHE
 _BASE_ENV = (("SUITE_DATA_DIR", str(_SHARED_DATA_DIR)), ("PLUGIN_DATA", str(_SHARED_DATA_DIR)), ("PLUGIN_ROOT", str(ROOT_DIR)), ("SUITE_DISABLE_BG_SPAWN", "1"))
 def _reset_shared_plugin_data() -> None:
-    global _SHARED_DB_TABLES, _SHARED_CONN_DIRTY
-    _SHARED_SQL_SHA.clear(); _PSRA_SYNC_CACHE.clear()
+    global _SHARED_DB_TABLES, _SHARED_CONN_DIRTY; _SHARED_SQL_SHA.clear(); _PSRA_SYNC_CACHE.clear()
     for entry in os.scandir(_SHARED_DATA_DIR):
-        if entry.name not in {"presence_mesh.db", "presence_mesh.db-wal", "presence_mesh.db-shm"}:
-            p = Path(entry.path); shutil.rmtree(p, ignore_errors=True) if entry.is_dir() else p.unlink(missing_ok=True)
+        if entry.name not in {"presence_mesh.db", "presence_mesh.db-wal", "presence_mesh.db-shm"}: p = Path(entry.path); shutil.rmtree(p, ignore_errors=True) if entry.is_dir() else p.unlink(missing_ok=True)
     if _SHARED_CONN is not None and _SHARED_CONN_DIRTY:
         if _SHARED_CONN.in_transaction: _SHARED_CONN.execute("ROLLBACK")
         if not _SHARED_DB_TABLES: _SHARED_DB_TABLES = [str(r[0]) for r in _SHARED_CONN.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%';").fetchall()]
@@ -244,7 +244,4 @@ def isolated_plugin_data(request: pytest.FixtureRequest) -> Path:
         _ISO_SEQ += 1; data_dir = Path(_BOOT_ISOLATION_DIR) / f"t_{_ISO_SEQ}"; data_dir.mkdir(parents=True, exist_ok=True)
         for k, v in (("SUITE_DATA_DIR", str(data_dir)), ("PLUGIN_DATA", str(data_dir)), ("PLUGIN_ROOT", str(ROOT_DIR)), ("SUITE_DISABLE_BG_SPAWN", "1")): os.environ[k] = v
         return data_dir
-    _reset_shared_plugin_data()
-    for k, v in _BASE_ENV:
-        if os.environ.get(k) != v: os.environ[k] = v
-    return _SHARED_DATA_DIR
+    _reset_shared_plugin_data(); os.environ.update(_BASE_ENV); return _SHARED_DATA_DIR

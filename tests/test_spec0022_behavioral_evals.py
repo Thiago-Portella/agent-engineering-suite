@@ -196,7 +196,7 @@ def test_c4_cli_eval_run_eval_score_and_catalog_non_clobber(tmp_path: Path, caps
     from suite.services import eval_runner_service as ers
 
     ctrl_src = Path(eval_cli_controller.__file__).read_text(encoding="utf-8")
-    assert "suite.adapters" not in ctrl_src and len(ctrl_src.splitlines()) <= 250
+    assert "suite.adapters" not in ctrl_src and len(ctrl_src.splitlines()) <= 350
     assert suite_cli.main(["eval-run", "--mode", "prompt-pack", "--data-dir", str(tmp_path), "--json"]) == 0
     out_run = json.loads(capsys.readouterr().out)
     assert out_run["ok"] is True and len(out_run["scenarios"]) == 7 and Path(out_run["run_dir"]).is_dir()

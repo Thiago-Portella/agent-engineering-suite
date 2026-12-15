@@ -73,3 +73,20 @@ def test_scenario_12_and_13_audit_antipatterns_and_durations() -> None:
     budget_errs = evaluate_pytest_durations_output(bad_out, max_single_test_sec=4.0, max_total_suite_sec=15.0, elapsed_sec=18.2)
     assert len(budget_errs) == 2
     assert any("test_heavy" in e for e in budget_errs)
+
+
+def test_audit_test_speed_antipatterns_reports_syntax_error_with_lineno() -> None:
+    errs_l1 = audit_test_speed_antipatterns({"tests/test_broken.py": "def broken(:\n"})
+    assert len(errs_l1) == 1
+    assert "test_broken.py:1:" in errs_l1[0] and "sintaxe" in errs_l1[0]
+
+    errs_l2 = audit_test_speed_antipatterns(
+        {
+            "tests/test_broken2.py": "x = 1\ndef broken(:\n",
+            "tests/test_valid_slow.py": "import time\ndef test_s():\n    time.sleep(0.5)\n",
+        }
+    )
+    assert len(errs_l2) == 2
+    assert "test_broken2.py:2:" in errs_l2[0] and "sintaxe" in errs_l2[0]
+    assert "test_valid_slow.py:3" in errs_l2[1] and "sleep(0.5)" in errs_l2[1]
+

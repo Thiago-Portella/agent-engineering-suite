@@ -44,7 +44,7 @@ def test_the_checks_are_those_the_agents_manual_requires() -> None:
     rules_md = (ROOT / "rules" / "AGENTS.md").read_text(encoding="utf-8")
     dev_py = (ROOT / "tools" / "dev.py").read_text(encoding="utf-8")
 
-    for token in ("**Decided**", "Role:", "250 linhas", "utils", "tools/dev.py check", "PRESENCE-MESH"):
+    for token in ("**Decided**", "Role:", "350 linhas", "utils", "tools/dev.py check", "PRESENCE-MESH"):
         assert token in rules_md
     assert "Idioma Obrigatório do Raciocínio Interno" not in rules_md
 

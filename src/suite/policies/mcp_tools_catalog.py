@@ -27,7 +27,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "check_code_gates",
-        "description": "Valida Gate U7 (Role:, <= 250 linhas, nomes) e AST multi-linguagem em um arquivo.",
+        "description": "Valida Gate U7 (Role:, <= 350 linhas prod / <= 500 testes, nomes) e AST multi-linguagem em um arquivo.",
         "inputSchema": {
             "type": "object",
             "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}, "is_new_file": {"type": "boolean"}},
@@ -36,7 +36,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "verify_full_suite",
-        "description": "Executa suíte completa na raiz, checa cobertura de novos módulos, mutação em policy/value e grava recibo exit 0.",
+        "description": "Executa suíte completa na raiz, checa cobertura AST de novos módulos, mutação AST diff-scoped e diff-coverage, gravando recibo exit 0.",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string", "default": "."}, "conv_id": {"type": "string", "default": "default"}},

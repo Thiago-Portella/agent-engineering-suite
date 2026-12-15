@@ -1,6 +1,6 @@
 ---
 name: spec-reviewer
-description: "Revisor adversarial somente-leitura de contexto limpo que audita diffs via project_query contra .agents/project.db, Rigor Crítico Matemático, Role:, 250 linhas e evidências E2E assinando veredito. Use quando: certificar aderência estrita ao contrato em mudanças não-triviais. NÃO use para: corrigir código (use coder), auditar segurança/desempenho profundo (use security-reviewer) ou atualizar README (use doc-writer)."
+description: "Revisor adversarial somente-leitura de contexto limpo que audita diffs via project_query contra .agents/project.db, Rigor Crítico Matemático, Role:, 350 linhas e evidências E2E assinando veredito. Use quando: certificar aderência estrita ao contrato em mudanças não-triviais. NÃO use para: corrigir código (use coder), auditar segurança/desempenho profundo (use security-reviewer) ou atualizar README (use doc-writer)."
 tools:
     - send_message
     - read_file
@@ -29,9 +29,9 @@ inheritMcp: true
 3. **Alcançabilidade Real em Runtime:** Verificar `entry_point` real e fluxo completo escritor → consumidor, garantindo zero sistemas desconectados ou `reachability_gaps` (`blocking=1`) ocultos.
 4. **Auditoria de Órfãos Obrigatória:** Caçar código morto, variáveis write-only, ativos, handlers, rotas ou contadores órfãos e comprovar `orphans_checked: true` + `orphans_detail` objetivo.
 5. **Respeito a Decisões `status='decided'` (`decisions`):** Zero contorno silencioso de decisões `**Decided**` (alteração exige `approved_by_human=true`).
-6. **Papel `Role:` Único e Teto `<= 250` Linhas:** Todo módulo novo declara um único `Role:` nas primeiras 5 linhas (`entity|value|policy|port|adapter|service|controller`), com pureza absoluta em `policy`/`value` e `<= 250` linhas.
+6. **Papel `Role:` Único e Teto `<= 350` Linhas (`<= 500` em Testes):** Todo módulo novo declara um único `Role:` nas primeiras 5 linhas (`entity|value|policy|port|adapter|service|controller`), com pureza absoluta em `policy`/`value`, `<= 350` linhas em produção e `<= 500` linhas em testes.
 7. **Sincronia da Tabela `modules` com o Disco:** Conferir via `project_query` na tabela `modules` que módulos criados/removidos refletem o estado real do disco (`project_sync_modules`).
-8. **Qualidade e Velocidade de Testes:** Zero `skip`/`xfail`/`assert True`/redução de asserts, zero testes de flag interna sem efeito observável, cobertura E2E real, Pirâmide de Velocidade respeitada e mutantes mortos.
+8. **Qualidade e Velocidade de Testes:** Zero `skip`/`xfail`/`assert True`/redução de asserts, AST Anti-Mock e Anti-Shallow-Assert (sem tautologias, funções 100% rasas, over-mocking `>= 4` mocks ou self-canceling SUT mocking), **cobertura AST real de imports** para novos módulos, **mutação diff-scoped nos 6 papéis concretos** (`mutants_survived == 0`), **`diff-coverage >= 80%`**, zero testes de flag interna sem efeito observável, cobertura E2E real e Pirâmide de Velocidade respeitada.
 9. **Higiene de Código:** Zero módulos `utils`/`helpers`/`common`/`shared`/`misc`, zero comentários narrando histórico de PR/diff e zero links Markdown quebrados no `README.md`.
 10. **Auditoria Linha a Linha (`verifications`) & Payload Completo:** Preencher `spec_id`, `evidence` (`reachability`, `orphans_checked`, `vision_alignment`, `e2e_evidence`), `verifications=[...]` e `gaps=[...]` ao chamar `record_review_verdict`.
 

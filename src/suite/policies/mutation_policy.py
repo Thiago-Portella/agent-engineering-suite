@@ -3,8 +3,9 @@
 
 import ast
 import re
-from typing import Any
+from typing import Any, Iterable
 
+from suite.policies.mutation_scope_policy import find_untested_modules_ast
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 
 ADAPTER_ROLE_RE = re.compile(r"^\s*#\s*Role:\s*adapter\b", re.IGNORECASE)
@@ -22,6 +23,10 @@ CMPOP_SWAPS: dict[type[ast.cmpop], type[ast.cmpop]] = {
     ast.GtE: ast.Gt,
     ast.Eq: ast.NotEq,
     ast.NotEq: ast.Eq,
+    ast.In: ast.NotIn,
+    ast.NotIn: ast.In,
+    ast.Is: ast.IsNot,
+    ast.IsNot: ast.Is,
 }
 
 BOOLOP_SWAPS: dict[type[ast.boolop], type[ast.boolop]] = {
@@ -31,13 +36,16 @@ BOOLOP_SWAPS: dict[type[ast.boolop], type[ast.boolop]] = {
 
 
 class _SingleMutantInjector(ast.NodeTransformer):
-    def __init__(self, target_index: int) -> None:
+    def __init__(self, target_index: int, target_lines: frozenset[int] | None = None) -> None:
         self.target_index = target_index
+        self.target_lines = target_lines
         self.current_index = -1
         self.applied_line = 0
         self.applied_desc = ""
 
     def _hit(self, lineno: int, desc: str) -> bool:
+        if self.target_lines is not None and lineno not in self.target_lines:
+            return False
         self.current_index += 1
         if self.current_index == self.target_index:
             self.applied_line = lineno
@@ -80,18 +88,45 @@ class _SingleMutantInjector(ast.NodeTransformer):
                 node.value = ast.Constant(value=new_val)
         return node
 
+    def visit_UnaryOp(self, node: ast.UnaryOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.Not) and self._hit(node.lineno, "Not -> identity"):
+            return node.operand
+        return node
 
-def count_mutation_sites(source_code: str) -> int:
+
+def _normalize_target_lines(target_lines: Iterable[int] | None) -> frozenset[int] | None:
+    if target_lines is None:
+        return None
+    return frozenset(int(x) for x in target_lines)
+
+
+def count_mutation_sites(
+    source_code: str,
+    *,
+    target_lines: Iterable[int] | None = None,
+) -> int:
     """Conta quantos pontos de mutação determinísticos existem no código Python."""
+    norm_lines = _normalize_target_lines(target_lines)
+    if norm_lines is not None and not norm_lines:
+        return 0
     tree = ast.parse(source_code)
-    probe = _SingleMutantInjector(target_index=-1)
+    probe = _SingleMutantInjector(target_index=-1, target_lines=norm_lines)
     probe.visit(tree)
     return probe.current_index + 1
 
 
-def generate_single_ast_mutants(source_code: str, max_mutants: int = 12) -> list[dict[str, Any]]:
+def generate_single_ast_mutants(
+    source_code: str,
+    max_mutants: int = 12,
+    *,
+    target_lines: Iterable[int] | None = None,
+) -> list[dict[str, Any]]:
     """Gera mutantes cirúrgicos de alteração única preservando o cabeçalho '# Role:' original."""
-    total_sites = count_mutation_sites(source_code)
+    norm_lines = _normalize_target_lines(target_lines)
+    if norm_lines is not None and not norm_lines:
+        return []
+    total_sites = count_mutation_sites(source_code, target_lines=norm_lines)
     if total_sites == 0 or max_mutants <= 0:
         return []
     header_comments = [ln for ln in source_code.splitlines()[:5] if ln.lstrip().startswith("#")]
@@ -101,7 +136,7 @@ def generate_single_ast_mutants(source_code: str, max_mutants: int = 12) -> list
     mutants: list[dict[str, Any]] = []
     for idx in indices:
         fresh_tree = ast.parse(source_code)
-        injector = _SingleMutantInjector(target_index=idx)
+        injector = _SingleMutantInjector(target_index=idx, target_lines=norm_lines)
         mutated_tree = injector.visit(fresh_tree)
         ast.fix_missing_locations(mutated_tree)
         if injector.applied_line > 0:
@@ -127,10 +162,13 @@ def audit_test_suite_rigor(
     combined_tests = "\n".join(test_files_content.values())
     if "@given" not in combined_tests and "RuleBasedStateMachine" not in combined_tests:
         warnings.append("Suíte sem testes de propriedades (@given / RuleBasedStateMachine) para módulos puros.")
+    adapter_paths: list[str] = []
     for path, content in prod_files_content.items():
         stem, suffix, _ = extract_stem_and_suffix(path)
         if suffix == ".py" and stem != "__init__":
-            is_adapter = any(ADAPTER_ROLE_RE.match(ln) for ln in content.splitlines()[:5])
-            if is_adapter and not any(stem in t_text for t_text in test_files_content.values()):
-                warnings.append(f"Adaptador '{stem}.py' sem referência em testes de fumaça.")
+            if any(ADAPTER_ROLE_RE.match(ln) for ln in content.splitlines()[:5]):
+                adapter_paths.append(path)
+    for untested_path in find_untested_modules_ast(adapter_paths, test_files_content):
+        stem, _, _ = extract_stem_and_suffix(untested_path)
+        warnings.append(f"Adaptador '{stem}.py' sem referência em testes de fumaça.")
     return warnings

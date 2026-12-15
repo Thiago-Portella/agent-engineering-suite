@@ -54,3 +54,28 @@ def is_canonical_subpath(target_canon: str, parent_canon: str) -> bool:
     if not target_canon or not parent_canon:
         return False
     return target_canon == parent_canon or target_canon.startswith(parent_canon + "/")
+
+
+_TEST_DIR_SEGMENTS = frozenset({"tests", "test", "__tests__", "testes"})
+_ARCH_ROLE_SUFFIXES = ("_policy", "_adapter", "_service", "_controller", "_entity", "_value", "_port")
+_TEST_STEM_SUFFIXES = ("_test", ".test", ".spec")
+
+
+def is_test_module_path(file_path: str, *, include_conftest: bool = True) -> bool:
+    """Classifica de forma única e pura se um caminho relativo representa arquivo de teste (sem falsos positivos em src/test_*_policy.py)."""
+    stem, suffix, parts = extract_stem_and_suffix(file_path)
+    if not parts:
+        return False
+    dir_parts = {p.lower() for p in parts[:-1]}
+    if dir_parts & _TEST_DIR_SEGMENTS:
+        return True
+    stem_l = stem.lower()
+    if stem_l == "conftest":
+        return include_conftest and "src" not in dir_parts
+    if stem_l.endswith(_TEST_STEM_SUFFIXES) or (stem_l.endswith("tests") and suffix == ".cs"):
+        return True
+    if stem_l.startswith("test_"):
+        if "src" in dir_parts or (bool(dir_parts) and stem_l.endswith(_ARCH_ROLE_SUFFIXES)):
+            return False
+        return True
+    return False

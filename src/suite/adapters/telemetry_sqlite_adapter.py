@@ -11,6 +11,7 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
+from suite.policies.code_hygiene_policy import MAX_NEW_FILE_LINES
 from suite.policies.telemetry_profile_policy import (
     REQUIRED_INDEXES,
     REQUIRED_TABLES,
@@ -85,7 +86,7 @@ def scan_project_telemetry(project_dir: Path | str) -> dict[str, Any]:
                 continue
             if any(k in f.name.lower() for k in ("telemetr", "flight", "logger", "observab")):
                 lines = len(f.read_text(encoding="utf-8", errors="ignore").splitlines())
-                candidates.append({"path": f.relative_to(root).as_posix(), "lines": lines, "needs_slicing": lines > 250})
+                candidates.append({"path": f.relative_to(root).as_posix(), "lines": lines, "needs_slicing": lines > MAX_NEW_FILE_LINES})
     logs_dir = root / "logs"
     jsonl_files = list(logs_dir.rglob("*.jsonl")) if logs_dir.is_dir() else []
     return {
@@ -178,8 +179,8 @@ def verify_telemetry_server(project_dir: Path | str, server_rel: str = "mcp/tele
             errors.append(f"Falha ao iniciar server.py fora da raiz: {proc.stderr.strip()}")
         for py_file in server_py.parent.glob("*.py"):
             lines = py_file.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if len(lines) > 250:
-                errors.append(f"{py_file.name} excede 250 linhas ({len(lines)}).")
+            if len(lines) > MAX_NEW_FILE_LINES:
+                errors.append(f"{py_file.name} excede {MAX_NEW_FILE_LINES} linhas ({len(lines)}).")
             if not re.search(r"#\s*Role:\s*(entity|value|policy|port|adapter|service|controller)", "\n".join(lines[:5])):
                 errors.append(f"{py_file.name} sem cabeçalho '# Role:' válido nas 5 primeiras linhas.")
     db_path = root / "logs" / "telemetry.db"
