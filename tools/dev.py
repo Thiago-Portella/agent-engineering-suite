@@ -16,6 +16,7 @@ from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.code_hygiene_policy import MAX_NEW_FILE_LINES, MAX_TEST_FILE_LINES
 from suite.policies.context_mvi_policy import audit_plugin_catalog_sync
+from suite.policies.markdown_link_policy import audit_prompt_budget
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.mutation_policy import audit_test_suite_rigor
 from suite.policies.python_ast_guard import validate_python_ast_guard
@@ -34,6 +35,9 @@ ROLE_RE = re.compile(r"^\s*#\s*Role:\s*([a-zA-Z_]+)", re.IGNORECASE)
 PURE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(os|sys|subprocess|sqlite3|pathlib|shutil|tempfile|socket|urllib)\b")
 SERVICE_IO_RE = re.compile(r"^\s*(?:import|from)\s+(sqlite3|subprocess|pathlib|shutil|tempfile)\b")
 CONTROLLER_ADAPTER_RE = re.compile(r"^\s*(?:import|from)\s+suite\.adapters\b")
+PROMPT_MAX_LINES = {"agents": 80, "agents/orchestrator.md": 120, "skills": 120, "rules": 85}
+PROMPT_MAX_BYTES = {"rules/AGENTS.md": 8192, "agents/orchestrator.md": 9216}
+PROMPT_MAX_CATEGORY_BYTES = {"agents": 38000}
 
 
 def _collect_repo_snapshot() -> dict[str, Any]:
@@ -148,6 +152,20 @@ def check_manual_and_rigor(snapshot: dict[str, Any] | None = None) -> list[str]:
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8")) if (ROOT / "plugin.json").is_file() else {}
     readme_txt = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
     errors.extend(audit_plugin_catalog_sync(agents, skills, rtext, orch_txt, manifest, readme_txt, tool_count=len(TOOLS_CATALOG))["violations"])
+    prompt_files = snap.get("prompt_files")
+    if prompt_files is None:
+        prompt_files = {"rules/AGENTS.md": rtext}
+        for pattern in ("agents/*.md", "skills/*/SKILL.md"):
+            for path in sorted(ROOT.glob(pattern)):
+                prompt_files[path.relative_to(ROOT).as_posix()] = path.read_text(encoding="utf-8")
+    errors.extend(
+        audit_prompt_budget(
+            prompt_files,
+            PROMPT_MAX_LINES,
+            max_bytes_map=PROMPT_MAX_BYTES,
+            max_category_total_bytes_map=PROMPT_MAX_CATEGORY_BYTES,
+        )["violations"]
+    )
     return errors
 
 

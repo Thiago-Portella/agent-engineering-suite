@@ -157,34 +157,56 @@ def _estimate_tokens(content: str) -> int:
 def audit_prompt_budget(
     prompt_files_map: dict[str, str],
     max_lines_map: dict[str, int],
+    *,
+    max_bytes_map: dict[str, int] | None = None,
+    max_category_total_bytes_map: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    """Audita limites exatos de linhas e estimativa determinística de tokens por arquivo de prompt."""
+    """Audita limites de linhas, bytes UTF-8 por arquivo/categoria e tokens estimados de prompts."""
     normalized_limits = {
         _normalize_posix(key): limit
         for key, limit in max_lines_map.items()
         if _normalize_posix(key)
     }
+    normalized_byte_limits = (
+        {
+            norm: limit
+            for key, limit in max_bytes_map.items()
+            if (norm := _normalize_posix(key))
+        }
+        if max_bytes_map is not None
+        else {}
+    )
     files_report: dict[str, dict[str, Any]] = {}
     violations: list[str] = []
+    category_bytes: dict[str, int] = {}
     total_lines = 0
+    total_bytes = 0
     total_est_tokens = 0
 
     for raw_path in sorted(prompt_files_map.keys()):
         content = prompt_files_map[raw_path]
         norm_path = _normalize_posix(raw_path)
         line_count = len(content.splitlines())
+        byte_count = len(content.encode("utf-8"))
         est_tokens = _estimate_tokens(content)
         category = _classify_prompt_category(norm_path)
         limit = normalized_limits.get(norm_path)
         if limit is None:
             limit = normalized_limits.get(category)
+        byte_limit = normalized_byte_limits.get(norm_path)
+        if byte_limit is None:
+            byte_limit = normalized_byte_limits.get(category)
 
         total_lines += line_count
+        total_bytes += byte_count
         total_est_tokens += est_tokens
+        category_bytes[category] = category_bytes.get(category, 0) + byte_count
         files_report[norm_path] = {
             "category": category,
             "lines": line_count,
             "max_lines": limit,
+            "bytes": byte_count,
+            "max_bytes": byte_limit,
             "est_tokens": est_tokens,
         }
 
@@ -192,11 +214,30 @@ def audit_prompt_budget(
             violations.append(
                 f"Prompt '{norm_path}' excede o orçamento de {category}: {line_count} linhas > máximo {limit}."
             )
+        if byte_limit is not None and byte_count > byte_limit:
+            violations.append(
+                f"Prompt '{norm_path}' excede o orçamento de bytes de {category}: {byte_count} bytes > máximo {byte_limit}."
+            )
+
+    if max_category_total_bytes_map is not None:
+        normalized_cat_limits = {
+            norm.lower(): limit
+            for key, limit in max_category_total_bytes_map.items()
+            if (norm := _normalize_posix(key))
+        }
+        for cat, cat_limit in sorted(normalized_cat_limits.items()):
+            cat_bytes = category_bytes.get(cat, 0)
+            if cat_bytes > cat_limit:
+                violations.append(
+                    f"Categoria '{cat}' excede o orçamento total de bytes: {cat_bytes} bytes > máximo {cat_limit}."
+                )
 
     return {
         "ok": len(violations) == 0,
         "total_lines": total_lines,
+        "total_bytes": total_bytes,
         "total_est_tokens": total_est_tokens,
+        "category_bytes": dict(sorted(category_bytes.items())),
         "files": files_report,
         "violations": violations,
     }
