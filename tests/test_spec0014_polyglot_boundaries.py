@@ -230,3 +230,20 @@ def test_polyglot_policy_unsupported_empty_and_boundary_counts() -> None:
     assert any("política pura" in v.lower() or "proib" in v.lower() for v in validate_polyglot_guard("src/a.cs", "// Role: policy\nusing System.IO;\n"))
     assert any("política pura" in v.lower() or "proib" in v.lower() for v in validate_polyglot_guard("src/a.ts", "// Role: policy\n", syntax_summary={"imports": ["node:fs"]}))
     assert validate_polyglot_guard("src/a.go", "// Role: policy\npackage p\n") == []
+
+
+def test_intmud_latin1_scan_disk_modules_and_code_ref_verification(tmp_path: Path) -> None:
+    from suite.adapters.code_ref_disk_adapter import verify_code_refs_on_disk
+    from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+    assert ".int" in CODE_EXTENSIONS
+    (ws := tmp_path / "intmud_ws").joinpath("mud", "aiye").mkdir(parents=True)
+    (ws / "mud" / "aiye" / "economia.int").write_bytes("# Role: service\r\n\t# módulo econômico\r\n".encode("latin-1"))
+    (ws / "mud" / "test_suite.INT").write_bytes("# Role: adapter\n# asserção de início\n".encode("latin-1"))
+    (ws / "mud" / "fora.int").write_bytes(b"# Role: entity\n# fora\n")
+    project_init(str(ws), source_roots=["mud/aiye", "mud/test_suite.INT"], test_roots=[])
+    mods = {m["path"]: (m["role"], m["line_count"]) for m in scan_disk_modules(ws)}
+    assert mods == {"mud/aiye/economia.int": ("service", 2), "mud/test_suite.INT": ("adapter", 2)}
+    assert verify_code_refs_on_disk(ws, [("v[0].writer_ref", "mud/aiye/economia.int", 1, 2), ("v[0].test_ref", "mud/test_suite.INT", 1, 2)]) == []
+    for rel, raw in (("mud/aiye/ctrl.int", b"# ok\n\xff\x01\n"), ("mud/aiye/del.int", b"# ok\n\xff\x7f\n"), ("mud/aiye/bad.py", b"# ok\n\xff\n")):
+        (ws / rel).write_bytes(raw)
+        assert (errs := verify_code_refs_on_disk(ws, [("v[0].writer_ref", rel, 1, 2)])) and "UTF-8" in errs[0]

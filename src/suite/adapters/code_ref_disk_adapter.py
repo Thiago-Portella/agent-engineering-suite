@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
 from pathlib import Path
 
+from suite.policies.code_hygiene_policy import LATIN1_TEXT_EXTENSIONS
 from suite.policies.review_verification_policy import is_test_path
 
 _LOGGER = logging.getLogger(__name__)
@@ -15,6 +17,7 @@ MAX_CODE_REF_FILE_BYTES = 2 * 1024 * 1024
 _WINDOWS_RESERVED_DEVICES = frozenset(
     {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", *(f"COM{i}" for i in range(0, 10)), *(f"LPT{i}" for i in range(0, 10))}
 )
+_DISALLOWED_LATIN1_CTRL_RE = re.compile(rb"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _FileId = tuple[int, int] | str
 
 
@@ -62,7 +65,10 @@ def _read_text_lines_safe(real_file: str) -> tuple[list[str] | None, _FileId | N
         if text.startswith("\ufeff"):
             text = text[1:]
     except UnicodeDecodeError:
-        return None, file_id, "arquivo binário ou com encoding UTF-8 inválido não permitido em referência de código."
+        if Path(real_file).suffix.lower() in LATIN1_TEXT_EXTENSIONS and not _DISALLOWED_LATIN1_CTRL_RE.search(raw):
+            text = raw.decode("latin-1")
+        else:
+            return None, file_id, "arquivo binário ou com encoding UTF-8 inválido não permitido em referência de código."
     norm = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = norm[:-1].split("\n") if norm.endswith("\n") else (norm.split("\n") if norm else [])
     return lines, file_id, None
@@ -102,7 +108,7 @@ def verify_code_refs_on_disk(
     parsed_refs: list[tuple[str, str, int, int]],
     row_triples: list[tuple[str, tuple[str, int, int], tuple[str, int, int], tuple[str, int, int]]] | None = None,
 ) -> list[str]:
-    """Valida referências físicas em disco (tamanho, UTF-8 estrito, bordas não-vazias) e anti-fachada por inode."""
+    """Valida referências físicas em disco (tamanho, UTF-8 estrito ou latin-1 sem bytes de controle para .int, bordas não-vazias) e anti-fachada por inode."""
     root_real = os.path.realpath(os.path.abspath(os.path.expanduser(str(workspace))))
     errors: list[str] = []
     cache: dict[str, tuple[list[str] | None, _FileId | None, str | None]] = {}

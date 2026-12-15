@@ -12,7 +12,8 @@ from suite.policies.polyglot_ast_guard import validate_polyglot_guard
 from suite.policies.python_ast_guard import validate_python_ast_guard
 
 VALID_ROLES = frozenset({"entity", "value", "policy", "port", "adapter", "service", "controller"})
-CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".cpp", ".h", ".nvgt"})
+CODE_EXTENSIONS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs", ".cpp", ".h", ".nvgt", ".int"})
+LATIN1_TEXT_EXTENSIONS = frozenset({".int"})
 FORBIDDEN_MODULE_STEMS = frozenset({"utils", "util", "helpers", "helper", "common", "shared", "misc"})
 EXEMPT_PATH_PARTS = frozenset(
     {"tests", "test", "__tests__", "scratch", "tools", "node_modules", ".git", "__pycache__", "migrations"}

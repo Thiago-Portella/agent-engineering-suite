@@ -16,7 +16,7 @@ from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
 from suite.adapters.static_analysis_adapter import run_repo_static_checks
 from suite.adapters.verify_command_adapter import _normalize_executable, guard_executable_not_in_workspace, resolve_project_verify_command, sanitize_env_path
 from suite.policies.change_impact_policy import is_dirty_tracked_file
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_test_code_file
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_test_code_file
 from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
 from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.policies.verify_command_policy import detect_zero_test_pass
@@ -41,10 +41,13 @@ _resolve_execution_cwd = resolve_execution_cwd
 def _parse_safe_test_argv(test_command: str) -> list[str]:
     return parse_safe_test_argv(test_command, python_resolver=resolve_real_python_executable)
 
+def _read_code_text(path: Path, fallback_errors: str = "replace") -> str:
+    raw = path.read_bytes()
+    try: return raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError: return (raw.decode("latin-1") if path.suffix.lower() in LATIN1_TEXT_EXTENSIONS else raw.decode("utf-8", errors=fallback_errors)).replace("\r\n", "\n").replace("\r", "\n")
 def read_target_file_snapshot(file_path: str) -> tuple[bool, str]:
     """Lê a existência e o conteúdo textual atual de um arquivo no disco."""
-    target = Path(file_path)
-    return (True, target.read_text(encoding="utf-8", errors="replace")) if target.is_file() else (False, "")
+    return (True, _read_code_text(target, "replace")) if (target := Path(file_path)).is_file() else (False, "")
 
 def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     """Lista arquivos rastreados (código e config/runtime) modificados ou não-rastreados no workspace."""
@@ -101,7 +104,7 @@ def _collect_workspace_test_map(root: Path) -> dict[Path, str]:
             rel_low = rel_posix.lower()
             is_conf = rel_low == "conftest.py" or (rel_low.endswith("/conftest.py") and "src" not in rel_low.split("/")[:-1])
             if f.suffix.lower() in CODE_EXTENSIONS and (is_test_code_file(rel_posix) or is_conf) and f.resolve(strict=False).is_relative_to(root_res) and f.is_file():
-                tmap[f] = f.read_text(encoding="utf-8", errors="ignore")
+                tmap[f] = _read_code_text(f, "ignore")
     return tmap
 
 def _can_run_plain_python_tests(test_map: dict[Path, str]) -> bool:
