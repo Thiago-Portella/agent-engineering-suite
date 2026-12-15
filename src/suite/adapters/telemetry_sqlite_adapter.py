@@ -4,7 +4,6 @@
 import json
 import re
 import sqlite3
-import sys
 import time
 from contextlib import closing
 from pathlib import Path

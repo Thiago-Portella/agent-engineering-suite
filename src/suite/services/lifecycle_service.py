@@ -9,7 +9,7 @@ from suite.adapters.gate_telemetry_adapter import read_top_knowledge_notes, reco
 from suite.adapters.presence_store_adapter import ACTIVE_HEARTBEAT_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.policies.agent_gate_policy import is_safe_readonly_command
+from suite.policies.agent_gate_policy import is_safe_readonly_command, is_smoke_probe_command
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.memory_notes_policy import select_and_format_session_notes
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
@@ -169,7 +169,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
             return {}
         if post_tool_name == "run_command":
             cmd_line = str(tool_args.get("CommandLine") or tool_args.get("command") or "")
-            if is_safe_readonly_command(cmd_line):
+            if not is_smoke_probe_command(cmd_line) and is_safe_readonly_command(cmd_line):
                 return {}
 
     if ev == "pre-tool" and _extract_post_tool_meta(payload)[0] == "read_file":

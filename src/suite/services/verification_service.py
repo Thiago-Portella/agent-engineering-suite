@@ -11,7 +11,7 @@ from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.policies.agent_gate_policy import is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, missing_or_stale_reviews, requires_independent_reviews
+from suite.policies.agent_gate_policy import is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, is_smoke_probe_command, missing_or_stale_reviews, requires_independent_reviews
 from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_dirty_tracked_file, relativize_to_workspace
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
@@ -97,23 +97,22 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
 
     if tool_name == "run_command":
         cmd_line = str(args.get("CommandLine") or args.get("command") or "")
-        if is_safe_readonly_command(cmd_line) or is_full_verification_command(cmd_line):
-            vstore.save_pre_command_snapshot(conv_id, [])
-            return {"decision": "allow"}
+        if not is_smoke_probe_command(cmd_line):
+            if is_safe_readonly_command(cmd_line):
+                return {"decision": "allow"}
+            if is_full_verification_command(cmd_line):
+                vstore.save_pre_command_snapshot(conv_id, [])
+                return {"decision": "allow"}
         tstate = vstore.get_tree_state(root_id)
         entries, _ = vstore.compute_candidate_entries_and_digest(collect_shell_watch_files(tstate, workspaces), workspace=ws_base)
         vstore.save_pre_command_snapshot(conv_id, [("__armed__", "1"), *entries])
         return {"decision": "allow"}
 
-    if tool_name not in EDIT_TOOLS:
-        return {"decision": "allow"}
-
+    if tool_name not in EDIT_TOOLS: return {"decision": "allow"}
     file_path = str(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "")
-    if not file_path or is_artifact_path(file_path, str(payload.get("artifactDirectoryPath") or "")):
-        return {"decision": "allow"}
+    if not file_path or is_artifact_path(file_path, str(payload.get("artifactDirectoryPath") or "")): return {"decision": "allow"}
     rel_path = _rel(file_path, ws_base, repo_root if workspaces else "")
-    if not is_dirty_tracked_file(rel_path):
-        return {"decision": "allow"}
+    if not is_dirty_tracked_file(rel_path): return {"decision": "allow"}
     _, suffix, _ = extract_stem_and_suffix(rel_path)
     file_exists, existing_text = read_target_file_snapshot(file_path)
     is_new = not file_exists
@@ -210,8 +209,9 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
     touched = list(tstate.get("touched_files") or [])
     new_prod = list(tstate.get("new_prod_files") or [])
     _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files, workspace=ws_base)
-    digest_changed = bool(touched) and (tstate.get("last_verified_digest") != current_digest)
-    if dirty_code or digest_changed:
+    verified_dig = str(tstate.get("last_verified_digest") or "")
+    static_smoke_ok = bool(tstate.get("last_verified_static_passed")) and bool(tstate.get("last_verified_smoke_passed"))
+    if dirty_code or (bool(candidate_files) and not (bool(verified_dig) and verified_dig == current_digest and static_smoke_ok)):
         stack_id, dev_py = detect_workspace_stack(workspaces, touched or candidate_files)
         suggested = suggest_verification_command(stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py")
         return {

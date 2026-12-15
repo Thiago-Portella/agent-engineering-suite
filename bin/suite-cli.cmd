@@ -23,10 +23,10 @@ set "READY_SHA="
 for /f "usebackq delims=" %%H in ("%DATA_DIR%\.venv\.ready_sha256") do set "READY_SHA=%%H"
 set "REQ_SHA="
 for /f "usebackq delims=" %%E in ("%PLUGIN_ROOT%\requirements.sha256") do set "REQ_SHA=%%E"
-if defined READY_SHA if "%READY_SHA%"=="%REQ_SHA%" (
-    "%DATA_DIR%\.venv\Scripts\python.exe" -B "%PLUGIN_ROOT%\src\suite\controllers\suite_cli.py" %*
-    exit /b %ERRORLEVEL%
-)
+if not defined READY_SHA goto find_python
+if not "%READY_SHA%"=="%REQ_SHA%" goto find_python
+"%DATA_DIR%\.venv\Scripts\python.exe" -B "%PLUGIN_ROOT%\src\suite\controllers\suite_cli.py" %*
+exit /b %ERRORLEVEL%
 :find_python
 set "PY_CMD="
 for /f "delims=" %%P in ('where py.exe 2^>nul') do if not defined PY_CMD set "PY_CMD=py -3"

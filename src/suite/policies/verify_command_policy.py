@@ -56,9 +56,37 @@ _ALLOWED_RUNNERS = frozenset(
         "ctest",
         "nvgt",
         "suite-cli",
+        "ruff",
+        "mypy",
+        "pyright",
+        "eslint",
+        "tsc",
+        "biome",
+        "golangci-lint",
+        "flake8",
+        "pylint",
+        "clippy",
     }
 )
-_INTERPRETER_RUNNERS = frozenset({"python", "python3", "py", "node"})
+_INTERPRETER_RUNNERS = frozenset({"python", "python3", "py", "node", "bun"})
+_JS_EVAL_RUNNERS = frozenset({"node", "bun"})
+_JS_PRELOAD_FLAGS = frozenset(
+    {
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--require",
+        "-r",
+        "--preload",
+        "--run",
+        "--test-reporter",
+        "--test-global-setup",
+        "--env-file",
+        "--env-file-if-exists",
+    }
+)
+_NPM_CALL_RUNNERS = frozenset({"npm", "npx"})
+_ALLOWED_RUNNER_INLINE_EXCEPTIONS = frozenset({("nvgt", "-c"), ("go", "-C"), ("python", "-E"), ("python3", "-E"), ("py", "-E")})
 _VERSION_ONLY_FLAGS = frozenset({"-v", "--version"})
 _INLINE_EXEC_FLAGS = frozenset(
     {
@@ -76,13 +104,13 @@ _INLINE_EXEC_FLAGS = frozenset(
     }
 )
 _INLINE_EXEC_EQ_PREFIXES = (
+    "-c=",
+    "-e=",
     "--eval=",
     "--print=",
     "-command=",
     "-enc=",
     "-encodedcommand=",
-    "-c=",
-    "-e=",
     "-ec=",
     "-ep=",
 )
@@ -120,22 +148,29 @@ def _is_forbidden_inline_flag(raw_token: str, runner_base: str) -> bool:
     """Detecta flags de execução inline exatas, com '=', prefixo /c /k ou combinadas em flags curtas."""
     tok = raw_token.strip()
     low = tok.lower()
+    if (runner_base, tok) in _ALLOWED_RUNNER_INLINE_EXCEPTIONS:
+        return False
     if low in _INLINE_EXEC_FLAGS or any(low.startswith(pref) for pref in _INLINE_EXEC_EQ_PREFIXES):
         return True
     if low.startswith(("/c", "/k")):
         return True
+    if runner_base in _NPM_CALL_RUNNERS and low.partition("=")[0] == "--call":
+        return True
     # Bloqueia payloads colados diretamente em -c... ou -e... (ex.: -c"...", -e1+1).
     if len(low) > 2 and low[0] == "-" and low[1] in ("c", "e"):
         return True
-    # Em node, -p / -p=... / -p... avaliam e imprimem expressões inline; em pytest, -p seleciona/desativa plugins.
-    if runner_base == "node" and (low == "-p" or low.startswith("-p=") or (len(low) > 2 and low[0] == "-" and low[1] == "p")):
-        return True
-    # Em interpretadores Python/Node, rejeita flags curtas combinadas contendo c/e (e p apenas em node).
+    # Em node/bun, -p/-r, flags de preload/env/inspector/test-global-setup e URIs data: abrem execução arbitrária ou debugger.
+    if runner_base in _JS_EVAL_RUNNERS:
+        flag_base = low.partition("=")[0]
+        flag_norm = flag_base.replace("_", "-") if flag_base.startswith("--") else flag_base
+        if low.startswith(("-p", "-r")) or flag_norm in _JS_PRELOAD_FLAGS or flag_norm.startswith("--inspect") or "data:" in low:
+            return True
+    # Em interpretadores Python/Node/Bun, rejeita flags curtas combinadas contendo c/e (e p/r apenas em node/bun).
     if runner_base in _INTERPRETER_RUNNERS:
         cluster = _SHORT_LEADING_LETTERS_RE.match(tok)
         if cluster:
             letters = cluster.group(1).lower()
-            forbidden_letters = ("c", "e", "p") if runner_base == "node" else ("c", "e")
+            forbidden_letters = ("c", "e", "p", "r") if runner_base in _JS_EVAL_RUNNERS else ("c", "e")
             if any(ch in letters for ch in forbidden_letters):
                 return True
     return False
@@ -173,6 +208,16 @@ def validate_verify_cmd_tokens(tokens: list[str] | tuple[str, ...]) -> tuple[boo
         if _is_forbidden_inline_flag(raw_token, runner_base):
             return False, f"verify_cmd rejeitado: flag de execução inline '{raw_token}' não é permitida."
 
+    return True, ""
+
+
+def validate_static_cmd_tokens(tokens: list[str] | tuple[str, ...]) -> tuple[bool, str]:
+    """Valida tokens de static_check_cmd reaproveitando a allowlist anti-shell e exigindo executável nu."""
+    ok, reason = validate_verify_cmd_tokens(tokens)
+    if not ok:
+        return False, reason
+    if any(sep in tokens[0].strip() for sep in ("/", "\\", ":", "..")):
+        return False, f"static_check_cmd rejeitado: executável '{tokens[0]}' deve ser nome nu sem caminho."
     return True, ""
 
 

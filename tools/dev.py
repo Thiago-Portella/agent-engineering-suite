@@ -21,6 +21,7 @@ from suite.policies.python_ast_guard import validate_python_ast_guard
 from suite.policies.test_speed_policy import audit_test_speed_antipatterns, evaluate_pytest_durations_output
 from suite.policies.update_schedule_policy import compute_requirements_digest
 from suite.services.project_db_service import project_query
+from suite.services.smoke_probe_service import run_repo_static_gate
 from suite.services.task_workspace_service import audit_markdown_links
 
 VALID_ROLES = {"entity", "value", "policy", "port", "adapter", "service", "controller"}
@@ -204,6 +205,11 @@ def cmd_check() -> int:
     if errors:
         for err in errors:
             print(f"[CHECK FAIL] {err}")
+        return 1
+    static_res = run_repo_static_gate(str(ROOT), "python")
+    if not static_res.get("ok"):
+        detail = str(static_res.get("error") or static_res.get("failures") or "falha desconhecida")
+        print(f"[CHECK FAIL] Análise estática falhou: {detail}")
         return 1
     rc = run_all_tests()
     if rc != 0:

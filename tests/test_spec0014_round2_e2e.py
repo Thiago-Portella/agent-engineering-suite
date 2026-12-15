@@ -50,7 +50,7 @@ def test_c3_e2e_nvgt_workspace_verification_positive_and_negative(
     )
     assert res_ok["ok"] is True
     assert res_ok["mutants_survived"] == 0
-    assert captured == [["nvgt", "tests/run_all_tests.nvgt", "--headless"]]
+    assert len(captured) == 1 and Path(captured[0][0]).stem.lower() == "nvgt" and captured[0][1:] == ["tests/run_all_tests.nvgt", "--headless"]
     assert "pytest" not in res_ok["command"].lower()
     assert res_ok["command"] == "nvgt tests/run_all_tests.nvgt --headless"
 

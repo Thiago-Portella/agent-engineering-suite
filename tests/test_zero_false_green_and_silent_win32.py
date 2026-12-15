@@ -2,7 +2,6 @@
 """Testes determinísticos 1-para-1 dos Cenários 7 a 11 (Spec 0002): Zero-Falso-Verde, Revisões Assinadas, Sandbox Read-Only, Shell Diff + Mutação e Zero Janela."""
 
 import ast
-import json
 import subprocess
 import sys
 from pathlib import Path

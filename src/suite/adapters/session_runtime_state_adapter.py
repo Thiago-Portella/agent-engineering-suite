@@ -1,7 +1,6 @@
 # Role: adapter
 """Adaptador SQLite WAL para flags efêmeros de sessão e detecção segura de workspace de projeto."""
 
-import os
 import sqlite3
 import time
 from collections.abc import Callable, Iterator

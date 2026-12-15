@@ -46,13 +46,11 @@ def test_c1_verify_receipt_valid_after_verify_and_invalid_after_edit(tmp_path: P
     vstore.mark_tree_dirty("r-c1", str(mod), is_new_file=False, repo_root=str(ws))
 
     monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: "python")
-    calls = 0
 
     def fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-        nonlocal calls
-        calls += 1
-        # 1ª chamada = suíte completa passa; chamadas seguintes = mutantes mortos
-        return _completed(0, "3 passed in 0.02s\n") if calls == 1 else _completed(1, "1 failed\n")
+        # Análise estática e suíte completa passam; ensaios de mutação via pytest matam o mutante
+        is_mut = "-m" in argv and "pytest" in argv and any("test_rules.py" in str(a) for a in argv)
+        return _completed(1, "1 failed\n") if is_mut else _completed(0, "3 passed in 0.02s\n")
 
     monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", fake_run)
     res = verify_workspace_suite(str(ws), conv_id="r-c1")
@@ -62,6 +60,8 @@ def test_c1_verify_receipt_valid_after_verify_and_invalid_after_edit(tmp_path: P
     assert "verify_receipt" in status_ok
     receipt = status_ok["verify_receipt"]
     assert receipt["valid"] is True
+    assert receipt["static_passed"] is True
+    assert receipt["smoke_passed"] is True
     assert receipt["files_digest"] == status_ok["files_digest"] and receipt["files_digest"] != ""
     assert float(receipt["verified_at"]) > 0.0
     assert str(receipt["command"]).strip() != ""

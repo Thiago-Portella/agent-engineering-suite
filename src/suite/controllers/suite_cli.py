@@ -3,6 +3,7 @@
 """CLI espelho multiplataforma falando exclusivamente com a camada service."""
 
 import argparse
+import functools
 import json
 import sys
 from pathlib import Path
@@ -14,6 +15,7 @@ if str(SRC_DIR) not in sys.path:
 
 from suite.controllers.checkpoint_cli_controller import dispatch_checkpoint_cli, register_checkpoint_subparser
 from suite.controllers.eval_cli_controller import dispatch_eval_cli, register_eval_subparser
+from suite.controllers.smoke_cli_controller import dispatch_smoke_cli, register_smoke_subparser
 from suite.controllers.project_cli_controller import (
     dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
 )
@@ -37,9 +39,18 @@ def _emit_status(res: dict[str, Any], ok_key: str = "ok") -> int:
     return 0 if res.get(ok_key) else 1
 
 
+class _NoAbbrevParser(argparse.ArgumentParser):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
+
+_NO_ABBREV_PARSER = functools.partial(_NoAbbrevParser, allow_abbrev=False)
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="suite-cli", description="Agent Engineering Suite CLI")
-    sub = parser.add_subparsers(dest="cmd", required=True)
+    parser = _NoAbbrevParser(prog="suite-cli", description="Agent Engineering Suite CLI", allow_abbrev=False)
+    sub = parser.add_subparsers(dest="cmd", required=True, parser_class=_NO_ABBREV_PARSER)
 
     sub.add_parser("status", help="Exibe diagnóstico completo da suíte, .venv e auto-updater")
     sub.add_parser("bootstrap-venv", help="Provisiona, auto-repara ou sincroniza $PLUGIN_DATA/.venv")
@@ -48,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--now", action="store_true", help="Ignora janela de 24h e força checagem imediata")
 
     p_pres = sub.add_parser("presence", help="Comandos da malha de coordenação multi-agente")
-    pres_sub = p_pres.add_subparsers(dest="presence_cmd", required=True)
+    pres_sub = p_pres.add_subparsers(dest="presence_cmd", required=True, parser_class=_NO_ABBREV_PARSER)
     p_pstat = pres_sub.add_parser("status")
     p_pstat.add_argument("--workspace", default=".")
     p_pstat.add_argument("--conv-id", default="")
@@ -85,7 +96,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_mut.add_argument("--fast", action="store_true", help="Interrompe no primeiro mutante sobrevivente com corte rápido")
 
     p_tel = sub.add_parser("telemetry", help="Utilitários do arquiteto de telemetria MCP")
-    tel_sub = p_tel.add_subparsers(dest="tel_cmd", required=True)
+    tel_sub = p_tel.add_subparsers(dest="tel_cmd", required=True, parser_class=_NO_ABBREV_PARSER)
     p_scan = tel_sub.add_parser("scan")
     p_scan.add_argument("project_dir", default=".", nargs="?")
     p_mig = tel_sub.add_parser("migrate-jsonl")
@@ -103,7 +114,7 @@ def _build_parser() -> argparse.ArgumentParser:
     register_tasks_subparser(sub)
 
     p_tmp = sub.add_parser("tmp", help="Limpeza segura de artefatos temporários em .tmp/")
-    tmp_sub = p_tmp.add_subparsers(dest="tmp_cmd", required=True)
+    tmp_sub = p_tmp.add_subparsers(dest="tmp_cmd", required=True, parser_class=_NO_ABBREV_PARSER)
     p_tclean = tmp_sub.add_parser("clean")
     p_tclean.add_argument("--workspace", default=".")
     p_tclean.add_argument("--external-days", type=int, default=7)
@@ -115,7 +126,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--workspace", default=".")
 
     p_sess = sub.add_parser("session", help="Gerenciamento de session bundles em .tmp/sessions/")
-    sess_sub = p_sess.add_subparsers(dest="sess_cmd", required=True)
+    sess_sub = p_sess.add_subparsers(dest="sess_cmd", required=True, parser_class=_NO_ABBREV_PARSER)
     for scmd in ("init", "update", "close"):
         sp = sess_sub.add_parser(scmd)
         sp.add_argument("--workspace", default=".")
@@ -142,6 +153,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     register_checkpoint_subparser(sub)
     register_eval_subparser(sub)
+    register_smoke_subparser(sub)
     register_project_subparser(sub)
     return parser
 
@@ -202,6 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     eval_rc = dispatch_eval_cli(args)
     if eval_rc is not None:
         return eval_rc
+    smoke_rc = dispatch_smoke_cli(args)
+    if smoke_rc is not None:
+        return smoke_rc
     if args.cmd == "project":
         return _run_guarded(lambda: dispatch_project_cli(args))
     if args.cmd == "tasks":

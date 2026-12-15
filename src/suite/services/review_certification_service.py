@@ -108,6 +108,9 @@ def verify_workspace_suite(workspace: str = ".", conv_id: str = "default") -> di
             str(res.get("command") or ""),
             digest,
             mutants_survived=int(res.get("mutants_survived", 0)),
+            static_passed=bool(res.get("static_passed", True)),
+            smoke_passed=bool(res.get("smoke_passed", True)),
+            smoke_cmd=str(res.get("smoke_cmd") or ""),
         )
     else:
         _record_certification_block(workspace, "verify", str(res.get("error", "")), "failed")
@@ -187,6 +190,9 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
             rel_touched, rel_new_prod, sensitive_paths=sensitive_paths, changed_lines_by_file=changed_lines
         )
     missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest) if needs_rev else []
+    has_verified = bool(tstate.get("last_verified_digest"))
+    static_ok = has_verified and bool(tstate.get("last_verified_static_passed", False))
+    smoke_ok = has_verified and bool(tstate.get("last_verified_smoke_passed", False))
     return {
         "root_session_id": root_id,
         "agent_role": role,
@@ -197,11 +203,14 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         "touched_files": tstate["touched_files"],
         "new_prod_files": tstate["new_prod_files"],
         "verify_receipt": {
-            "valid": (not tstate["dirty_code"]) and bool(tstate["last_verified_digest"]) and (tstate["last_verified_digest"] == digest),
+            "valid": (not tstate["dirty_code"]) and has_verified and (tstate["last_verified_digest"] == digest) and static_ok and smoke_ok,
             "verified_at": tstate["last_verified_ts"],
             "command": tstate["last_verified_cmd"],
             "files_digest": tstate["last_verified_digest"],
             "mutants_survived": int(tstate.get("last_verified_mutants_survived", 0)),
+            "static_passed": static_ok,
+            "smoke_passed": smoke_ok,
+            "smoke_cmd": str(tstate.get("last_verified_smoke_cmd") or ""),
         },
     }
 

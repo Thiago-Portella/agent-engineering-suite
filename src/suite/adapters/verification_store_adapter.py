@@ -64,10 +64,13 @@ class VerificationStoreAdapter:
                 "root_session_id": root_id, "repo_root": "", "dirty_code": False,
                 "new_prod_files": [], "touched_files": [], "pre_cmd_snapshot": [],
                 "last_edit_ts": 0.0, "last_verified_ts": 0.0, "last_verified_cmd": "",
-                "last_verified_digest": "", "last_verified_mutants_survived": 0, "async_wait_ts": 0.0,
-                "active_spec_id": "", "verdicts": vmap,
+                "last_verified_digest": "", "last_verified_mutants_survived": 0,
+                "last_verified_static_passed": False, "last_verified_smoke_passed": False, "last_verified_smoke_cmd": "",
+                "async_wait_ts": 0.0, "active_spec_id": "", "verdicts": vmap,
             }
         cols = set(row.keys())
+        static_raw = row["last_verified_static_passed"] if "last_verified_static_passed" in cols else None
+        smoke_raw = row["last_verified_smoke_passed"] if "last_verified_smoke_passed" in cols else None
         return {
             "root_session_id": root_id, "repo_root": row["repo_root"], "dirty_code": bool(row["dirty_code"]),
             "new_prod_files": json.loads(row["new_prod_files_json"] or "[]"),
@@ -76,6 +79,9 @@ class VerificationStoreAdapter:
             "last_edit_ts": float(row["last_edit_ts"] or 0.0), "last_verified_ts": float(row["last_verified_ts"] or 0.0),
             "last_verified_cmd": row["last_verified_cmd"], "last_verified_digest": row["last_verified_digest"],
             "last_verified_mutants_survived": int(row["last_verified_mutants_survived"] or 0) if "last_verified_mutants_survived" in cols else 0,
+            "last_verified_static_passed": False if static_raw is None else bool(static_raw),
+            "last_verified_smoke_passed": False if smoke_raw is None else bool(smoke_raw),
+            "last_verified_smoke_cmd": str(row["last_verified_smoke_cmd"] or "") if "last_verified_smoke_cmd" in cols else "",
             "async_wait_ts": float(row["async_wait_ts"] or 0.0),
             "active_spec_id": str(row["active_spec_id"] or "") if "active_spec_id" in cols else "",
             "verdicts": vmap,
@@ -85,11 +91,7 @@ class VerificationStoreAdapter:
         """Vincula a árvore de sessão à spec ativa em trabalho."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         with self._immediate_tx() as conn:
-            conn.execute(
-                "INSERT INTO verification_trees (root_session_id, active_spec_id) VALUES (?, ?) "
-                "ON CONFLICT(root_session_id) DO UPDATE SET active_spec_id = excluded.active_spec_id",
-                (root_id, (spec_id or "").strip()),
-            )
+            conn.execute("INSERT INTO verification_trees (root_session_id, active_spec_id) VALUES (?, ?) ON CONFLICT(root_session_id) DO UPDATE SET active_spec_id = excluded.active_spec_id", (root_id, (spec_id or "").strip()))
 
     def set_async_wait(self, conv_id: str, armed: bool = True) -> None:
         """Arma ou desarma a janela de espera assíncrona reativa da árvore."""
@@ -101,11 +103,7 @@ class VerificationStoreAdapter:
                 return
         with self._immediate_tx() as conn:
             if armed:
-                conn.execute(
-                    "INSERT INTO verification_trees (root_session_id, async_wait_ts) VALUES (?, ?) "
-                    "ON CONFLICT(root_session_id) DO UPDATE SET async_wait_ts = excluded.async_wait_ts",
-                    (root_id, time.time()),
-                )
+                conn.execute("INSERT INTO verification_trees (root_session_id, async_wait_ts) VALUES (?, ?) ON CONFLICT(root_session_id) DO UPDATE SET async_wait_ts = excluded.async_wait_ts", (root_id, time.time()))
             else:
                 conn.execute("UPDATE verification_trees SET async_wait_ts = 0.0 WHERE root_session_id = ? AND async_wait_ts > 0.0", (root_id,))
 
@@ -138,8 +136,7 @@ class VerificationStoreAdapter:
         """Retorna True se outro chat de topo ativo registrou escrita neste arquivo nos últimos ttl_sec."""
         if not file_path:
             return False
-        target_nc = os.path.normcase(str(Path(file_path).resolve(strict=False)))
-        cutoff = time.time() - ttl_sec
+        target_nc, cutoff = os.path.normcase(str(Path(file_path).resolve(strict=False))), time.time() - ttl_sec
         with closing(self.store.connect()) as conn:
             rows = conn.execute(
                 "SELECT f.repo_root, f.rel_path FROM agent_touched_files f JOIN agent_sessions s ON s.conversation_id = f.conversation_id "
@@ -158,8 +155,7 @@ class VerificationStoreAdapter:
     ) -> str:
         """Marca a árvore como suja em transação BEGIN IMMEDIATE única (reiniciando lote pós-commit quando limpo)."""
         root_id, _ = self.resolve_tree_identity(conv_id)
-        norm_path = str(Path(file_path).resolve(strict=False))
-        now = time.time()
+        norm_path, now = str(Path(file_path).resolve(strict=False)), time.time()
         with self._immediate_tx() as conn:
             row = conn.execute(
                 "SELECT dirty_code, new_prod_files_json, touched_files_json, pre_cmd_snapshot_json, last_verified_ts, last_verified_cmd, last_verified_digest "
@@ -195,15 +191,21 @@ class VerificationStoreAdapter:
         with self._immediate_tx() as conn:
             conn.execute("INSERT INTO verification_trees (root_session_id, pre_cmd_snapshot_json) VALUES (?, ?) ON CONFLICT(root_session_id) DO UPDATE SET pre_cmd_snapshot_json = excluded.pre_cmd_snapshot_json", (root_id, json.dumps(entries, ensure_ascii=False)))
 
-    def mark_tree_verified(self, conv_id: str, command: str, files_digest: str, mutants_survived: int = 0) -> None:
+    def mark_tree_verified(
+        self, conv_id: str, command: str, files_digest: str, mutants_survived: int = 0,
+        *, static_passed: bool = True, smoke_passed: bool = True, smoke_cmd: str = "",
+    ) -> None:
         """Limpa dirty_code apenas após execução confirmada com exit 0 e assina o digest verificado."""
         root_id, _ = self.resolve_tree_identity(conv_id)
         with self._immediate_tx() as conn:
             conn.execute(
-                "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, last_verified_mutants_survived, async_wait_ts) "
-                "VALUES (?, 0, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
-                "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest, last_verified_mutants_survived = excluded.last_verified_mutants_survived",
-                (root_id, time.time(), command[:300], files_digest, int(mutants_survived)),
+                "INSERT INTO verification_trees (root_session_id, dirty_code, last_verified_ts, last_verified_cmd, last_verified_digest, "
+                "last_verified_mutants_survived, last_verified_static_passed, last_verified_smoke_passed, last_verified_smoke_cmd, async_wait_ts) "
+                "VALUES (?, 0, ?, ?, ?, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET dirty_code = 0, async_wait_ts = 0.0, "
+                "last_verified_ts = excluded.last_verified_ts, last_verified_cmd = excluded.last_verified_cmd, last_verified_digest = excluded.last_verified_digest, "
+                "last_verified_mutants_survived = excluded.last_verified_mutants_survived, last_verified_static_passed = excluded.last_verified_static_passed, "
+                "last_verified_smoke_passed = excluded.last_verified_smoke_passed, last_verified_smoke_cmd = excluded.last_verified_smoke_cmd",
+                (root_id, time.time(), command[:300], files_digest, int(mutants_survived), int(bool(static_passed)), int(bool(smoke_passed)), str(smoke_cmd or "")[:300]),
             )
 
     def compute_candidate_entries_and_digest(self, candidate_paths: list[str], workspace: str | Path | None = None) -> tuple[list[tuple[str, str]], str]:

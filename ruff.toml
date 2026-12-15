@@ -1,0 +1,7 @@
+exclude = [".git", ".tmp", ".agents", ".venv", "venv", "__pycache__"]
+
+[lint]
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+"skills/*/scripts/*.py" = ["F821", "F704"]
