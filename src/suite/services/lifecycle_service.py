@@ -9,11 +9,16 @@ from suite.adapters.gate_telemetry_adapter import read_top_knowledge_notes, reco
 from suite.adapters.presence_store_adapter import ACTIVE_HEARTBEAT_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.policies.agent_gate_policy import is_safe_readonly_command, is_smoke_probe_command
+from suite.policies.agent_gate_policy import (
+    is_background_workflow_launch,
+    is_safe_readonly_command,
+    is_smoke_probe_command,
+)
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.memory_notes_policy import select_and_format_session_notes
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import is_canonical_subpath
+from suite.services.checkpoint_service import ensure_session_auto_checkpoint
 from suite.services.jit_memory_service import attach_pre_tool_jit_notes, build_pre_tool_jit_response
 from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
@@ -209,14 +214,16 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         if gate_res.get("decision") == "deny":
             _record_hook_block(payload, "pre_tool", gate_res)
             return gate_res
+        ensure_session_auto_checkpoint(payload, store=store)
         record_approved_pre_tool_activity(payload, store=store)
         _capture_active_spec_from_pre_tool(payload, store)
         return attach_pre_tool_jit_notes(payload, gate_res, store=store)
 
     if ev == "post-tool":
-        presence.on_post_tool_use(payload)
+        post_res = presence.on_post_tool_use(payload)
         if post_tool_name in {"run_workflow", "swarm"}:
-            _disarm_parent_async_wait_if_no_active_children(payload, store, allow_root=True)
+            if not post_res.get("background_workflow") and not is_background_workflow_launch(payload):
+                _disarm_parent_async_wait_if_no_active_children(payload, store, allow_root=True)
             return {}
         touched_signal: list[bool] = []
         res = process_post_tool_gate(payload, store=store, touched_signal=touched_signal)

@@ -1,24 +1,23 @@
 # Role: service
 """Serviço de orquestração para checkpoints Git isolados, rewind reversível e auto-worktree."""
 
+import re
 import time
 from typing import Any, Iterable
 
-from suite.adapters.git_checkpoint_adapter import (
-    delete_checkpoint_ref,
-    list_checkpoint_refs,
-    rewind_to_checkpoint_ref,
-    save_checkpoint_ref,
-)
-from suite.adapters.git_worktree_adapter import (
-    ensure_session_worktree,
-    is_path_in_session_worktree,
-    list_managed_worktrees,
-    remove_managed_worktree,
-    resolve_git_repo_root,
-)
+from suite.adapters.git_checkpoint_adapter import delete_checkpoint_ref, list_checkpoint_refs, rewind_to_checkpoint_ref, save_checkpoint_ref
+from suite.adapters.git_worktree_adapter import ensure_session_worktree, is_path_in_session_worktree, list_managed_worktrees, remove_managed_worktree, resolve_git_repo_root
+from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
+from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.repo_root_adapter import canonicalize_fs_path, has_git_marker, is_artifact_path, is_existing_regular_file_within_root, resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import run_silent
-from suite.policies.checkpoint_policy import build_checkpoint_ref, plan_checkpoint_and_worktree_cleanup
+from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL, DEFAULT_MAX_AUTO_CHECKPOINTS, build_checkpoint_ref, plan_auto_checkpoint_cap, plan_checkpoint_and_worktree_cleanup
+from suite.policies.path_identity_policy import is_canonical_subpath
+
+_AUTO_CHECKPOINT_WRITE_TOOLS: frozenset[str] = frozenset({
+    "write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content",
+})
 
 
 def auto_provision_worktree_on_collision(
@@ -211,3 +210,119 @@ def dispatch_checkpoint_tool(
             "Use save, list, rewind, worktree_ensure, worktree_list, worktree_remove ou delete."
         ),
     }
+
+
+def _extract_write_tool_and_path(payload: dict[str, Any]) -> tuple[str, str]:
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    if not tc and isinstance(payload.get("tool_call"), dict):
+        tc = payload["tool_call"]
+    name = str(tc.get("name") or payload.get("tool_name") or payload.get("toolName") or payload.get("tool") or "").strip().lower()
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else (payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {})
+    path = str(args.get("Path") or args.get("TargetFile") or args.get("file_path") or args.get("path") or "").strip()
+    return name, path
+
+
+def _is_abs_or_home_path(raw: str) -> bool:
+    text = raw.strip()
+    return bool(text) and (text.startswith(("/", "\\", "~")) or (len(text) >= 2 and text[0].isalpha() and text[1] == ":"))
+
+
+def _resolve_checkpoint_repo_and_target(payload: dict[str, Any], target_path: str) -> tuple[str, str]:
+    workspaces = [str(w).strip() for w in (payload.get("workspacePaths") or []) if w and str(w).strip()]
+    if not _is_abs_or_home_path(target_path) and workspaces:
+        ws = workspaces[0]
+        ws_canon = canonicalize_fs_path(ws)
+        resolved = canonicalize_fs_path(f"{ws.rstrip('/\\\\')}/{target_path}")
+        if not ws_canon or not is_canonical_subpath(resolved, ws_canon):
+            return "", ""
+        repo_root, _ = resolve_repo_root([ws])
+        return (repo_root if is_canonical_subpath(resolved, repo_root) else ws_canon), resolved
+
+    resolved = canonicalize_fs_path(target_path)
+    if not resolved:
+        return "", ""
+    matched_ws, best_len = "", -1
+    for ws in workspaces:
+        ws_canon = canonicalize_fs_path(ws)
+        if ws_canon and is_canonical_subpath(resolved, ws_canon) and len(ws_canon) > best_len:
+            best_len, matched_ws = len(ws_canon), ws
+    if matched_ws:
+        ws_canon = canonicalize_fs_path(matched_ws)
+        repo_root, _ = resolve_repo_root([matched_ws])
+        return (repo_root if is_canonical_subpath(resolved, repo_root) else ws_canon), resolved
+    repo_root, _ = resolve_repo_root([resolved])
+    return repo_root, resolved
+
+
+def _sanitize_sid_raw(raw: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", str(raw or "")).strip("-")[:48]
+
+
+def _prune_excess_auto_checkpoints(
+    repo_root: str, jit_state: JitNotesStateAdapter, safe_sid: str, *, max_auto_refs: int, runner: Any,
+) -> int:
+    pruned_count = 0
+    try:
+        refs = list_checkpoint_refs(repo_root, runner=runner)
+        active_ids = {cid for s in jit_state.list_active_root_session_ids() if (cid := _sanitize_sid_raw(s))} | {safe_sid}
+        to_prune = plan_auto_checkpoint_cap(refs, max_auto_refs=max_auto_refs, active_session_ids=active_ids)
+    except Exception as exc:
+        append_diagnostic_log("auto_checkpoint", f"Falha ao planejar retenção em {repo_root}: {exc}")
+        return 0
+    for item in to_prune:
+        target_ref = str(item.get("ref") or "")
+        if not target_ref:
+            continue
+        try:
+            del_res = delete_checkpoint_ref(repo_root, target_ref, runner=runner)
+            if del_res.get("ok"):
+                pruned_count += 1
+            else:
+                append_diagnostic_log("auto_checkpoint", f"Falha ao podar ref {target_ref}: {del_res.get('error') or ''}")
+        except Exception as exc:
+            append_diagnostic_log("auto_checkpoint", f"Exceção ao podar ref {target_ref}: {exc}")
+    return pruned_count
+
+
+def ensure_session_auto_checkpoint(
+    payload: dict[str, Any], *, store: PresenceStoreAdapter | None = None,
+    max_auto_refs: int = DEFAULT_MAX_AUTO_CHECKPOINTS, runner: Any = run_silent,
+) -> dict[str, Any]:
+    """Cria auto-checkpoint silencioso 1x/(sessão, repo) antes da 1ª edição em arquivo existente."""
+    try:
+        tool_name, target_path = _extract_write_tool_and_path(payload)
+        artifact_dir = str(payload.get("artifactDirectoryPath") or "")
+        if tool_name not in _AUTO_CHECKPOINT_WRITE_TOOLS or not target_path or is_artifact_path(target_path, artifact_dir):
+            return {"ok": True, "skipped": True, "reason": "not_eligible"}
+        repo_root, resolved_target = _resolve_checkpoint_repo_and_target(payload, target_path)
+        if not repo_root or not resolved_target or is_artifact_path(resolved_target, artifact_dir):
+            return {"ok": True, "skipped": True, "reason": "not_eligible"}
+        if not has_git_marker(repo_root):
+            return {"ok": True, "skipped": True, "reason": "not_git_repo"}
+        if not is_canonical_subpath(resolved_target, repo_root):
+            return {"ok": True, "skipped": True, "reason": "not_eligible"}
+        conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+        jit_state = JitNotesStateAdapter(store or PresenceStoreAdapter())
+        root_id = jit_state.resolve_root_session_id(conv_id)
+        repo_key = canonicalize_fs_path(repo_root) or repo_root
+        if jit_state.has_auto_checkpoint(root_id, repo_key):
+            return {"ok": True, "skipped": True, "reason": "already_taken"}
+        if not is_existing_regular_file_within_root(resolved_target, repo_root):
+            return {"ok": True, "skipped": True, "reason": "new_file"}
+        if not jit_state.claim_auto_checkpoint(root_id, repo_key):
+            return {"ok": True, "skipped": True, "reason": "already_taken"}
+        safe_sid = _sanitize_sid_raw(root_id) or "default"
+        res = save_checkpoint_ref(repo_root, safe_sid, AUTO_SESSION_LABEL, runner=runner)
+        if res.get("ok"):
+            ref_name = str(res.get("ref") or "")
+            jit_state.finalize_auto_checkpoint(root_id, repo_key, ref_name=ref_name, status="saved")
+            pruned = _prune_excess_auto_checkpoints(repo_root, jit_state, safe_sid, max_auto_refs=max_auto_refs, runner=runner)
+            return {"ok": True, "created": True, "ref": ref_name, "pruned": pruned}
+        status = "skipped" if res.get("skipped") else "failed"
+        err_msg = str(res.get("error") or "")
+        jit_state.finalize_auto_checkpoint(root_id, repo_key, ref_name="", status=status)
+        append_diagnostic_log("auto_checkpoint", f"Auto-checkpoint {status} em {repo_root}: {err_msg}")
+        return {"ok": False, "skipped": bool(res.get("skipped")), "error": err_msg}
+    except Exception as exc:
+        append_diagnostic_log("auto_checkpoint", f"Falha defensiva em ensure_session_auto_checkpoint: {exc}")
+        return {"ok": False, "skipped": True, "error": str(exc)}

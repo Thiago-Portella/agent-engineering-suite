@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import json, re, sqlite3
+import json, logging, re, sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
@@ -17,11 +17,22 @@ from suite.adapters.review_tx_validation_adapter import (
     matches_cohesion_override as _matches_cohesion_override,
     recheck_spec_approval_tx,
 )
+from suite.policies.memory_notes_policy import normalize_path_globs
 from suite.policies.project_schema_ddl import PROJECT_SCHEMA_COLUMN_MIGRATIONS
-from suite.policies.project_sql_policy import VALID_CRITERION_STATUSES, VALID_GAP_STATUSES, VALID_SPEC_SCOPES, VALID_SPEC_STATUSES, validate_enum, validate_non_empty
+from suite.policies.project_sql_policy import (
+    VALID_CRITERION_STATUSES,
+    VALID_GAP_STATUSES,
+    VALID_NOTE_KINDS,
+    VALID_NOTE_PRIORITIES,
+    VALID_SPEC_SCOPES,
+    VALID_SPEC_STATUSES,
+    validate_enum,
+    validate_non_empty,
+)
 from suite.policies.review_verification_policy import validate_spec_cohesion_limit, validate_spec_domain_scope
 
-__all__ = ["count_spec_criteria", "ensure_v11_schema_columns", "read_spec_verification_context", "record_review_audit_and_verifications_atomic", "upsert_criterion_atomic", "upsert_spec_with_vision_links", "verify_code_refs_on_disk"]
+__all__ = ["count_spec_criteria", "ensure_v11_schema_columns", "filter_existing_workspace_files", "read_spec_verification_context", "record_review_audit_and_verifications_atomic", "upsert_criterion_atomic", "upsert_spec_with_vision_links", "verify_code_refs_on_disk"]
+_LOGGER = logging.getLogger(__name__)
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _V11_DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS spec_vision_links (spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE, vision_item_id TEXT NOT NULL REFERENCES vision_items(id) ON DELETE CASCADE, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (spec_id, vision_item_id));",
@@ -181,20 +192,83 @@ def read_spec_verification_context(workspace: str | Path, spec_id: str, *, extra
         raise ValueError(f"Erro SQLite ao ler contexto de verificação da spec '{sid}': {exc}") from exc
     return {"domain_scope": domain_scope, "criteria_ids": criteria_ids, "linked_vision_ids": linked_vision_ids, "open_gaps_by_target": open_gaps_by_target, "cut_decisions_by_target": cut_decisions_by_target, "persisted_verifications": persisted_verifications}
 
+def filter_existing_workspace_files(workspace: str | Path, candidate_paths: Iterable[str]) -> list[str]:
+    """Filtra caminhos relativos que existem como arquivos regulares no workspace, sem symlinks nem escape."""
+    try:
+        root = Path(workspace).resolve()
+        if not root.is_dir():
+            return []
+    except OSError as exc:
+        _LOGGER.debug("Falha ao resolver raiz do workspace '%s': %s", workspace, exc)
+        return []
+    existing: list[str] = []
+    seen: set[str] = set()
+    for raw_rel in candidate_paths:
+        if not isinstance(raw_rel, str) or ":" in raw_rel or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_rel):
+            continue
+        norm = raw_rel.strip().replace("\\", "/")
+        if not norm or norm.startswith(("/", "~")):
+            continue
+        parts = norm.split("/")
+        if any(seg in {"", ".", ".."} or seg.endswith((" ", ".")) for seg in parts):
+            continue
+        cur = root
+        has_link = False
+        try:
+            for seg in parts:
+                cur = cur / seg
+                if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                    has_link = True
+                    break
+            if has_link:
+                continue
+            resolved = cur.resolve(strict=True)
+            if not resolved.is_file() or not resolved.is_relative_to(root):
+                continue
+            rel_posix = resolved.relative_to(root).as_posix()
+        except (OSError, ValueError) as exc:
+            _LOGGER.debug("Ignorando candidato '%s' fora ou ausente em '%s': %s", raw_rel, root, exc)
+            continue
+        if rel_posix and rel_posix != "." and rel_posix.lower() not in seen:
+            seen.add(rel_posix.lower())
+            existing.append(rel_posix)
+    return sorted(existing)
+
+
+def _upsert_auto_note_tx(conn: sqlite3.Connection, auto_note: dict[str, Any] | None, now: str) -> str | None:
+    if not isinstance(auto_note, dict):
+        return None
+    raw_id, raw_topic, raw_body = auto_note.get("id"), auto_note.get("topic"), auto_note.get("body")
+    if not (isinstance(raw_id, str) and raw_id.strip() and isinstance(raw_topic, str) and raw_topic.strip() and isinstance(raw_body, str) and raw_body.strip()):
+        return None
+    nid = validate_non_empty(raw_id, "auto_note.id")
+    topic = validate_non_empty(raw_topic, "auto_note.topic")
+    body = validate_non_empty(raw_body, "auto_note.body")
+    kind = validate_enum(str(auto_note.get("kind", "pitfall")), VALID_NOTE_KINDS, "auto_note.kind")
+    priority = validate_enum(str(auto_note.get("priority", "high")), VALID_NOTE_PRIORITIES, "auto_note.priority")
+    globs_json = json.dumps(normalize_path_globs(auto_note.get("path_globs")), ensure_ascii=False)
+    conn.execute(
+        "INSERT INTO knowledge_notes (id, kind, priority, topic, body, path_globs, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, priority=excluded.priority, topic=excluded.topic, body=excluded.body, path_globs=excluded.path_globs, updated_at=excluded.updated_at;",
+        (nid, kind, priority, topic, body, globs_json, now),
+    )
+    return nid
+
+
 def _insert_verifs_tx(conn: sqlite3.Connection, sid: str, conv_id: str, role: str, digest: str, rows: list[dict[str, str]], now: str) -> int:
     conn.execute("DELETE FROM review_verifications WHERE spec_id = ? AND reviewer_role = ?;", (sid, role))
     for row in rows:
         conn.execute("INSERT INTO review_verifications (spec_id, reviewer_conv_id, reviewer_role, kind, target_id, writer_ref, consumer_ref, test_ref, outcome, notes, files_digest, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);", (sid, conv_id, role, str(row["kind"]), str(row["target_id"]), str(row["writer_ref"]), str(row["consumer_ref"]), str(row["test_ref"]), str(row["outcome"]), str(row.get("notes", "")), digest, now))
     return len(rows)
 
-def record_review_audit_and_verifications_atomic(workspace: str | Path, *, spec_id: str | None, target_spec_id: str | None, files_digest: str, reviewer_role: str, reviewer_conv_id: str, verdict: str, evidence: dict[str, Any] | None, summary: str, gaps: list[dict[str, Any]] | None = None, verified_rows: list[dict[str, str]] | None = None) -> tuple[dict[str, Any], int]:
-    """Grava review_audits, reachability_gaps e review_verifications na mesma transação BEGIN IMMEDIATE."""
+def record_review_audit_and_verifications_atomic(workspace: str | Path, *, spec_id: str | None, target_spec_id: str | None, files_digest: str, reviewer_role: str, reviewer_conv_id: str, verdict: str, evidence: dict[str, Any] | None, summary: str, gaps: list[dict[str, Any]] | None = None, verified_rows: list[dict[str, str]] | None = None, auto_note: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
+    """Grava review_audits, reachability_gaps, review_verifications e auto_note (em REJECTED) na mesma transação BEGIN IMMEDIATE."""
     if gaps is not None and (not isinstance(gaps, list) or any(not isinstance(g, dict) for g in gaps)):
         raise ValueError("gaps deve ser uma lista de objetos JSON.")
     digest, role = validate_non_empty(files_digest, "files_digest"), validate_non_empty(reviewer_role, "reviewer_role")
     vrd, ev = validate_enum(verdict.strip().upper(), frozenset({"APPROVED", "REJECTED"}), "verdict"), (evidence if isinstance(evidence, dict) else {})
     reach_json = json.dumps(ev.get("reachability") if isinstance(ev.get("reachability"), list) else [], ensure_ascii=False)
-    orphans, now, conv_id, gaps_rec, verifs_rec = (1 if ev.get("orphans_checked") is True else 0), _utc_now(), str(reviewer_conv_id).strip(), 0, 0
+    orphans, now, conv_id, gaps_rec, verifs_rec, auto_note_id = (1 if ev.get("orphans_checked") is True else 0), _utc_now(), str(reviewer_conv_id).strip(), 0, 0, None
     with _write_tx(workspace) as conn:
         if role == "spec-reviewer" and vrd == "APPROVED":
             recheck_spec_approval_tx(conn, target_spec_id, verified_rows, gaps)
@@ -207,7 +281,12 @@ def record_review_audit_and_verifications_atomic(workspace: str | Path, *, spec_
             gaps_rec += 1
         if verified_rows and target_spec_id:
             verifs_rec = _insert_verifs_tx(conn, validate_non_empty(target_spec_id, "target_spec_id"), conv_id, role, digest, verified_rows, now)
-    return {"ok": True, "audit_id": audit_id, "verdict": vrd, "gaps_recorded": gaps_rec, "created_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}, verifs_rec
+        if vrd == "REJECTED" and auto_note is not None:
+            auto_note_id = _upsert_auto_note_tx(conn, auto_note, now)
+    audit_res: dict[str, Any] = {"ok": True, "audit_id": audit_id, "verdict": vrd, "gaps_recorded": gaps_rec, "created_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
+    if auto_note_id:
+        audit_res["auto_learned_note_id"] = auto_note_id
+    return audit_res, verifs_rec
 
 def count_spec_criteria(workspace: str | Path, spec_id: str, criterion_id: str = "") -> tuple[int, bool, bool]:
     """Retorna (existing_count, is_new_criterion, has_human_override) exigindo spec_id E marcador de coesão."""

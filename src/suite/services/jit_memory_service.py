@@ -5,16 +5,23 @@ from __future__ import annotations
 
 from typing import Any
 
+from suite.adapters.code_intel_cache_adapter import load_index_for_jit_fast
 from suite.adapters.gate_telemetry_adapter import read_scoped_knowledge_notes
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
-from suite.adapters.repo_root_adapter import canonicalize_fs_path, normalize_rel_path, resolve_repo_root
+from suite.adapters.repo_root_adapter import canonicalize_fs_path, is_artifact_path, normalize_rel_path, resolve_repo_root
+from suite.policies.code_intel_policy import compute_blast_radius
+from suite.policies.jit_blast_radius_policy import format_blast_radius_jit_block
 from suite.policies.memory_notes_policy import note_matches_path, select_and_format_jit_notes
-from suite.policies.path_identity_policy import is_canonical_subpath
+from suite.policies.path_identity_policy import is_canonical_subpath, normalize_posix_path
 
 JIT_MEMORY_TOOLS: frozenset[str] = frozenset({
     "read_file", "edit_file", "write_file", "write_to_file",
+    "create_file", "replace_file_content", "multi_replace_file_content",
+})
+BLAST_RADIUS_JIT_TOOLS: frozenset[str] = frozenset({
+    "edit_file", "write_file", "write_to_file",
     "create_file", "replace_file_content", "multi_replace_file_content",
 })
 
@@ -102,25 +109,81 @@ def _collect_jit_block(payload: dict[str, Any], store: PresenceStoreAdapter | No
     return str(select_and_format_jit_notes(final_notes, rel_path)["text"])
 
 
+def _preserve_rel_case(file_path: str, rel_path: str) -> str:
+    norm_raw = normalize_posix_path(file_path, case_fold=False)
+    if len(norm_raw) >= len(rel_path):
+        tail = norm_raw[-len(rel_path) :]
+        boundary = len(norm_raw) == len(rel_path) or norm_raw[-len(rel_path) - 1] == "/"
+        if boundary and tail.casefold() == rel_path.casefold():
+            return tail
+    return rel_path
+
+
+def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> str:
+    tool_name, file_path = _extract_tool_and_path(payload)
+    if tool_name not in BLAST_RADIUS_JIT_TOOLS or not file_path:
+        return ""
+    artifact_dir = str(payload.get("artifactDirectoryPath") or "")
+    if is_artifact_path(file_path, artifact_dir):
+        return ""
+    workspace, rel_path = _resolve_workspace_and_rel(payload, file_path)
+    if not workspace or not rel_path:
+        return ""
+    if is_artifact_path(f"{workspace.rstrip('/\\')}/{rel_path}", artifact_dir):
+        return ""
+    repo_key = canonicalize_fs_path(workspace) or workspace
+    jit_state = JitNotesStateAdapter(store or PresenceStoreAdapter())
+    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    root_id = jit_state.resolve_root_session_id(conv_id)
+    if not jit_state.claim_blast_radius_injection(root_id, repo_key, rel_path):
+        return ""
+    lookup_rel = _preserve_rel_case(file_path, rel_path)
+    index = load_index_for_jit_fast(workspace, lookup_rel)
+    if index is None:
+        jit_state.release_blast_radius_claim(root_id, repo_key, rel_path)
+        return ""
+    effective_rel = str(index.get("target_rel_path") or rel_path)
+    blast = compute_blast_radius("", index["entries"], index["config_files"], file_path=effective_rel, max_symbols=24)
+    return format_blast_radius_jit_block(
+        effective_rel,
+        blast,
+        case_insensitive=bool(index.get("case_insensitive", False)),
+    )
+
+
 def attach_pre_tool_jit_notes(
-    payload: dict[str, Any], base_response: dict[str, Any], *, store: PresenceStoreAdapter | None = None,
+    payload: dict[str, Any],
+    base_response: dict[str, Any],
+    *,
+    store: PresenceStoreAdapter | None = None,
+    include_blast_radius: bool = True,
 ) -> dict[str, Any]:
-    """Anexa bloco [PROJECT-NOTES-JIT] em additionalContext sem jamais bloquear a ferramenta."""
+    """Anexa [PROJECT-NOTES-JIT] e [BLAST-RADIUS-JIT] em additionalContext sem bloquear a ferramenta."""
     if base_response.get("decision") == "deny":
         return base_response
+    blocks: list[str] = []
     try:
-        block = _collect_jit_block(payload, store=store)
+        notes_block = _collect_jit_block(payload, store=store)
+        if notes_block:
+            blocks.append(notes_block)
     except Exception as exc:
         append_diagnostic_log("jit_memory", f"Falha defensiva na memória JIT PreToolUse: {exc}")
-        return base_response
-    if not block:
+    if include_blast_radius:
+        try:
+            blast_block = _collect_blast_radius_jit_block(payload, store=store)
+            if blast_block:
+                blocks.append(blast_block)
+        except Exception as exc:
+            append_diagnostic_log("jit_blast_radius", f"Falha defensiva no blast-radius JIT PreToolUse: {exc}")
+    if not blocks:
         return base_response
     result = dict(base_response)
     existing_ctx = str(result.get("additionalContext") or "")
-    result["additionalContext"] = f"{existing_ctx}\n\n{block}" if existing_ctx else block
+    joined = "\n\n".join(blocks)
+    result["additionalContext"] = f"{existing_ctx}\n\n{joined}" if existing_ctx else joined
     return result
 
 
 def build_pre_tool_jit_response(payload: dict[str, Any]) -> dict[str, Any]:
     """Fast-path exclusivo para read_file: resolve memória JIT sem overhead de Presence/Verification."""
-    return attach_pre_tool_jit_notes(payload, {"decision": "allow"}, store=None)
+    return attach_pre_tool_jit_notes(payload, {"decision": "allow"}, store=None, include_blast_radius=False)

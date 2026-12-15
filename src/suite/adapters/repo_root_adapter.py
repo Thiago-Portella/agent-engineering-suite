@@ -1,6 +1,7 @@
 # Role: adapter
 """Adaptador de filesystem para resolver raízes de repositórios, worktrees e stacks."""
 
+import logging
 import os
 from pathlib import Path
 
@@ -10,6 +11,8 @@ from suite.policies.path_identity_policy import (
     is_canonical_subpath,
     normalize_posix_path,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def canonicalize_fs_path(raw_path: str | Path) -> str:
@@ -150,6 +153,34 @@ def is_artifact_path(file_path: str, artifact_dir: str) -> bool:
     if not file_path or not artifact_dir:
         return False
     return is_canonical_subpath(canonicalize_fs_path(file_path), canonicalize_fs_path(artifact_dir))
+
+
+def is_existing_regular_file_within_root(target_path: str | Path, repo_root: str | Path) -> bool:
+    """Verifica via stat (0 bytes lidos) se target_path é arquivo regular existente em repo_root sem symlinks/junctions."""
+    raw_target = str(target_path or "").strip()
+    raw_root = str(repo_root or "").strip()
+    if not raw_target or not raw_root:
+        return False
+    try:
+        root_abs = Path(os.path.abspath(os.path.expanduser(raw_root)))
+        root_res = root_abs.resolve(strict=True)
+        if not root_res.is_dir():
+            return False
+        raw_cand = Path(os.path.expanduser(raw_target))
+        target_raw = raw_cand if raw_cand.is_absolute() else (root_abs / raw_cand)
+        target_abs = Path(os.path.abspath(str(target_raw)))
+        rel_parts = target_abs.relative_to(root_abs).parts
+        is_junc = getattr(os.path, "isjunction", lambda _x: False)
+        cur = root_abs
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink() or bool(is_junc(cur)):
+                return False
+        resolved = target_raw.resolve(strict=True)
+        return resolved.is_relative_to(root_res) and resolved.is_file()
+    except (OSError, ValueError) as exc:
+        _LOGGER.debug("Arquivo alvo fora/ausente/inválido em '%s': %s", raw_root, exc)
+        return False
 
 
 _NVGT_SKIP_DIRS = frozenset({".git", ".venv", "venv", ".tmp", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache"})

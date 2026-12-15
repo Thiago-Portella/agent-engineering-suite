@@ -55,12 +55,21 @@ def extract_nvgt_symbols_and_refs(content: str) -> dict[str, list[dict[str, Any]
     return {"symbols": symbols, "references": references}
 
 
-def extract_config_references(file_path: str, content: str, symbol: str) -> list[dict[str, Any]]:
-    """Localiza ocorrências reais (1-based) de um símbolo em arquivos de configuração (JSON/XML/YAML/TOML)."""
-    target = symbol.strip()
-    if not target or not content:
+def _compile_config_pattern(symbols: list[str]) -> re.Pattern[str] | None:
+    tokens = sorted({tok.strip() for tok in symbols if tok.strip()}, key=len, reverse=True)
+    if not tokens:
+        return None
+    joined = "|".join(re.escape(tok) for tok in tokens)
+    return re.compile(rf"(?<![A-Za-z0-9_])(?:{joined})(?![A-Za-z0-9_])")
+
+
+def _find_config_pattern_hits(
+    file_path: str,
+    content: str,
+    pattern: re.Pattern[str],
+) -> list[dict[str, Any]]:
+    if not pattern.search(content):
         return []
-    pattern = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(target)}(?![A-Za-z0-9_])")
     hits: list[dict[str, Any]] = []
     for lineno, line in enumerate(content.splitlines(), start=1):
         if pattern.search(line):
@@ -73,6 +82,14 @@ def extract_config_references(file_path: str, content: str, symbol: str) -> list
                 }
             )
     return hits
+
+
+def extract_config_references(file_path: str, content: str, symbol: str) -> list[dict[str, Any]]:
+    """Localiza ocorrências reais (1-based) de um símbolo em arquivos de configuração (JSON/XML/YAML/TOML)."""
+    pattern = _compile_config_pattern([symbol])
+    if pattern is None:
+        return []
+    return _find_config_pattern_hits(file_path, content, pattern)
 
 
 def rank_and_format_repo_map(
@@ -141,6 +158,7 @@ def compute_blast_radius(
     *,
     file_path: str = "",
     max_refs: int | None = None,
+    max_symbols: int | None = None,
 ) -> dict[str, Any]:
     """Calcula definidores, referências em código e referências cross-boundary em configs."""
     target = symbol.strip()
@@ -168,7 +186,8 @@ def compute_blast_radius(
                 for _, entry in def_entries
                 for sym in entry.get("symbols", ())
                 if (sname := str(sym.get("name", "")).strip())
-            }
+            },
+            key=lambda name: (1 if name.startswith("_") else 0, name),
         )
         if found_syms:
             target_symbols = found_syms
@@ -176,6 +195,9 @@ def compute_blast_radius(
             base_name = norm_file.rsplit("/", 1)[-1]
             stem = base_name.rsplit(".", 1)[0] if "." in base_name else base_name
             target_symbols = list(dict.fromkeys(tok for tok in (norm_file, base_name, stem) if tok))
+
+    if max_symbols is not None:
+        target_symbols = target_symbols[: max(0, int(max_symbols))]
 
     target_set = set(target_symbols)
     def_keys: set[tuple[str, int]] = set()
@@ -213,13 +235,14 @@ def compute_blast_radius(
     skip_cfg = set() if target else {norm_file}
     seen_cfg: set[tuple[str, int]] = set()
     config_references: list[dict[str, Any]] = []
-    for cfg in config_files or ():
-        cpath = _norm_rel_path(str(cfg.get("path", "")))
-        if cpath in skip_cfg:
-            continue
-        ccontent = str(cfg.get("content", ""))
-        for tok in target_symbols:
-            for hit in extract_config_references(cpath, ccontent, tok):
+    cfg_pattern = _compile_config_pattern(target_symbols)
+    if cfg_pattern is not None:
+        for cfg in config_files or ():
+            cpath = _norm_rel_path(str(cfg.get("path", "")))
+            if cpath in skip_cfg:
+                continue
+            ccontent = str(cfg.get("content", ""))
+            for hit in _find_config_pattern_hits(cpath, ccontent, cfg_pattern):
                 ckey = (hit["file"], hit["line"])
                 if ckey not in seen_cfg:
                     seen_cfg.add(ckey)

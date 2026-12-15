@@ -42,6 +42,8 @@ _STAGE_RULES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
         (("mutante", "mutant", "mutation"), "mutants_survived"),
         (("novo módulo", "novo modulo", "untested", "sem teste"), "untested_new_module"),
         (("diff-coverage", "diff_coverage", "cobertura"), "diff_coverage_low"),
+        (("static", "ruff", "mypy", "flake8", "clippy", "eslint", "tsc", "analise estatica", "análise estática"), "static_analysis_failed"),
+        (("smoke", "smoke-probe", "smoke_probe"), "smoke_failed"),
     ),
     "review_verdict": (
         (("spoof", "actual_role", "claimed_role", "identidade", "session"), "anti_spoofing"),

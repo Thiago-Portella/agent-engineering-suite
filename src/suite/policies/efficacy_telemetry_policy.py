@@ -5,12 +5,25 @@ from __future__ import annotations
 
 from typing import Any
 
+from suite.policies.memory_notes_policy import normalize_path_globs
+
 TRACKED_REVIEWERS: tuple[str, ...] = ("spec-reviewer", "security-reviewer")
 BLOCK_OUTCOMES: frozenset[str] = frozenset({"blocked", "failed", "rejected"})
 LOW_FIRST_PASS_THRESHOLD: float = 0.6
 MIN_SPECS_FOR_RATE_REC: int = 2
 HIGH_GATE_BLOCK_THRESHOLD: int = 5
 TOP_GATE_BLOCKS_LIMIT: int = 5
+AUTO_LEARNED_NOTE_PREFIX: str = "auto-reject-"
+STATIC_AND_RIGOR_RULE_CODES: frozenset[str] = frozenset(
+    {
+        "code_hygiene_u7_ast",
+        "static_analysis_failed",
+        "smoke_failed",
+        "mutants_survived",
+        "diff_coverage_low",
+        "untested_new_module",
+    }
+)
 
 
 def _safe_text(value: Any) -> str:
@@ -138,17 +151,56 @@ def _build_recommendations(
     return recommendations
 
 
+def _summarize_automation_metrics(
+    note_rows: list[dict[str, Any]] | None,
+    gate_rows: list[dict[str, Any]],
+    auto_checkpoints_count: int | None,
+) -> dict[str, int]:
+    auto_learned_notes = 0
+    scoped_jit_notes = 0
+    for row in note_rows or []:
+        if _safe_text(row.get("id")).startswith(AUTO_LEARNED_NOTE_PREFIX):
+            auto_learned_notes += 1
+        try:
+            globs = normalize_path_globs(row.get("path_globs"))
+        except ValueError:
+            globs = []
+        if globs:
+            scoped_jit_notes += 1
+
+    static_and_rigor_blocks = 0
+    for row in gate_rows:
+        outcome = _safe_text(row.get("outcome")).lower()
+        if outcome not in BLOCK_OUTCOMES:
+            continue
+        hits = _safe_int(row.get("hit_count"))
+        if hits < 1:
+            continue
+        if _safe_text(row.get("rule_code")) in STATIC_AND_RIGOR_RULE_CODES:
+            static_and_rigor_blocks += hits
+
+    return {
+        "auto_learned_notes": auto_learned_notes,
+        "scoped_jit_notes": scoped_jit_notes,
+        "auto_checkpoints": max(0, _safe_int(auto_checkpoints_count)),
+        "static_and_rigor_blocks": static_and_rigor_blocks,
+    }
+
+
 def summarize_efficacy_telemetry(
     review_rows: list[dict[str, Any]],
     gap_rows: list[dict[str, Any]],
     gate_rows: list[dict[str, Any]],
+    *,
+    note_rows: list[dict[str, Any]] | None = None,
+    auto_checkpoints_count: int | None = None,
 ) -> dict[str, Any]:
     """Agrega métricas determinísticas de eficácia de governança a partir das tabelas do project.db."""
     specs_audited, first_pass_rates, role_spec_counts, avg_rounds = _summarize_reviews(review_rows)
     blocking_gaps = _summarize_blocking_gaps(gap_rows)
     top_gate_blocks = _summarize_top_gate_blocks(gate_rows)
     recommendations = _build_recommendations(first_pass_rates, role_spec_counts, top_gate_blocks, blocking_gaps)
-    return {
+    result: dict[str, Any] = {
         "specs_audited": specs_audited,
         "first_pass_approval_rate": first_pass_rates,
         "avg_review_rounds_per_spec": avg_rounds,
@@ -156,3 +208,6 @@ def summarize_efficacy_telemetry(
         "blocking_gaps": blocking_gaps,
         "recommendations": recommendations,
     }
+    if note_rows is not None or auto_checkpoints_count is not None:
+        result["automation_metrics"] = _summarize_automation_metrics(note_rows, gate_rows, auto_checkpoints_count)
+    return result

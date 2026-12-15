@@ -11,7 +11,13 @@ from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import is_artifact_path, normalize_rel_path, resolve_repo_root
 from suite.adapters.subagent_binding_adapter import SubagentBindingAdapter, extract_subagent_binding_from_post_tool
-from suite.policies.agent_gate_policy import GENERIC_SPAWN_ROLES, compute_spawn_pool_params, is_readonly_agent_role
+from suite.policies.agent_gate_policy import (
+    GENERIC_SPAWN_ROLES,
+    compute_spawn_pool_params,
+    is_background_workflow_launch,
+    is_readonly_agent_role,
+    is_workflow_child_payload,
+)
 from suite.policies.path_identity_policy import extract_task_summary
 from suite.services.checkpoint_service import auto_provision_worktree_on_collision, is_target_in_own_worktree
 
@@ -105,6 +111,7 @@ class PresenceCoordService:
         root_id = self.store.upsert_session(
             conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
             explicit_role=_extract_explicit_role(payload),
+            is_workflow_child=is_workflow_child_payload(payload),
         )
         if root_id != conv_id:
             return {}
@@ -142,6 +149,7 @@ class PresenceCoordService:
         self.store.upsert_session(
             conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
             explicit_role=_extract_explicit_role(payload),
+            is_workflow_child=is_workflow_child_payload(payload),
         )
 
         tool_call = payload.get("toolCall") or {}
@@ -203,6 +211,8 @@ class PresenceCoordService:
         if tool_name in {"run_workflow", "swarm"}:
             if not parent_id:
                 return {}
+            if is_background_workflow_launch(payload):
+                return {"cleared_workflow_spawns": 0, "background_workflow": True}
             ws_paths = payload.get("workspacePaths") or payload.get("workspace_paths") or []
             repo_root, _ = resolve_repo_root(ws_paths) if ws_paths else ("", "")
             return {"cleared_workflow_spawns": self.graph.clear_generic_workflow_spawns(parent_id, repo_root)}
@@ -223,7 +233,9 @@ class PresenceCoordService:
             return {"decision": "allow"}
         now_ts = time.time()
         root_id = self.store.upsert_session(
-            conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts, explicit_role=_extract_explicit_role(payload)
+            conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
+            explicit_role=_extract_explicit_role(payload),
+            is_workflow_child=is_workflow_child_payload(payload),
         )
         reason = str(payload.get("terminationReason") or "").upper()
         if reason == "NO_TOOL_CALL" and root_id == conv_id and self.graph.has_tree_touched_files(conv_id, repo_root):

@@ -7,8 +7,15 @@ from typing import Any
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
 from suite.adapters.project_db_write_adapter import ProjectDbWriteAdapter
 from suite.adapters.project_legacy_scanner_adapter import scan_disk_modules
-from suite.adapters.review_verification_adapter import count_spec_criteria, read_spec_verification_context, record_review_audit_and_verifications_atomic, verify_code_refs_on_disk
+from suite.adapters.review_verification_adapter import (
+    count_spec_criteria,
+    filter_existing_workspace_files,
+    read_spec_verification_context,
+    record_review_audit_and_verifications_atomic,
+    verify_code_refs_on_disk,
+)
 from suite.policies.review_evidence_policy import FOUNDATION_SCOPE, evaluate_project_math_gates, validate_spec_reviewer_evidence
+from suite.policies.review_learning_policy import distill_rejection_pitfall_note, extract_concrete_relative_paths
 from suite.policies.review_verification_policy import check_domain_scope_cohesion, evaluate_verification_completeness, normalize_and_validate_verification_rows, parse_code_ref, validate_spec_cohesion_limit
 from suite.policies.sensitive_path_policy import normalize_sensitive_paths
 
@@ -147,6 +154,25 @@ def _check_active_specs_cohesion_and_domain(core: ProjectDbCoreAdapter, workspac
     return failures
 
 
+def _build_rejection_auto_note(
+    workspace: str, spec_id: str | None, reviewer_role: str, summary: str, gaps: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """Extrai caminhos existentes no workspace citados na rejeição e destila nota pitfall determinística."""
+    texts: list[str] = [str(summary or "")]
+    for gap in gaps or []:
+        if isinstance(gap, dict):
+            texts.extend((str(gap.get("title") or ""), str(gap.get("detail") or "")))
+    candidates = extract_concrete_relative_paths(texts, known_workspace_files=None, max_globs=32)
+    if not candidates:
+        return None
+    existing_files = filter_existing_workspace_files(workspace, candidates)
+    if not existing_files:
+        return None
+    return distill_rejection_pitfall_note(
+        spec_id=spec_id, reviewer_role=reviewer_role, summary=summary, gaps=gaps, known_workspace_files=existing_files,
+    )
+
+
 def validate_and_record_project_review(
     *, workspace: str, spec_id: str | None, files_digest: str, reviewer_role: str, reviewer_conv_id: str,
     verdict: str, evidence: dict[str, Any] | None, gaps: list[dict[str, Any]] | None, summary: str, verifications: object = None,
@@ -182,13 +208,20 @@ def validate_and_record_project_review(
                     return False, "Aprovação de spec-reviewer bloqueada pela auditoria linha a linha:\n- " + "\n- ".join(v_failures), {"verification_failures": v_failures}
         if has_store:
             effective_spec_id = (str(spec_id or "").strip() or target_spec_id or None)
+            auto_note = (
+                _build_rejection_auto_note(workspace, effective_spec_id, norm_role, summary, gaps)
+                if norm_verdict == "REJECTED"
+                else None
+            )
             audit_res, verifs_recorded = record_review_audit_and_verifications_atomic(
                 workspace, spec_id=effective_spec_id, target_spec_id=target_spec_id, files_digest=files_digest,
                 reviewer_role=norm_role, reviewer_conv_id=reviewer_conv_id, verdict=norm_verdict,
-                evidence=evidence, summary=summary, gaps=gaps, verified_rows=verified_rows,
+                evidence=evidence, summary=summary, gaps=gaps, verified_rows=verified_rows, auto_note=auto_note,
             )
             meta: dict[str, Any] = {"project_store": True, "audit": audit_res}
             if verifs_recorded: meta["verifications_recorded"] = verifs_recorded
+            if audit_res.get("auto_learned_note_id"):
+                meta["auto_learned_note_id"] = audit_res["auto_learned_note_id"]
             return True, "OK", meta
         return True, "OK", {"project_store": False}
     except ValueError as exc:

@@ -132,9 +132,26 @@ class PresenceStoreAdapter:
         ).fetchall()
         return str(top_active[0]["root_session_id"]) if len(top_active) == 1 else conversation_id
 
+    def _consume_generic_workflow_spawn(
+        self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float
+    ) -> tuple[str, str] | None:
+        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
+        row = conn.execute(
+            "SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns "
+            "WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND root_session_id != ? "
+            "AND remaining_slots > 0 AND agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm') "
+            "ORDER BY spawned_at ASC LIMIT 1",
+            (repo_root, cutoff, conversation_id, conversation_id),
+        ).fetchone()
+        if row is None:
+            return None
+        root_id = self._consume_spawn_slot(conn, row)
+        raw_role = normalize_agent_role(row["agent_role"])
+        return root_id, ("subagent" if raw_role == "main" else raw_role)
+
     def _resolve_root_and_role_for_new_session(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str,
-        current_task: str, now_ts: float, explicit_role: str = "",
+        current_task: str, now_ts: float, explicit_role: str = "", *, is_workflow_child: bool = False,
     ) -> tuple[str, str]:
         norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
         if (direct := lookup_binding(conn, conversation_id)) is not None:
@@ -152,6 +169,8 @@ class PresenceStoreAdapter:
             ).fetchone()
             root_id = self._consume_spawn_slot(conn, matched) if matched is not None else self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
             return root_id, norm_explicit
+        if is_workflow_child and (wf_match := self._consume_generic_workflow_spawn(conn, conversation_id, repo_root, now_ts)) is not None:
+            return wf_match
         if current_task:
             return conversation_id, "main"
         spawn = conn.execute(
@@ -167,7 +186,7 @@ class PresenceStoreAdapter:
 
     def upsert_session(
         self, conversation_id: str, repo_root: str, workspace_path: str, model_name: str,
-        current_task: str, status: str, now_ts: float, explicit_role: str = "",
+        current_task: str, status: str, now_ts: float, explicit_role: str = "", *, is_workflow_child: bool = False,
     ) -> str:
         with closing(self.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -177,7 +196,9 @@ class PresenceStoreAdapter:
                     (conversation_id,),
                 ).fetchone()
                 if existing is None:
-                    root_id, ag_role = self._resolve_root_and_role_for_new_session(conn, conversation_id, repo_root, current_task, now_ts, explicit_role)
+                    root_id, ag_role = self._resolve_root_and_role_for_new_session(
+                        conn, conversation_id, repo_root, current_task, now_ts, explicit_role, is_workflow_child=is_workflow_child,
+                    )
                     conn.execute(
                         "INSERT INTO agent_sessions (conversation_id, root_session_id, agent_role, repo_root, "
                         "workspace_path, model_name, current_task, status, started_at, last_heartbeat_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -190,6 +211,15 @@ class PresenceStoreAdapter:
                     if direct is not None:
                         root_id = direct[0]
                         ag_role = resolve_preserved_role(resolve_preserved_role(existing["agent_role"], norm_explicit), direct[1])
+                    elif (
+                        is_workflow_child
+                        and root_id == conversation_id
+                        and not is_top_level_agent_role(norm_explicit)
+                        and normalize_agent_role(existing["agent_role"]) != "orchestrator"
+                        and (wf_match := self._consume_generic_workflow_spawn(conn, conversation_id, repo_root, now_ts)) is not None
+                    ):
+                        root_id = wf_match[0]
+                        ag_role = resolve_preserved_role(resolve_preserved_role(wf_match[1], existing["agent_role"]), norm_explicit)
                     else:
                         top_session = (
                             is_top_level_agent_role(norm_explicit)

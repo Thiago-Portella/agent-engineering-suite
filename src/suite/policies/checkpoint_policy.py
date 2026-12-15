@@ -6,6 +6,8 @@ import re
 from typing import Any, Iterable
 
 CHECKPOINT_REF_PREFIX = "refs/suite-checkpoints/"
+AUTO_SESSION_LABEL = "auto-session"
+DEFAULT_MAX_AUTO_CHECKPOINTS = 20
 _RAW_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _FULL_REF_RE = re.compile(r"^refs/suite-checkpoints/([A-Za-z0-9_-]{1,48})/([A-Za-z0-9_-]{1,48})$")
 _REPO_HASH_RE = re.compile(r"^[0-9a-f]{8,64}$")
@@ -104,3 +106,26 @@ def plan_checkpoint_and_worktree_cleanup(
         "expired_worktrees": expired_worktrees,
         "kept_active": kept_active,
     }
+
+
+def _auto_ref_sort_key(item: dict[str, Any]) -> tuple[float, str]:
+    ts = _parse_valid_ts(item.get("created_ts"))
+    return (ts if ts is not None else -1.0, str(item.get("ref") or ""))
+
+
+def plan_auto_checkpoint_cap(
+    refs: Iterable[dict[str, Any]],
+    *,
+    max_auto_refs: int = DEFAULT_MAX_AUTO_CHECKPOINTS,
+    active_session_ids: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Planeja remoção das refs auto-session mais antigas acima do teto protegendo sessões ativas."""
+    auto_refs = [item for item in refs if str(item.get("label") or "") == AUTO_SESSION_LABEL]
+    cap = max(1, int(max_auto_refs))
+    overflow = len(auto_refs) - cap
+    if overflow < 1:
+        return []
+    active_set = {str(sid) for sid in active_session_ids if str(sid)}
+    removable = [item for item in auto_refs if str(item.get("session_id") or "") not in active_set]
+    removable.sort(key=_auto_ref_sort_key)
+    return removable[:overflow]

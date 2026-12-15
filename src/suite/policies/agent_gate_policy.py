@@ -247,3 +247,80 @@ def missing_or_stale_reviews(verdicts_by_role: dict[str, dict[str, str]], curren
         elif rec.get("verdict", "").upper() != "APPROVED": pending.append(f"{req_role} (veredito: {rec.get('verdict', 'REJECTED')})")
         elif rec.get("files_digest") != current_digest: pending.append(f"{req_role} (expirado por edição posterior ao laudo)")
     return pending
+
+
+_WF_RESULT_KEYS = ("toolResult", "tool_result", "toolResponse", "tool_response", "toolOutput", "tool_output", "response", "result", "output", "content", "text")
+_WF_SUB_ENVELOPE_KEYS = ("task", "workflow", "result", "output", "response")
+_BG_WORKFLOW_STATUSES = frozenset({"running", "background", "queued"})
+_TERMINAL_WORKFLOW_STATUSES = frozenset({"completed", "complete", "succeeded", "success", "failed", "error", "done", "cancelled", "canceled", "finished", "ok"})
+_MAX_BG_LAUNCH_BANNER_CHARS = 400
+_BG_WORKFLOW_MARKERS = ("running as a background task", "background task with task id")
+_WF_CHILD_STR_KEYS = ("workflowId", "workflow_id", "parentConversationId", "parent_conversation_id")
+_WF_CHILD_BOOL_KEYS = ("isWorkflowAgent", "is_workflow_agent")
+_WF_CHILD_FINISH_SUFFIX = "When you are done, call the finish tool with your result."
+
+def _is_terminal_or_sync_dict(mapping: dict[str, Any]) -> bool:
+    return mapping.get("async") is False or mapping.get("background") is False or str(mapping.get("status") or "").strip().lower() in _TERMINAL_WORKFLOW_STATUSES
+
+def _is_bg_launch_banner(text: str) -> bool:
+    clean = text.strip()
+    return bool(clean) and len(clean) <= _MAX_BG_LAUNCH_BANNER_CHARS and any(m in clean.lower() for m in _BG_WORKFLOW_MARKERS)
+
+def _inspect_content_blocks(blocks: list[Any] | tuple[Any, ...]) -> bool:
+    for blk in blocks:
+        if isinstance(blk, str) and _is_bg_launch_banner(blk): return True
+        if isinstance(blk, dict) and str(blk.get("type") or "").strip().lower() in {"", "text"} and isinstance(txt := blk.get("text"), str) and _is_bg_launch_banner(txt): return True
+    return False
+
+def _inspect_envelope_dict(env: dict[str, Any], depth: int = 0) -> bool | None:
+    if _is_terminal_or_sync_dict(env): return False
+    if env.get("async") is True or env.get("background") is True or str(env.get("status") or "").strip().lower() in _BG_WORKFLOW_STATUSES: return True
+    if depth >= 2: return None
+    sub_results = [_inspect_envelope_dict(sub, depth + 1) for key in _WF_SUB_ENVELOPE_KEYS if isinstance(sub := env.get(key), dict)]
+    if False in sub_results: return False
+    if True in sub_results: return True
+    if isinstance(txt := env.get("text"), str) and _is_bg_launch_banner(txt): return True
+    content = env.get("content")
+    if (isinstance(content, str) and _is_bg_launch_banner(content)) or (isinstance(content, (list, tuple)) and _inspect_content_blocks(content)): return True
+    return None
+
+def is_background_workflow_launch(payload: dict[str, Any]) -> bool:
+    """Retorna True se PostToolUse indicar execução assíncrona/background de run_workflow ou swarm."""
+    if not isinstance(payload, dict): return False
+    containers = [payload, *(tc for k in ("toolCall", "tool_call") if isinstance(tc := payload.get(k), dict))]
+    if any(_is_terminal_or_sync_dict(c) for c in containers): return False
+    envelopes = [container[k] for container in containers for k in _WF_RESULT_KEYS if k in container]
+    dict_results = [_inspect_envelope_dict(val, 0) for val in envelopes if isinstance(val, dict)]
+    if False in dict_results: return False
+    if payload.get("async") is True or payload.get("background") is True or True in dict_results: return True
+    for val in envelopes:
+        if isinstance(val, str) and _is_bg_launch_banner(val): return True
+        if isinstance(val, (list, tuple)) and _inspect_content_blocks(val): return True
+    return False
+
+
+def _strip_trailing_metadata(text: str) -> str:
+    cleaned = text.strip()
+    close_tag = "</ADDITIONAL_METADATA>"
+    if cleaned.endswith(close_tag):
+        body = cleaned[: -len(close_tag)]
+        start = body.rfind("<ADDITIONAL_METADATA>")
+        if start != -1 and close_tag not in body[start:]:
+            return body[:start].strip()
+    return cleaned
+
+
+def is_workflow_child_payload(payload: dict[str, Any]) -> bool:
+    """Identifica filho de workflow por metadado explícito ou sufixo estrito de finish tool."""
+    if not isinstance(payload, dict):
+        return False
+    if any(isinstance(val := payload.get(k), str) and val.strip() for k in _WF_CHILD_STR_KEYS):
+        return True
+    if any(payload.get(k) is True for k in _WF_CHILD_BOOL_KEYS):
+        return True
+    text = _strip_trailing_metadata(str(payload.get("lastUserInput") or ""))
+    if text.startswith("<USER_REQUEST>"):
+        text = text[len("<USER_REQUEST>") :].strip()
+    if text.endswith("</USER_REQUEST>"):
+        text = _strip_trailing_metadata(text[: -len("</USER_REQUEST>")])
+    return text.endswith(_WF_CHILD_FINISH_SUFFIX)

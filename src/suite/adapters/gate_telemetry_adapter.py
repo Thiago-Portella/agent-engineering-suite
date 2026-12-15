@@ -9,8 +9,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from suite.adapters.git_checkpoint_adapter import list_checkpoint_refs
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
+from suite.adapters.repo_root_adapter import has_git_marker
+from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL
 from suite.policies.efficacy_telemetry_policy import summarize_efficacy_telemetry
 from suite.policies.gate_telemetry_policy import summarize_gate_telemetry
 from suite.policies.memory_notes_policy import _note_sort_key, normalize_path_globs
@@ -192,10 +195,24 @@ def read_gate_telemetry_summary(workspace: str | Path, top_limit: int = 8) -> di
     return summarize_gate_telemetry(rows, top_limit=top_limit)
 
 
+def _count_auto_checkpoints_ro(workspace: str | Path) -> int:
+    """Conta checkpoints auto-session em modo RO sem disparar subprocesso fora de Git."""
+    try:
+        if not has_git_marker(workspace):
+            return 0
+        refs = list_checkpoint_refs(str(workspace))
+    except Exception as exc:
+        _LOGGER.debug("Falha defensiva ao contar auto-checkpoints em '%s': %s", workspace, exc)
+        append_diagnostic_log("gate_telemetry", f"Falha ao contar auto-checkpoints em '{workspace}': {exc}")
+        return 0
+    return sum(1 for item in refs if str(item.get("label") or "") == AUTO_SESSION_LABEL)
+
+
 def read_efficacy_telemetry_summary(workspace: str | Path) -> dict[str, Any]:
-    """Lê review_audits, reachability_gaps e gate_telemetry em 1 conexão RO e sumariza eficácia."""
+    """Lê review_audits, reachability_gaps, gate_telemetry e knowledge_notes em 1 conexão RO e sumariza eficácia."""
+    auto_cp_count = _count_auto_checkpoints_ro(workspace)
     if not _has_existing_store(workspace):
-        return summarize_efficacy_telemetry([], [], [])
+        return summarize_efficacy_telemetry([], [], [], note_rows=[], auto_checkpoints_count=auto_cp_count)
     try:
         with closing(ProjectDbCoreAdapter.connect_ro(workspace)) as conn:
             review_rows = [
@@ -216,8 +233,30 @@ def read_efficacy_telemetry_summary(workspace: str | Path) -> dict[str, Any]:
                     "SELECT gate_stage, rule_code, outcome, hit_count FROM gate_telemetry;"
                 ).fetchall()
             ]
+            try:
+                note_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT id, path_globs FROM knowledge_notes;"
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError as exc:
+                if "path_globs" not in str(exc).lower():
+                    raise
+                note_rows = [
+                    dict(row)
+                    for row in conn.execute(
+                        "SELECT id, '[]' AS path_globs FROM knowledge_notes;"
+                    ).fetchall()
+                ]
     except (sqlite3.Error, OSError, ValueError, SchemaDowngradeError) as exc:
         _LOGGER.debug("Falha defensiva ao ler efficacy_telemetry em '%s': %s", workspace, exc)
         append_diagnostic_log("gate_telemetry", f"Falha ao ler efficacy_telemetry em '{workspace}': {exc}")
-        return summarize_efficacy_telemetry([], [], [])
-    return summarize_efficacy_telemetry(review_rows, gap_rows, gate_rows)
+        return summarize_efficacy_telemetry([], [], [], note_rows=[], auto_checkpoints_count=auto_cp_count)
+    return summarize_efficacy_telemetry(
+        review_rows,
+        gap_rows,
+        gate_rows,
+        note_rows=note_rows,
+        auto_checkpoints_count=auto_cp_count,
+    )
