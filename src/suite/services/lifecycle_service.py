@@ -15,11 +15,16 @@ from suite.policies.agent_gate_policy import (
     is_smoke_probe_command,
 )
 from suite.policies.gate_telemetry_policy import classify_gate_block
+from suite.policies.hook_response_policy import merge_inject_steps, sanitize_hook_response
 from suite.policies.memory_notes_policy import select_and_format_session_notes
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import is_canonical_subpath
 from suite.services.checkpoint_service import ensure_session_auto_checkpoint
-from suite.services.jit_memory_service import attach_pre_tool_jit_notes, build_pre_tool_jit_response
+from suite.services.jit_memory_service import (
+    attach_pre_tool_jit_notes,
+    build_pre_tool_jit_response,
+    drain_pre_invocation_jit_blocks,
+)
 from suite.services.presence_service import PresenceCoordService
 from suite.services.runtime_env_service import on_session_start_background_maintenance
 from suite.services.session_lifecycle_service import (
@@ -178,7 +183,7 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
                 return {}
 
     if ev == "pre-tool" and _extract_post_tool_meta(payload)[0] == "read_file":
-        return build_pre_tool_jit_response(payload)
+        return sanitize_hook_response(ev, build_pre_tool_jit_response(payload))
     store = PresenceStoreAdapter()
     presence = PresenceCoordService(store=store)
 
@@ -188,62 +193,58 @@ def dispatch_hook_event(event_name: str, payload: dict[str, Any]) -> dict[str, A
         record_session_start_identity(payload, store=store)
         workspaces = payload.get("workspacePaths") or []
         hint = build_session_start_workspace_hint(workspaces)
-        if hint:
-            existing_msg = str(res.get("systemMessage", ""))
-            res["systemMessage"] = f"{existing_msg}\n{hint}" if existing_msg else hint
         notes_block = _format_session_start_notes(workspaces)
-        if notes_block:
-            existing_ctx = str(res.get("additionalContext") or "")
-            res["additionalContext"] = f"{existing_ctx}\n\n{notes_block}" if existing_ctx else notes_block
-        return res
+        return sanitize_hook_response(ev, merge_inject_steps(res, hint, notes_block))
 
     if ev == "pre-invocation":
         on_pre_invocation_gate(payload, store=store)
-        return presence.on_session_or_invocation(payload, "pre-invocation")
+        res = presence.on_session_or_invocation(payload, "pre-invocation")
+        pending_blocks = drain_pre_invocation_jit_blocks(payload, store=store)
+        return sanitize_hook_response(ev, merge_inject_steps(res, *pending_blocks))
 
     if ev == "pre-tool":
         pres_res = presence.on_pre_tool_use(payload)
         if pres_res.get("decision") == "deny":
             _record_hook_block(payload, "pre_tool", pres_res)
-            return pres_res
+            return sanitize_hook_response(ev, pres_res)
         mcp_res = enforce_pre_tool_orchestrator_mcp_guard(payload, store=store)
         if mcp_res.get("decision") == "deny":
             _record_hook_block(payload, "pre_tool", mcp_res)
-            return mcp_res
+            return sanitize_hook_response(ev, mcp_res)
         gate_res = process_pre_tool_gate(payload, store=store)
         if gate_res.get("decision") == "deny":
             _record_hook_block(payload, "pre_tool", gate_res)
-            return gate_res
+            return sanitize_hook_response(ev, gate_res)
         ensure_session_auto_checkpoint(payload, store=store)
         record_approved_pre_tool_activity(payload, store=store)
         _capture_active_spec_from_pre_tool(payload, store)
-        return attach_pre_tool_jit_notes(payload, gate_res, store=store)
+        return sanitize_hook_response(ev, attach_pre_tool_jit_notes(payload, gate_res, store=store))
 
     if ev == "post-tool":
         post_res = presence.on_post_tool_use(payload)
         if post_tool_name in {"run_workflow", "swarm"}:
             if not post_res.get("background_workflow") and not is_background_workflow_launch(payload):
                 _disarm_parent_async_wait_if_no_active_children(payload, store, allow_root=True)
-            return {}
+            return sanitize_hook_response(ev, {})
         touched_signal: list[bool] = []
         res = process_post_tool_gate(payload, store=store, touched_signal=touched_signal)
         record_post_tool_session_activity(payload, store=store, touched_changed=bool(touched_signal and touched_signal[0]))
-        return res
+        return sanitize_hook_response(ev, res)
 
     if ev == "stop":
         ver_res = evaluate_stop_gate(payload, store=store)
         if ver_res.get("decision") == "continue":
             _record_hook_block(payload, "stop", ver_res)
-            return ver_res
+            return sanitize_hook_response(ev, ver_res)
         mvi_res = evaluate_mvi_stop_guard(payload, store=store)
         if mvi_res.get("decision") == "continue":
             _record_hook_block(payload, "stop", mvi_res)
-            return mvi_res
+            return sanitize_hook_response(ev, mvi_res)
         final_res = presence.on_stop(payload)
         if final_res.get("decision") == "continue":
             _record_hook_block(payload, "stop", final_res)
         elif final_res.get("decision") == "allow":
             _disarm_parent_async_wait_if_no_active_children(payload, store)
-        return finalize_approved_stop_session(payload, final_res, store=store)
+        return sanitize_hook_response(ev, finalize_approved_stop_session(payload, final_res, store=store))
 
-    return {"decision": "allow"}
+    return sanitize_hook_response(ev, {"decision": "allow"})

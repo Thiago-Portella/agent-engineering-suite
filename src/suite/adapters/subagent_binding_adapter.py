@@ -9,7 +9,12 @@ import sqlite3
 from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
-from suite.policies.agent_gate_policy import normalize_agent_role, resolve_preserved_role
+from suite.policies.agent_gate_policy import (
+    GENERIC_SPAWN_ROLES,
+    is_top_level_agent_role,
+    normalize_agent_role,
+    resolve_preserved_role,
+)
 
 if TYPE_CHECKING:
     from suite.adapters.presence_store_adapter import PresenceStoreAdapter
@@ -42,6 +47,11 @@ _SKIP_FALLBACK_KEYS = frozenset({
     "conversationId", "conversation_id", "session_id", "sessionId", "root_session_id",
     "rootSessionId", "workspacePaths", "workspace_paths", "toolCall", "tool_call",
     "tool_input", "toolInput", "args", "arguments", "input",
+    "lastUserInput", "last_user_input", "transcriptPath", "transcript_path",
+    "artifactDirectoryPath", "artifact_directory_path", "modelName", "model_name",
+    "stepIdx", "step_idx", "hookEventName", "hook_event_name",
+    "cwd", "error", "terminationReason", "termination_reason",
+    "invocationNum", "invocation_num", "fullyIdle", "fully_idle",
 })
 
 
@@ -64,6 +74,123 @@ def lookup_binding(conn: sqlite3.Connection, conv_id: str) -> tuple[str, str] | 
         (conv_id,),
     ).fetchone()
     return (str(row["root_session_id"]), normalize_agent_role(str(row["agent_role"]))) if row else None
+
+
+def persist_explicit_role_binding(
+    conn: sqlite3.Connection, child_conv_id: str, root_session_id: str, agent_role: str, now_ts: float
+) -> None:
+    """Persiste vínculo direto autoritativo para papel específico explícito de subagente sem sobrescrever vínculo prévio."""
+    clean_child, clean_root = (child_conv_id or "").strip(), (root_session_id or "").strip()
+    norm_role = normalize_agent_role(agent_role)
+    if (
+        not clean_child
+        or not clean_root
+        or clean_child.lower() == clean_root.lower()
+        or norm_role in GENERIC_SPAWN_ROLES
+        or is_top_level_agent_role(norm_role)
+    ):
+        return
+    prev = lookup_binding(conn, clean_child)
+    if prev is not None and normalize_agent_role(prev[1]) not in GENERIC_SPAWN_ROLES:
+        return
+    ensure_bindings_schema(conn)
+    conn.execute(
+        "INSERT OR REPLACE INTO subagent_direct_bindings "
+        "(child_conversation_id, root_session_id, agent_role, bound_at) VALUES (?, ?, ?, ?)",
+        (clean_child, clean_root, norm_role, now_ts),
+    )
+
+
+def _has_established_top_markers(conn: sqlite3.Connection, clean_conv: str) -> bool:
+    """Retorna True se a sessão possui flags de runtime, filhos ou spawns próprios (chat raiz/orquestrador)."""
+    has_flags_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_runtime_flags'"
+    ).fetchone()
+    if has_flags_tbl is not None and conn.execute(
+        "SELECT 1 FROM session_runtime_flags WHERE root_session_id = ? "
+        "AND (explicit_orchestrator = 1 OR has_spawned_subagent = 1 OR has_direct_edit = 1) LIMIT 1",
+        (clean_conv,),
+    ).fetchone() is not None:
+        return True
+    if conn.execute(
+        "SELECT 1 FROM agent_sessions WHERE root_session_id = ? AND conversation_id != ? LIMIT 1",
+        (clean_conv, clean_conv),
+    ).fetchone() is not None:
+        return True
+    return conn.execute(
+        "SELECT 1 FROM subagent_spawns WHERE parent_id = ? OR root_session_id = ? LIMIT 1",
+        (clean_conv, clean_conv),
+    ).fetchone() is not None
+
+
+def query_reconciliation_context(
+    conn: sqlite3.Connection,
+    conversation_id: str,
+    repo_root: str,
+    now_ts: float,
+    *,
+    spawn_grace_sec: float,
+    heartbeat_ttl_sec: float,
+) -> tuple[bool, str, str, list[str]]:
+    """Retorna (has_specific_direct, existing_role, existing_root, candidate_parents[:6]) sem I/O em sessões estabelecidas."""
+    clean_conv = (conversation_id or "").strip()
+    if not clean_conv:
+        return False, "", "", []
+    direct = lookup_binding(conn, clean_conv)
+    if direct is not None and (direct_role := normalize_agent_role(direct[1])) not in GENERIC_SPAWN_ROLES:
+        return True, direct_role, str(direct[0]), []
+    row = conn.execute(
+        "SELECT root_session_id, agent_role, started_at FROM agent_sessions WHERE conversation_id = ?",
+        (clean_conv,),
+    ).fetchone()
+    if row is not None:
+        existing_root = str(row["root_session_id"] or "")
+        existing_role = normalize_agent_role(row["agent_role"])
+        existing_started = float(row["started_at"] or 0.0)
+    else:
+        existing_root, existing_role, existing_started = "", "", 0.0
+
+    conv_low, root_low = clean_conv.lower(), existing_root.lower()
+    if (root_low == conv_low and existing_role == "orchestrator") or _has_established_top_markers(conn, clean_conv):
+        return False, existing_role, existing_root, []
+
+    candidates: list[str] = []
+    seen: set[str] = {conv_low}
+
+    def _add(raw_id: object) -> None:
+        cand = str(raw_id or "").strip()
+        if cand and (low := cand.lower()) not in seen:
+            seen.add(low)
+            candidates.append(cand)
+
+    spawn_cutoff = now_ts - spawn_grace_sec
+    if root_low == conv_low and existing_role == "main":
+        for sp in conn.execute(
+            "SELECT parent_id, root_session_id FROM subagent_spawns "
+            "WHERE repo_root = ? AND spawned_at >= ? AND spawned_at <= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
+            (repo_root, spawn_cutoff, existing_started + 5.0),
+        ).fetchall():
+            _add(sp["parent_id"])
+            _add(sp["root_session_id"])
+        return False, existing_role, existing_root, candidates[:6]
+
+    if root_low != conv_low:
+        _add(existing_root)
+        for sp in conn.execute(
+            "SELECT parent_id, root_session_id FROM subagent_spawns "
+            "WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
+            (repo_root, spawn_cutoff),
+        ).fetchall():
+            _add(sp["parent_id"])
+            _add(sp["root_session_id"])
+        if existing_role in GENERIC_SPAWN_ROLES:
+            for top in conn.execute(
+                "SELECT root_session_id FROM agent_sessions WHERE repo_root = ? AND conversation_id != ? "
+                "AND status = 'ACTIVE' AND last_heartbeat_at >= ? AND conversation_id = root_session_id ORDER BY last_heartbeat_at DESC",
+                (repo_root, clean_conv, now_ts - heartbeat_ttl_sec),
+            ).fetchall():
+                _add(top["root_session_id"])
+    return False, existing_role, existing_root, candidates[:6]
 
 
 def _extract_role(mapping: Any) -> str:
@@ -96,14 +223,15 @@ def _extract_embedded_json_id(text: str, depth: int, exclude_ids: frozenset[str]
 def _extract_child_id(value: Any, depth: int = 0, exclude_ids: frozenset[str] = frozenset()) -> str:
     if depth > 6 or value is None:
         return ""
+    exclude_low = frozenset(x.lower() for x in exclude_ids)
     if isinstance(value, dict):
         for key in _ID_KEYS:
             cand = value.get(key)
-            if isinstance(cand, str) and (clean := cand.strip()) and clean not in exclude_ids:
+            if isinstance(cand, str) and (clean := cand.strip()) and clean.lower() not in exclude_low:
                 return clean
-        return next((hit for v in value.values() if (hit := _extract_child_id(v, depth + 1, exclude_ids))), "")
+        return next((hit for v in value.values() if (hit := _extract_child_id(v, depth + 1, exclude_low))), "")
     if isinstance(value, list):
-        return next((hit for item in value if (hit := _extract_child_id(item, depth + 1, exclude_ids))), "")
+        return next((hit for item in value if (hit := _extract_child_id(item, depth + 1, exclude_low))), "")
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -113,16 +241,16 @@ def _extract_child_id(value: Any, depth: int = 0, exclude_ids: frozenset[str] = 
                 parsed = json.loads(text)
             except (json.JSONDecodeError, ValueError):
                 parsed = None
-            if parsed is not None and (hit := _extract_child_id(parsed, depth + 1, exclude_ids)):
+            if parsed is not None and (hit := _extract_child_id(parsed, depth + 1, exclude_low)):
                 return hit
         elif "{" in text and "}" in text:
-            if hit := _extract_embedded_json_id(text, depth, exclude_ids):
+            if hit := _extract_embedded_json_id(text, depth, exclude_low):
                 return hit
         for match in _CONV_ID_KV_RE.finditer(text):
-            if (cand := match.group(1).strip()) and cand not in exclude_ids:
+            if (cand := match.group(1).strip()) and cand.lower() not in exclude_low:
                 return cand
         for match in _UUID_RE.finditer(text):
-            if (cand := match.group(0)) not in exclude_ids:
+            if (cand := match.group(0)).lower() not in exclude_low:
                 return cand
     return ""
 

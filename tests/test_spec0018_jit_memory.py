@@ -13,6 +13,7 @@ from hypothesis import given, settings, strategies as st
 
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.project_schema_repair_adapter import ensure_schema_synced_with_repair
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.project_schema_ddl import PROJECT_SCHEMA_SQL
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.project_db_service import project_init, project_upsert_note
@@ -169,29 +170,36 @@ def test_pre_tool_hook_jit_memory_injection_dedup_and_hooks_json(tmp_path: Path,
             args.update({"Target": "Other", "Replacement": "Other"})
         return dispatch_hook_event("pre-tool", {"conversationId": conv_id, "workspacePaths": [str(ws)], "toolCall": {"name": tool, "args": args}})
 
+    def _pre_inv(conv_id: str) -> str:
+        inv = dispatch_hook_event("pre-invocation", {"conversationId": conv_id, "workspacePaths": [str(ws)]})
+        assert set(inv.keys()) <= {"injectSteps"} and "additionalContext" not in inv
+        return "\n".join(extract_injected_messages(inv))
+
     res1 = _call("sess-jit-1", "read_file", kt_file)
-    ctx1 = str(res1.get("additionalContext") or "")
-    assert res1["decision"] == "allow"
+    assert res1 == {"decision": "allow"}
+    ctx1 = _pre_inv("sess-jit-1")
     assert "[PROJECT-NOTES-JIT]" in ctx1
     assert "V31MidiNote" in ctx1
     assert "GlobalRule" not in ctx1
+    assert _pre_inv("sess-jit-1") == ""
 
     res2 = _call("sess-jit-1", "read_file", kt_file)
-    assert res2["decision"] == "allow"
-    assert "V31MidiNote" not in str(res2.get("additionalContext") or "")
+    assert res2 == {"decision": "allow"}
+    assert "V31MidiNote" not in _pre_inv("sess-jit-1")
 
     res3 = _call("sess-jit-1", "edit_file", kt_other)
-    assert res3["decision"] == "allow"
-    assert "V31MidiNote" not in str(res3.get("additionalContext") or "")
+    assert res3 == {"decision": "allow"}
+    assert "V31MidiNote" not in _pre_inv("sess-jit-1")
 
     res_new_sess = _call("sess-jit-2", "read_file", kt_file)
-    assert res_new_sess["decision"] == "allow"
-    assert "[PROJECT-NOTES-JIT]" in str(res_new_sess.get("additionalContext") or "")
-    assert "V31MidiNote" in str(res_new_sess.get("additionalContext") or "")
+    assert res_new_sess == {"decision": "allow"}
+    ctx_new = _pre_inv("sess-jit-2")
+    assert "[PROJECT-NOTES-JIT]" in ctx_new
+    assert "V31MidiNote" in ctx_new
 
     res_other = _call("sess-jit-3", "read_file", py_file)
-    ctx_other = str(res_other.get("additionalContext") or "")
-    assert res_other["decision"] == "allow"
+    assert res_other == {"decision": "allow"}
+    ctx_other = _pre_inv("sess-jit-3")
     assert "[PROJECT-NOTES-JIT]" not in ctx_other
     assert "V31MidiNote" not in ctx_other
 

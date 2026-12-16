@@ -10,12 +10,15 @@ from pathlib import Path
 import pytest
 from hypothesis import given, strategies as st
 
+from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
+from suite.adapters.plugin_data_paths import updater_log_path
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.controllers import hook_dispatcher
 from suite.policies.agent_gate_policy import requires_independent_reviews
 from suite.policies.context_mvi_policy import format_session_start_hint
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.project_db_service import (
     project_init, project_sync_modules, project_upsert_criterion, project_upsert_spec, project_upsert_vision,
@@ -82,26 +85,37 @@ def test_c1_schema_repair_by_hash_and_version_with_plugin_data_backup(
     assert is_db_divergent_from_sql(db_path, sql_path, 13) is False
 
 
-@pytest.mark.parametrize("event_name", ["pre-tool", "stop", "session-start", "post-tool"])
+@pytest.mark.parametrize("event_name", ["pre-tool", "stop", "session-start", "pre-invocation", "post-tool"])
 def test_c2_visible_fail_open_warning_on_internal_hook_error(
     event_name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def _boom(_ev: str, _payload: dict) -> dict:
         raise RuntimeError("boom interno")
 
+    conv_id = f"c16-err-{event_name}"
     monkeypatch.setattr(hook_dispatcher, "try_remote_hook_dispatch", lambda _e, _p: None)
     monkeypatch.setattr(hook_dispatcher, "dispatch_hook_event", _boom)
-    monkeypatch.setattr(hook_dispatcher.sys, "stdin", io.StringIO("{}"))
+    monkeypatch.setattr(hook_dispatcher.sys, "stdin", io.StringIO(json.dumps({"conversationId": conv_id})))
 
     rc = hook_dispatcher.main([event_name])
-    out = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
     assert rc == 0
-    sys_msg = str(out.get("systemMessage") or "")
-    assert "[SUITE-HOOK-WARNING]" in sys_msg
-    assert event_name in sys_msg
-    assert "boom interno" in sys_msg
-    if event_name in {"pre-tool", "stop"}:
-        assert out.get("decision") == "allow"
+    assert "systemMessage" not in out
+    assert "[hook_dispatcher]" in captured.err and "boom interno" in captured.err
+    log_text = updater_log_path().read_text(encoding="utf-8")
+    assert "[SUITE-HOOK-WARNING]" in log_text and "boom interno" in log_text
+    if event_name in {"session-start", "pre-invocation"}:
+        assert set(out.keys()) == {"injectSteps"}
+        sys_msg = "\n".join(extract_injected_messages(out))
+        assert "[SUITE-HOOK-WARNING]" in sys_msg and event_name in sys_msg and "boom interno" in sys_msg
+        assert JitNotesStateAdapter().drain_pending_jit_context(conv_id) == []
+    else:
+        assert out == ({} if event_name == "post-tool" else {"decision": "allow"})
+        inv = dispatch_hook_event("pre-invocation", {"conversationId": conv_id})
+        assert set(inv.keys()) == {"injectSteps"}
+        drained = "\n".join(extract_injected_messages(inv))
+        assert "[SUITE-HOOK-WARNING]" in drained and event_name in drained and "boom interno" in drained
 
 
 def _seed_dual_spec_workspace(ws: Path) -> Path:

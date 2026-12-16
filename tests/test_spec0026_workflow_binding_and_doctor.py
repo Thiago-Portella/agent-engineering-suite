@@ -21,6 +21,7 @@ from suite.policies.agent_gate_policy import is_background_workflow_launch, is_w
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL
 from suite.policies.efficacy_telemetry_policy import STATIC_AND_RIGOR_RULE_CODES, summarize_efficacy_telemetry
 from suite.policies.gate_telemetry_policy import classify_gate_block
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.project_schema_ddl import PROJECT_SCHEMA_SQL
 from suite.services.lifecycle_service import dispatch_hook_event
@@ -131,7 +132,8 @@ def test_workflow_background_launch_preserves_spawns_and_async_wait_and_sync_cle
     base_parent = {"conversationId": parent_id, "workspacePaths": [str(ws)], "lastUserInput": "Rodar workflow paralelo"}
 
     start_res = dispatch_hook_event("session-start", base_parent)
-    assert "[PRESENCE-MESH]" not in str(start_res.get("systemMessage") or "")
+    assert set(start_res.keys()) <= {"injectSteps"} and "systemMessage" not in start_res
+    assert "[PRESENCE-MESH]" not in "\n".join(extract_injected_messages(start_res))
     assert dispatch_hook_event("pre-tool", {**base_parent, "toolCall": {"name": "run_workflow", "args": {}}})["decision"] == "allow"
 
     store = PresenceStoreAdapter()

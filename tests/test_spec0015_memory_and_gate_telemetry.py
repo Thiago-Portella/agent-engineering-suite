@@ -19,6 +19,7 @@ from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.controllers.hook_dispatcher import dispatch_hook_event
 from suite.controllers.mcp_server import dispatch_mcp_tool
 from suite.controllers.suite_cli import main as suite_cli_main
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.services.project_db_service import project_init, project_upsert_note
 from suite.services.review_certification_service import submit_review_verdict, verify_workspace_suite
 from suite.services.workspace_doctor_service import workspace_doctor
@@ -97,7 +98,8 @@ def test_session_start_injects_top_8_notes_and_respects_empty_or_missing_db(tmp_
         project_upsert_note(str(ws_full), note_id=nid, kind=kind, priority=prio, topic=topic, body=body)
     assert len(read_top_knowledge_notes(ws_full, limit=8)) == 8
     res_full = dispatch_hook_event("session-start", {"conversationId": "c15-full", "workspacePaths": [str(ws_full)]})
-    ctx = str(res_full.get("additionalContext") or "")
+    assert set(res_full.keys()) == {"injectSteps"} and "additionalContext" not in res_full and "systemMessage" not in res_full
+    ctx = "\n".join(extract_injected_messages(res_full))
     assert "[PROJECT-NOTES]" in ctx
     for topic in ("TopCrit1", "TopCrit2", "TopHigh1", "TopHigh2", "TopPit1", "TopPit2", "TopMed1", "TopMed2"):
         assert topic in ctx
@@ -108,12 +110,14 @@ def test_session_start_injects_top_8_notes_and_respects_empty_or_missing_db(tmp_
     ws_none.mkdir()
     assert project_init(str(ws_empty), name="empty")["ok"] is True
     res_empty = dispatch_hook_event("session-start", {"conversationId": "c15-empty", "workspacePaths": [str(ws_empty)]})
-    assert "additionalContext" not in res_empty or not res_empty["additionalContext"]
+    assert set(res_empty.keys()) <= {"injectSteps"} and "additionalContext" not in res_empty and "systemMessage" not in res_empty
+    assert "[PROJECT-NOTES]" not in "\n".join(extract_injected_messages(res_empty))
     assert read_top_knowledge_notes(ws_none, limit=8) == []
     res_none = dispatch_hook_event("session-start", {"conversationId": "c15-none", "workspacePaths": [str(ws_none)]})
     assert not (ws_none / ".agents" / "project.db").exists()
-    assert "additionalContext" not in res_none or not res_none["additionalContext"]
-    assert "\n" not in str(res_none.get("systemMessage") or "")
+    assert set(res_none.keys()) <= {"injectSteps"} and "additionalContext" not in res_none and "systemMessage" not in res_none
+    none_msgs = extract_injected_messages(res_none)
+    assert "[PROJECT-NOTES]" not in "\n".join(none_msgs) and all("\n" not in m for m in none_msgs)
 
 
 def test_prompts_and_guidelines_reference_notes_and_gate_telemetry() -> None:

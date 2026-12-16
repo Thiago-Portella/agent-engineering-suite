@@ -6,6 +6,10 @@ import json
 import time
 from typing import Any
 
+from suite.adapters.antigravity_runtime_log_adapter import (
+    resolve_child_role_from_parent_logs,
+    resolve_post_tool_invoke_bindings_from_transcript,
+)
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
@@ -16,7 +20,9 @@ from suite.policies.agent_gate_policy import (
     compute_spawn_pool_params,
     is_background_workflow_launch,
     is_readonly_agent_role,
+    is_top_level_agent_role,
     is_workflow_child_payload,
+    normalize_agent_role,
 )
 from suite.policies.path_identity_policy import extract_task_summary
 from suite.services.checkpoint_service import auto_provision_worktree_on_collision, is_target_in_own_worktree
@@ -103,14 +109,39 @@ class PresenceCoordService:
         ]
         return hashlib.sha256(json.dumps(compact, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
 
+    def _reconcile_runtime_child_binding(
+        self, payload: dict[str, Any], conv_id: str, repo_root: str, explicit_role: str, now_ts: float
+    ) -> None:
+        transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+        if (
+            not conv_id
+            or not transcript_path
+            or is_top_level_agent_role(explicit_role)
+            or normalize_agent_role(explicit_role) not in GENERIC_SPAWN_ROLES
+        ):
+            return
+        has_direct, _existing_role, _existing_root, candidate_parents = self.store.get_reconciliation_context(
+            conv_id, repo_root, now_ts
+        )
+        if has_direct or not candidate_parents:
+            return
+        matched = resolve_child_role_from_parent_logs(transcript_path, conv_id, candidate_parents)
+        if matched is None:
+            return
+        parent_id, exact_role = matched
+        root_id = self.store.get_root_session_id(parent_id)
+        SubagentBindingAdapter(self.store).bind_child_session(conv_id, root_id, exact_role, now_ts)
+
     def on_session_or_invocation(self, payload: dict[str, Any], event_type: str) -> dict[str, Any]:
         conv_id, repo_root, ws_path, model_name, task = self._ctx(payload)
         if not conv_id or not (payload.get("workspacePaths") or []):
             return {}
         now_ts = time.time()
+        explicit_role = _extract_explicit_role(payload)
+        self._reconcile_runtime_child_binding(payload, conv_id, repo_root, explicit_role, now_ts)
         root_id = self.store.upsert_session(
             conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
-            explicit_role=_extract_explicit_role(payload),
+            explicit_role=explicit_role,
             is_workflow_child=is_workflow_child_payload(payload),
         )
         if root_id != conv_id:
@@ -138,7 +169,7 @@ class PresenceCoordService:
             if wt.get("ok") and wt.get("worktree_path"):
                 wt_path, branch = str(wt["worktree_path"]), str(wt.get("branch") or "")
                 msg = f"{reason}\n[PRESENCE-WORKTREE] Worktree isolado provisionado automaticamente em '{wt_path}' (branch '{branch}'). Aplique suas edições nesse caminho."
-                return {"decision": "deny", "reason": msg, "auto_worktree_path": wt_path}
+                return {"decision": "deny", "reason": msg}
         return {"decision": "deny", "reason": reason}
 
     def on_pre_tool_use(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -146,9 +177,11 @@ class PresenceCoordService:
         if not conv_id:
             return {"decision": "allow"}
         now_ts = time.time()
+        explicit_role = _extract_explicit_role(payload)
+        self._reconcile_runtime_child_binding(payload, conv_id, repo_root, explicit_role, now_ts)
         self.store.upsert_session(
             conv_id, repo_root, ws_path, model_name, task, "ACTIVE", now_ts,
-            explicit_role=_extract_explicit_role(payload),
+            explicit_role=explicit_role,
             is_workflow_child=is_workflow_child_payload(payload),
         )
 
@@ -220,8 +253,25 @@ class PresenceCoordService:
             return {}
         binding = extract_subagent_binding_from_post_tool(payload)
         if binding is None:
-            keys = sorted(str(k) for k in payload.keys()) if isinstance(payload, dict) else []
-            append_diagnostic_log("subagent_binding", f"PostToolUse invoke_subagent sem binding extraído; chaves={keys}")
+            transcript_path = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+            raw_step = payload.get("stepIdx")
+            step_idx = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+            if transcript_path and parent_id:
+                transcript_bindings = resolve_post_tool_invoke_bindings_from_transcript(
+                    transcript_path, parent_id, step_idx=step_idx
+                )
+                if transcript_bindings:
+                    root_id = self.store.get_root_session_id(parent_id)
+                    binder = SubagentBindingAdapter(self.store)
+                    last_res: dict[str, Any] = {}
+                    now_ts = time.time()
+                    for cid, role in transcript_bindings:
+                        last_res = binder.bind_child_session(cid, root_id, role, now_ts)
+                    return last_res
+                return {}
+            if not transcript_path:
+                keys = sorted(str(k) for k in payload.keys()) if isinstance(payload, dict) else []
+                append_diagnostic_log("subagent_binding", f"PostToolUse invoke_subagent sem binding extraído; chaves={keys}")
             return {}
         child_conv_id, exact_role = binding
         root_id = self.store.get_root_session_id(parent_id) if parent_id else child_conv_id

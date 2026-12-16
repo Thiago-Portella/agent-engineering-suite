@@ -16,6 +16,7 @@ from suite.adapters.session_runtime_state_adapter import (
     is_valid_session_identifier, session_manifest_exists, to_workspace_relative_posix,
 )
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.mcp_tools_catalog import TOOLS_CATALOG
 from suite.policies.orchestrator_guard_policy import (
     ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS, detect_orchestrator_session, evaluate_orchestrator_mcp_access,
@@ -239,5 +240,7 @@ def test_integration_mvi_stop_guard_prompts_once_then_allows_without_loop(fast_g
     reason = str(first_stop.get("reason", ""))
     assert ".agents/project.db" in reason and ("project_init" in reason or "context-setup" in reason) and "context-manager" not in reason
     second_stop = dispatch_hook_event("stop", stop_pl)
-    assert second_stop["decision"] == "allow"
-    assert "smart-commit-worktrees" in str(second_stop.get("systemMessage", ""))
+    assert second_stop == {"decision": "allow"}
+    next_inv = dispatch_hook_event("pre-invocation", {"conversationId": "mvi-guard-01", "workspacePaths": ws_l})
+    inv_msg = "\n".join(extract_injected_messages(next_inv))
+    assert set(next_inv.keys()) == {"injectSteps"} and "smart-commit-worktrees" in inv_msg and "Conventional Commit" in inv_msg

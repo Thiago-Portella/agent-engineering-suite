@@ -3,6 +3,7 @@
 
 from typing import Any
 
+from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.session_runtime_state_adapter import (
@@ -215,12 +216,12 @@ def evaluate_mvi_stop_guard(payload: dict[str, Any], store: PresenceStoreAdapter
 def finalize_approved_stop_session(
     payload: dict[str, Any], stop_result: dict[str, Any], store: PresenceStoreAdapter | None = None
 ) -> dict[str, Any]:
-    """Fecha manifesto ativo como completed e anexa lembrete não-bloqueante de commit quando aplicável."""
+    """Fecha manifesto ativo como completed e enfileira lembrete não-bloqueante de commit quando aplicável."""
     if stop_result.get("decision") != "allow":
         return stop_result
     ctx = _resolve_root_stop_context(payload, store=store)
     if ctx is None:
-        return stop_result
+        return {"decision": "allow"}
     root_id, tstate, proj_ws, is_git_repo = ctx
 
     if proj_ws and session_manifest_exists(proj_ws, root_id):
@@ -237,8 +238,11 @@ def finalize_approved_stop_session(
     if bool(tstate.get("touched_files")) and is_git_repo and proj_ws and has_uncommitted_git_changes(proj_ws):
         reminder = format_commit_reminder(True)
         if reminder:
-            out = dict(stop_result)
-            existing = str(out.get("systemMessage") or "").strip()
-            out["systemMessage"] = f"{existing}\n{reminder}" if existing else reminder
-            return out
-    return stop_result
+            try:
+                JitNotesStateAdapter(store or PresenceStoreAdapter()).enqueue_pending_jit_context(root_id, reminder)
+            except Exception as exc:
+                append_diagnostic_log(
+                    "session_lifecycle",
+                    f"Falha segura ao enfileirar lembrete de commit '{root_id}': {exc}",
+                )
+    return {"decision": "allow"}

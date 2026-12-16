@@ -1,5 +1,5 @@
 # Role: adapter
-"""Adaptador SQLite WAL em $PLUGIN_DATA/presence_mesh.db para estado JIT (session_injected_notes, session_injected_blast_radius e session_auto_checkpoints)."""
+"""Adaptador SQLite WAL em $PLUGIN_DATA/presence_mesh.db para estado JIT e fila session_pending_jit_context."""
 
 from __future__ import annotations
 
@@ -10,10 +10,17 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
-from suite.adapters.presence_store_adapter import ACTIVE_HEARTBEAT_TTL_SECONDS, PresenceStoreAdapter
+from suite.adapters.presence_store_adapter import (
+    ACTIVE_HEARTBEAT_TTL_SECONDS,
+    IDLE_FILE_TTL_SECONDS,
+    PresenceStoreAdapter,
+)
 from suite.adapters.subagent_binding_adapter import lookup_binding
 
 _LOGGER = logging.getLogger(__name__)
+PENDING_JIT_TTL_SECONDS = IDLE_FILE_TTL_SECONDS
+MAX_PENDING_JIT_ITEMS_PER_SESSION = 8
+MAX_PENDING_JIT_CONTENT_CHARS = 8192
 _JIT_SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS session_injected_notes ("
     "root_session_id TEXT NOT NULL, "
@@ -41,7 +48,25 @@ _AUTO_CHECKPOINTS_SCHEMA_SQL = (
     "PRIMARY KEY (root_session_id, repo_root)"
     ");"
 )
-_ALL_JIT_SCHEMAS = (_JIT_SCHEMA_SQL, _BLAST_RADIUS_SCHEMA_SQL, _AUTO_CHECKPOINTS_SCHEMA_SQL)
+_PENDING_JIT_SCHEMA_SQL = (
+    "CREATE TABLE IF NOT EXISTS session_pending_jit_context ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "conversation_id TEXT NOT NULL, "
+    "content TEXT NOT NULL, "
+    "created_at REAL NOT NULL"
+    ");"
+)
+_PENDING_JIT_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_pending_jit_conv "
+    "ON session_pending_jit_context(conversation_id, id);"
+)
+_ALL_JIT_SCHEMAS = (
+    _JIT_SCHEMA_SQL,
+    _BLAST_RADIUS_SCHEMA_SQL,
+    _AUTO_CHECKPOINTS_SCHEMA_SQL,
+    _PENDING_JIT_SCHEMA_SQL,
+    _PENDING_JIT_INDEX_SQL,
+)
 _DbKey = tuple[str, int, int]
 _ENSURED_JIT_DBS: set[_DbKey] = set()
 
@@ -56,7 +81,7 @@ def _db_identity(db_path: Path) -> _DbKey | None:
 
 
 class JitNotesStateAdapter:
-    """Persiste e consulta estado JIT (notas, blast-radius e auto-checkpoints) por árvore de sessão."""
+    """Persiste e consulta estado JIT (notas, blast-radius, auto-checkpoints e fila pendente) por sessão."""
 
     def __init__(self, store: PresenceStoreAdapter | None = None) -> None:
         self.store = store or PresenceStoreAdapter()
@@ -252,3 +277,72 @@ class JitNotesStateAdapter:
             for row in rows
             if row["root_session_id"] and (cleaned := str(row["root_session_id"]).strip())
         }
+
+    def enqueue_pending_jit_context(
+        self, conversation_id: str, content: str, *,
+        now_ts: float | None = None, max_per_session: int = MAX_PENDING_JIT_ITEMS_PER_SESSION,
+    ) -> bool:
+        """Enfileira contexto JIT pendente com TTL e limite por sessão."""
+        conv = str(conversation_id or "").strip()
+        text = str(content or "").strip()
+        if not conv or not text:
+            return False
+        text = text[:MAX_PENDING_JIT_CONTENT_CHARS]
+        ts = time.time() if now_ts is None else float(now_ts)
+        cutoff = ts - PENDING_JIT_TTL_SECONDS
+        cap = max(1, int(max_per_session))
+        with self._write_tx() as conn:
+            conn.execute("DELETE FROM session_pending_jit_context WHERE created_at < ?;", (cutoff,))
+            dup = conn.execute(
+                "SELECT id FROM session_pending_jit_context WHERE conversation_id = ? AND content = ? ORDER BY id DESC LIMIT 1;",
+                (conv, text),
+            ).fetchone()
+            if dup is not None:
+                conn.execute("UPDATE session_pending_jit_context SET created_at = ? WHERE id = ?;", (ts, int(dup["id"])))
+                return True
+            existing = conn.execute(
+                "SELECT id FROM session_pending_jit_context WHERE conversation_id = ? ORDER BY id ASC;",
+                (conv,),
+            ).fetchall()
+            excess = len(existing) - (cap - 1)
+            if excess > 0:
+                trim_upto_id = int(existing[excess - 1]["id"])
+                conn.execute(
+                    "DELETE FROM session_pending_jit_context WHERE conversation_id = ? AND id <= ?;",
+                    (conv, trim_upto_id),
+                )
+            conn.execute(
+                "INSERT INTO session_pending_jit_context (conversation_id, content, created_at) VALUES (?, ?, ?);",
+                (conv, text, ts),
+            )
+        return True
+
+    def drain_pending_jit_context(self, conversation_id: str, *, now_ts: float | None = None) -> list[str]:
+        """Drena atomicamente blocos JIT pendentes com fast-path read-only quando a fila está vazia."""
+        conv = str(conversation_id or "").strip()
+        if not conv:
+            return []
+        ts = time.time() if now_ts is None else float(now_ts)
+        cutoff = ts - PENDING_JIT_TTL_SECONDS
+        with closing(self.store.connect()) as conn:
+            self._ensure_table(conn)
+            has_pending = conn.execute(
+                "SELECT 1 FROM session_pending_jit_context WHERE conversation_id = ? AND created_at >= ? LIMIT 1;",
+                (conv, cutoff),
+            ).fetchone()
+        if has_pending is None:
+            return []
+        with self._write_tx() as conn:
+            rows = conn.execute(
+                "SELECT id, content FROM session_pending_jit_context "
+                "WHERE conversation_id = ? AND created_at >= ? ORDER BY id ASC;",
+                (conv, cutoff),
+            ).fetchall()
+            if rows:
+                max_id = int(rows[-1]["id"])
+                conn.execute(
+                    "DELETE FROM session_pending_jit_context WHERE conversation_id = ? AND id <= ?;",
+                    (conv, max_id),
+                )
+            conn.execute("DELETE FROM session_pending_jit_context WHERE created_at < ?;", (cutoff,))
+        return [str(r["content"]) for r in rows if r["content"]]

@@ -18,6 +18,7 @@ from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.controllers.mcp_server import dispatch_mcp_tool
 from suite.controllers.suite_cli import main as suite_cli_main
 from suite.policies.code_intel_policy import compute_blast_radius
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.memory_notes_policy import normalize_path_globs, note_matches_path, select_and_format_session_notes
 from suite.services.code_intel_service import run_code_intel
 from suite.services.lifecycle_service import dispatch_hook_event
@@ -163,21 +164,30 @@ def test_jit_cross_workspace_isolation_and_write_file_injection(tmp_path: Path) 
         return dispatch_hook_event("pre-tool", {"conversationId": cid, "workspacePaths": [str(ws)], "toolCall": {"name": tool, "args": args}})
 
     res_ext = _hook("sess-cross-ws", "read_file", {"Path": str(ext_kt)})
-    assert res_ext["decision"] == "allow"
+    assert res_ext == {"decision": "allow"}
     assert "additionalContext" not in res_ext
     jit_state = JitNotesStateAdapter(PresenceStoreAdapter())
     assert jit_state.get_injected_note_ids("sess-cross-ws") == set()
+    assert jit_state.drain_pending_jit_context("sess-cross-ws") == []
 
     res_in = _hook("sess-cross-ws", "read_file", {"Path": str(ws_kt)})
-    assert res_in["decision"] == "allow"
-    assert "[PROJECT-NOTES-JIT]" in str(res_in.get("additionalContext") or "")
-    assert "AndroidAudioLock" in str(res_in.get("additionalContext") or "")
+    assert res_in == {"decision": "allow"}
     assert jit_state.get_injected_note_ids("sess-cross-ws") == {"kt-only-note"}
 
     res_write = _hook("sess-write-jit", "write_file", {"Path": str(ws / "android" / "NewBridge.kt"), "Content": "// Role: adapter\nclass NewBridge {}\n", "Overwrite": True})
-    assert res_write["decision"] == "allow"
-    assert "[PROJECT-NOTES-JIT]" in str(res_write.get("additionalContext") or "")
-    assert "AndroidAudioLock" in str(res_write.get("additionalContext") or "")
+    assert res_write == {"decision": "allow"}
+
+    inv_in = dispatch_hook_event("pre-invocation", {"conversationId": "sess-cross-ws", "workspacePaths": [str(ws)]})
+    ctx_in = "\n".join(extract_injected_messages(inv_in))
+    assert set(inv_in.keys()) == {"injectSteps"}
+    assert "[PROJECT-NOTES-JIT]" in ctx_in
+    assert "AndroidAudioLock" in ctx_in
+
+    inv_write = dispatch_hook_event("pre-invocation", {"conversationId": "sess-write-jit", "workspacePaths": [str(ws)]})
+    ctx_write = "\n".join(extract_injected_messages(inv_write))
+    assert set(inv_write.keys()) == {"injectSteps"}
+    assert "[PROJECT-NOTES-JIT]" in ctx_write
+    assert "AndroidAudioLock" in ctx_write
 
 
 def test_corrupted_path_globs_isolation_cache_non_poisoning_and_upsert_non_clobber(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

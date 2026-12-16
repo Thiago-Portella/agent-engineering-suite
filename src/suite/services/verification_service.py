@@ -242,7 +242,7 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
     ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws, active_spec_id=active_spec, check_active_specs=bool(active_spec or need_reviews))
     if not ok_proj:
         msg = "[SUITE STOP GATE — PORTÕES MATEMÁTICOS DO PROJETO (.agents/project.db)]\n- " + "\n- ".join(proj_failures)
-        return {"decision": "continue", "reason": msg, "message": msg}
+        return {"decision": "continue", "reason": msg}
     return {"decision": "allow"}
 
 

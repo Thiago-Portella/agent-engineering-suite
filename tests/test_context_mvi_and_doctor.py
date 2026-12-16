@@ -14,6 +14,7 @@ import suite.services.workspace_doctor_service as doctor_service
 from suite.controllers.mcp_server import dispatch_mcp_tool
 from suite.controllers.suite_cli import main as cli_main
 from suite.policies.context_mvi_policy import audit_plugin_catalog_sync, format_session_start_hint
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.project_db_service import project_init
 from suite.services.workspace_doctor_service import workspace_doctor
@@ -205,22 +206,25 @@ def test_session_start_hook_mvi_hint_and_empty_workspace_behavior(
     monkeypatch.setattr(session_adapter, "presence_db_path", lambda: tmp_path / "clean_presence.db")
     assert dispatch_hook_event("session-start", {"conversationId": "c-empty", "workspacePaths": []}) == {}
     missing_out = dispatch_hook_event("session-start", {"conversationId": "c1", "workspacePaths": [str(tmp_path)]})
-    missing_msg = str(missing_out.get("systemMessage", ""))
-    assert missing_out.get("decision") != "deny" and missing_msg != "" and "\n" not in missing_msg
+    assert set(missing_out.keys()) == {"injectSteps"} and "systemMessage" not in missing_out and "additionalContext" not in missing_out
+    missing_msgs = extract_injected_messages(missing_out)
+    assert len(missing_msgs) == 1 and "\n" not in missing_msgs[0]
+    missing_msg = missing_msgs[0]
     assert ".agents/project.db" in missing_msg and "project_init" in missing_msg and "context-setup" in missing_msg and "context-manager" not in missing_msg
 
     ctx_dir = tmp_path / ".agents" / "context"
     ctx_dir.mkdir(parents=True)
     (ctx_dir / "navigation.md").write_text("# Legacy\n", encoding="utf-8")
     legacy_out = dispatch_hook_event("session-start", {"conversationId": "c2", "workspacePaths": [str(tmp_path)]})
-    legacy_msg = str(legacy_out.get("systemMessage", ""))
-    assert legacy_out.get("decision") != "deny" and legacy_msg != "" and "\n" not in legacy_msg
-    assert "project_migrate_legacy" in legacy_msg and "context-manager" not in legacy_msg
+    assert set(legacy_out.keys()) == {"injectSteps"} and "systemMessage" not in legacy_out and "additionalContext" not in legacy_out
+    legacy_msg = "\n".join(extract_injected_messages(legacy_out))
+    legacy_hints = [ln for ln in legacy_msg.splitlines() if ln.startswith("[SUITE-HINT]")]
+    assert len(legacy_hints) == 1 and "project_migrate_legacy" in legacy_hints[0] and "context-manager" not in legacy_hints[0]
 
     assert project_init(str(tmp_path), name="hook-demo", stack="python")["ok"] is True
     healthy_out = dispatch_hook_event("session-start", {"conversationId": "c3", "workspacePaths": [str(tmp_path)]})
-    assert healthy_out.get("decision") != "deny"
-    assert "project_migrate_legacy" not in str(healthy_out.get("systemMessage", ""))
+    assert set(healthy_out.keys()) <= {"injectSteps"} and "systemMessage" not in healthy_out and "additionalContext" not in healthy_out
+    assert "project_migrate_legacy" not in "\n".join(extract_injected_messages(healthy_out))
 
 
 def test_clean_cut_project_db_passes_mvi_detector_stop_guard_and_doctor(fast_git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:

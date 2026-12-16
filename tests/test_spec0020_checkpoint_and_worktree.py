@@ -202,9 +202,11 @@ def test_e2e_checkpoint_rewind_presence_worktree_and_tmp_clean(tmp_path: Path, f
     svc = PresenceCoordService(PresenceStoreAdapter(pdata / "presence_mesh.db"))
     assert svc.on_pre_tool_use({"conversationId": "s1", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(readme)}}})["decision"] == "allow"
     hit = svc.on_pre_tool_use({"conversationId": "s2", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(readme)}}})
-    assert hit["decision"] == "deny" and "[PRESENCE-WORKTREE]" in hit["reason"]
+    assert hit["decision"] == "deny" and "[PRESENCE-WORKTREE]" in hit["reason"] and "auto_worktree_path" not in hit
     assert "BLOQUEIO DE COORDENAÇÃO" in hit["reason"] or "COLISÃO DE ARQUIVO" in hit["reason"]
-    wt_s2 = Path(hit["auto_worktree_path"]).resolve()
+    wt_match = re.search(r"provisionado automaticamente em '([^']+)'", hit["reason"])
+    assert wt_match is not None, hit["reason"]
+    wt_s2 = Path(wt_match.group(1)).resolve()
     assert wt_s2.is_dir() and wt_s2.is_relative_to((pdata / "worktrees").resolve()) and not wt_s2.is_relative_to(ws.resolve())
     wt_old = Path(ensure_session_worktree(str(ws), "s-old", data_dir=pdata)["worktree_path"]).resolve()
     old_ts = time.time() - 10 * 86400.0

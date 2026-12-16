@@ -11,6 +11,7 @@ import pytest
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.session_runtime_state_adapter import SessionRuntimeStateAdapter
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.orchestrator_guard_policy import ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.review_certification_service import get_tree_gate_status
@@ -226,24 +227,32 @@ def test_scenario5_non_blocking_commit_reminder_dirty_vs_clean_and_no_edit(
     ws_l = [str(fast_git_repo)]
     (fast_git_repo / ".agents" / "context").mkdir(parents=True)
 
-    # Dirty working tree com edição verificada -> allow (nunca continue) + systemMessage discreto
+    # Dirty working tree com edição verificada -> allow limpo (sem systemMessage) + lembrete drenado no próximo PreInvocation
     dispatch_hook_event("session-start", {"conversationId": "s5-dirty", "workspacePaths": ws_l, "lastUserInput": "Commit"})
     _write_verified_test(fast_git_repo, "s5-dirty", "test_dirty.py")
     monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: True)
     res_dirty = dispatch_hook_event("stop", {"conversationId": "s5-dirty", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
-    assert res_dirty["decision"] == "allow"
-    msg = str(res_dirty.get("systemMessage", ""))
+    assert res_dirty == {"decision": "allow"}
+    inv_dirty = dispatch_hook_event("pre-invocation", {"conversationId": "s5-dirty", "workspacePaths": ws_l})
+    msg = "\n".join(extract_injected_messages(inv_dirty))
+    assert set(inv_dirty.keys()) == {"injectSteps"}
     assert "smart-commit-worktrees" in msg and "Conventional Commit" in msg
+    PresenceStoreAdapter().mark_session_status("s5-dirty", "IDLE", 0.0)
 
-    # Working tree limpo com edição verificada -> allow sem systemMessage de commit
+    # Working tree limpo com edição verificada -> allow limpo sem lembrete de commit
     dispatch_hook_event("session-start", {"conversationId": "s5-clean", "workspacePaths": ws_l, "lastUserInput": "Limpo"})
     _write_verified_test(fast_git_repo, "s5-clean", "test_clean.py")
     monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: False)
     res_clean = dispatch_hook_event("stop", {"conversationId": "s5-clean", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
     assert res_clean == {"decision": "allow"}
+    inv_clean = dispatch_hook_event("pre-invocation", {"conversationId": "s5-clean", "workspacePaths": ws_l})
+    assert "smart-commit-worktrees" not in "\n".join(extract_injected_messages(inv_clean))
+    PresenceStoreAdapter().mark_session_status("s5-clean", "IDLE", 0.0)
 
-    # Repo sujo mas sem edição de código na sessão -> allow sem systemMessage de commit
+    # Repo sujo mas sem edição de código na sessão -> allow limpo sem lembrete de commit
     dispatch_hook_event("session-start", {"conversationId": "s5-noedit", "workspacePaths": ws_l, "lastUserInput": "SemEdit"})
     monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: True)
     res_noedit = dispatch_hook_event("stop", {"conversationId": "s5-noedit", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})
     assert res_noedit == {"decision": "allow"}
+    inv_noedit = dispatch_hook_event("pre-invocation", {"conversationId": "s5-noedit", "workspacePaths": ws_l})
+    assert "smart-commit-worktrees" not in "\n".join(extract_injected_messages(inv_noedit))

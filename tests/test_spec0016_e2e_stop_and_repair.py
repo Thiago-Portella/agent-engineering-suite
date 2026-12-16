@@ -9,13 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from suite.adapters.plugin_data_paths import project_db_backups_dir
+from suite.adapters.plugin_data_paths import project_db_backups_dir, updater_log_path
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, _rebuild_db_unlocked
 from suite.adapters.project_schema_repair_adapter import (
     compute_sql_sha256, ensure_schema_synced_with_repair, read_applied_sql_sha256, workspace_state_key,
 )
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.controllers import hook_dispatcher
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.project_db_service import project_init, project_sync_modules, project_upsert_spec
 from test_spec0016_resilience_and_stop_calibration import _seed_dual_spec_workspace, _seed_legacy_obsolete_db
@@ -139,7 +140,8 @@ def test_c1_concurrent_repair_double_checked_locking_single_rebuild(tmp_path: Pa
 @pytest.mark.parametrize(
     ("event_name", "raw_stdin", "expect_warning"),
     [("pre-tool", "{broken", True), ("stop", "{broken", True), ("pre-tool", "[1,2,3]", True),
-     ("session-start", "[1,2,3]", True), ("pre-tool", "", False), ("stop", "", False)],
+     ("session-start", "[1,2,3]", True), ("pre-invocation", "{broken", True), ("post-tool", "{broken", True),
+     ("pre-tool", "", False), ("stop", "", False)],
 )
 def test_c2_stdin_malformed_non_dict_and_empty_fail_open(
     event_name: str, raw_stdin: str, expect_warning: bool, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -148,11 +150,23 @@ def test_c2_stdin_malformed_non_dict_and_empty_fail_open(
     monkeypatch.setattr(hook_dispatcher, "dispatch_hook_event", lambda ev, _pl: {} if ev in {"session-start", "pre-invocation", "post-tool"} else {"decision": "allow"})
     monkeypatch.setattr(hook_dispatcher.sys, "stdin", io.StringIO(raw_stdin))
     rc = hook_dispatcher.main([event_name])
-    out = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    out = json.loads(captured.out)
     assert rc == 0
-    if event_name in {"pre-tool", "stop"}: assert out.get("decision") == "allow"
-    if expect_warning: assert "[SUITE-HOOK-WARNING]" in str(out.get("systemMessage") or "")
-    else: assert "systemMessage" not in out
+    assert "systemMessage" not in out
+    if event_name in {"pre-tool", "stop"}:
+        assert out == {"decision": "allow"}
+    elif event_name == "post-tool":
+        assert out == {}
+    if expect_warning:
+        assert "[hook_dispatcher]" in captured.err
+        assert "[SUITE-HOOK-WARNING]" in updater_log_path().read_text(encoding="utf-8")
+        if event_name in {"session-start", "pre-invocation"}:
+            assert set(out.keys()) == {"injectSteps"}
+            assert "[SUITE-HOOK-WARNING]" in "\n".join(extract_injected_messages(out))
+    else:
+        assert captured.err == ""
+        assert "injectSteps" not in out
 
 
 def test_c3_e2e_stop_gate_binding_failsafe_draft_ignore_and_modules_sync(tmp_path: Path) -> None:

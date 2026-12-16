@@ -6,7 +6,12 @@ from contextlib import closing
 from pathlib import Path
 
 from suite.adapters.plugin_data_paths import presence_db_path
-from suite.adapters.subagent_binding_adapter import BINDINGS_SCHEMA_SQL, lookup_binding
+from suite.adapters.subagent_binding_adapter import (
+    BINDINGS_SCHEMA_SQL,
+    lookup_binding,
+    persist_explicit_role_binding,
+    query_reconciliation_context,
+)
 from suite.policies.agent_gate_policy import GENERIC_SPAWN_ROLES, is_top_level_agent_role, normalize_agent_role, resolve_preserved_role
 
 _LOGGER = logging.getLogger(__name__)
@@ -149,16 +154,42 @@ class PresenceStoreAdapter:
         raw_role = normalize_agent_role(row["agent_role"])
         return root_id, ("subagent" if raw_role == "main" else raw_role)
 
+    def _consume_spawn_for_direct_binding(
+        self, conn: sqlite3.Connection, direct_root: str, resolved_role: str,
+        repo_root: str, cutoff: float, *, is_workflow_child: bool,
+    ) -> None:
+        matched = conn.execute(
+            "SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns "
+            "WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 "
+            "AND (root_session_id = ? OR parent_id = ?) AND agent_role = ? ORDER BY spawned_at ASC LIMIT 1",
+            (repo_root, cutoff, direct_root, direct_root, resolved_role),
+        ).fetchone()
+        if matched is None and is_workflow_child:
+            matched = conn.execute(
+                "SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns "
+                "WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 "
+                "AND (root_session_id = ? OR parent_id = ?) "
+                "AND agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm') ORDER BY spawned_at ASC LIMIT 1",
+                (repo_root, cutoff, direct_root, direct_root),
+            ).fetchone()
+        if matched is not None:
+            self._consume_spawn_slot(conn, matched)
+
     def _resolve_root_and_role_for_new_session(
         self, conn: sqlite3.Connection, conversation_id: str, repo_root: str,
         current_task: str, now_ts: float, explicit_role: str = "", *, is_workflow_child: bool = False,
     ) -> tuple[str, str]:
         norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
+        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
         if (direct := lookup_binding(conn, conversation_id)) is not None:
-            return direct[0], resolve_preserved_role(norm_explicit, direct[1])
+            resolved_role = resolve_preserved_role(norm_explicit, direct[1])
+            if direct[0] != conversation_id:
+                self._consume_spawn_for_direct_binding(
+                    conn, direct[0], resolved_role, repo_root, cutoff, is_workflow_child=is_workflow_child,
+                )
+            return direct[0], resolved_role
         if is_top_level_agent_role(norm_explicit):
             return conversation_id, norm_explicit
-        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
         if norm_explicit not in GENERIC_SPAWN_ROLES:
             matched = conn.execute(
                 "SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns "
@@ -195,6 +226,7 @@ class PresenceStoreAdapter:
                     "SELECT conversation_id, root_session_id, agent_role, current_task FROM agent_sessions WHERE conversation_id = ?",
                     (conversation_id,),
                 ).fetchone()
+                norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
                 if existing is None:
                     root_id, ag_role = self._resolve_root_and_role_for_new_session(
                         conn, conversation_id, repo_root, current_task, now_ts, explicit_role, is_workflow_child=is_workflow_child,
@@ -206,7 +238,6 @@ class PresenceStoreAdapter:
                     )
                 else:
                     direct = lookup_binding(conn, conversation_id)
-                    norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
                     root_id = existing["root_session_id"] or conversation_id
                     if direct is not None:
                         root_id = direct[0]
@@ -234,12 +265,29 @@ class PresenceStoreAdapter:
                         "model_name = ?, current_task = ?, status = ?, last_heartbeat_at = ? WHERE conversation_id = ?",
                         (root_id, ag_role, repo_root, workspace_path, model_name, current_task or existing["current_task"], status, now_ts, conversation_id),
                     )
+                if (
+                    norm_explicit not in GENERIC_SPAWN_ROLES
+                    and not is_top_level_agent_role(norm_explicit)
+                    and root_id != conversation_id
+                ):
+                    persist_explicit_role_binding(conn, conversation_id, root_id, ag_role, now_ts)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
                 raise
         self.mark_initialized()
         return root_id
+
+    def get_reconciliation_context(
+        self, conversation_id: str, repo_root: str, now_ts: float
+    ) -> tuple[bool, str, str, list[str]]:
+        """Retorna (has_specific_direct, existing_role, existing_root, candidate_parents[:6]) em 1 conexão."""
+        with closing(self.connect()) as conn:
+            return query_reconciliation_context(
+                conn, conversation_id, repo_root, now_ts,
+                spawn_grace_sec=SUBAGENT_GRACE_SECONDS,
+                heartbeat_ttl_sec=ACTIVE_HEARTBEAT_TTL_SECONDS,
+            )
 
     def get_session_identity(self, conversation_id: str) -> tuple[str, str]:
         """Retorna (root_session_id, agent_role) reconciliando subagent_direct_bindings e agent_sessions."""

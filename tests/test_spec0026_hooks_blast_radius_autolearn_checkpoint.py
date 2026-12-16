@@ -20,6 +20,7 @@ from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.review_verification_adapter import filter_existing_workspace_files, record_review_audit_and_verifications_atomic
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL, plan_auto_checkpoint_cap
 from suite.policies.code_intel_policy import compute_blast_radius, extract_config_references
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.jit_blast_radius_policy import BLAST_RADIUS_JIT_HEADER_PREFIX, format_blast_radius_jit_block
 from suite.policies.review_learning_policy import AUTO_NOTE_ID_PREFIX, MAX_AUTO_TOPIC_CHARS, _normalize_clean_rel_path, distill_rejection_pitfall_note, extract_concrete_relative_paths, redact_sensitive_text
 from suite.services import checkpoint_service as cps, jit_memory_service as jms
@@ -236,31 +237,33 @@ def test_blast_radius_jit_e2e_lifecycle_dedup_timing_release_and_fail_open(
     sess = "sess-blast-e2e"
     dispatch_hook_event("session-start", {"conversationId": sess, "workspacePaths": [str(ws)], "lastUserInput": "Editar pricing"})
     edit_p = {"conversationId": sess, "workspacePaths": [str(ws)], "toolCall": {"name": "edit_file", "args": {"Path": str(mod), "Target": "return x", "Replacement": "return x + 1"}}}
-    t0 = time.perf_counter()
     first = dispatch_hook_event("pre-tool", edit_p)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    assert first["decision"] == "allow" and elapsed_ms < 80.0
-    ctx = str(first.get("additionalContext") or "")
-    assert "[BLAST-RADIUS-JIT]" in ctx and "src/checkout.py" in ctx and "cfg/hooks.json" in ctx and "src/pricing.py:" not in ctx
+    inv1 = dispatch_hook_event("pre-invocation", {"conversationId": sess, "workspacePaths": [str(ws)]})
+    ctx = "\n".join(extract_injected_messages(inv1))
+    assert first == {"decision": "allow"} and set(inv1.keys()) == {"injectSteps"} and "[BLAST-RADIUS-JIT]" in ctx and "src/checkout.py" in ctx and "cfg/hooks.json" in ctx and "src/pricing.py:" not in ctx
+    t0 = time.perf_counter()
+    timed = jms.attach_pre_tool_jit_notes({**edit_p, "conversationId": "sess-blast-timing"}, {"decision": "allow"})
+    assert timed == {"decision": "allow"} and ((time.perf_counter() - t0) * 1000.0) < 80.0 and "[BLAST-RADIUS-JIT]" in "\n".join(jms.drain_pre_invocation_jit_blocks({"conversationId": "sess-blast-timing"}))
     second = dispatch_hook_event("pre-tool", edit_p)
-    assert second["decision"] == "allow" and "[BLAST-RADIUS-JIT]" not in str(second.get("additionalContext") or "")
+    assert second == {"decision": "allow"} and "[BLAST-RADIUS-JIT]" not in "\n".join(extract_injected_messages(dispatch_hook_event("pre-invocation", {"conversationId": sess, "workspacePaths": [str(ws)]})))
 
     read_p = {"conversationId": "sess-read", "workspacePaths": [str(ws)], "toolCall": {"name": "read_file", "args": {"Path": str(mod)}}}
-    read_res = dispatch_hook_event("pre-tool", read_p)
-    assert read_res["decision"] == "allow" and "[BLAST-RADIUS-JIT]" not in str(read_res.get("additionalContext") or "")
-    assert "[BLAST-RADIUS-JIT]" not in str(jms.attach_pre_tool_jit_notes({**read_p, "conversationId": "sess-read-direct"}, {"decision": "allow"}).get("additionalContext") or "")
-    assert jms.attach_pre_tool_jit_notes({**edit_p, "conversationId": "sess-deny"}, {"decision": "deny"}) == {"decision": "deny"}
-    assert "[BLAST-RADIUS-JIT]" not in str(jms.attach_pre_tool_jit_notes({**edit_p, "conversationId": "sess-art", "artifactDirectoryPath": str(ws / "src")}, {"decision": "allow"}).get("additionalContext") or "")
+    assert dispatch_hook_event("pre-tool", read_p) == {"decision": "allow"} and jms.drain_pre_invocation_jit_blocks(read_p) == []
+    assert jms.attach_pre_tool_jit_notes({**read_p, "conversationId": "sess-read-direct"}, {"decision": "allow"}) == {"decision": "allow"} and jms.drain_pre_invocation_jit_blocks({"conversationId": "sess-read-direct"}) == []
+    deny_out = jms.attach_pre_tool_jit_notes({**edit_p, "conversationId": "sess-deny"}, {"decision": "deny"})
+    assert deny_out["decision"] == "deny" and bool(deny_out.get("reason")) and "additionalContext" not in deny_out and jms.drain_pre_invocation_jit_blocks({"conversationId": "sess-deny"}) == []
+    assert jms.attach_pre_tool_jit_notes({**edit_p, "conversationId": "sess-art", "artifactDirectoryPath": str(ws / "src")}, {"decision": "allow"}) == {"decision": "allow"} and jms.drain_pre_invocation_jit_blocks({"conversationId": "sess-art"}) == []
 
     brand_new = ws / "src" / "fresh.py"
     new_p = {"conversationId": sess, "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(brand_new), "Content": "# Role: policy\ndef fresh_op():\n    return 1\n"}}}
     custom_store = PresenceStoreAdapter(tmp_path / "custom_blast_store.db")
-    assert "[BLAST-RADIUS-JIT]" not in str(jms.attach_pre_tool_jit_notes(new_p, {"decision": "allow"}, store=custom_store).get("additionalContext") or "")
+    assert jms.attach_pre_tool_jit_notes(new_p, {"decision": "allow"}, store=custom_store) == {"decision": "allow"} and jms.drain_pre_invocation_jit_blocks(new_p, store=custom_store) == []
     brand_new.write_text("# Role: policy\ndef fresh_op():\n    return 1\n", encoding="utf-8")
     (ws / "src" / "fresh_user.py").write_text("# Role: service\nfrom fresh import fresh_op\nX = fresh_op()\n", encoding="utf-8")
     cica.load_or_update_index(str(ws))
-    after_created = jms.attach_pre_tool_jit_notes(new_p, {"decision": "allow"}, store=custom_store)
-    assert "[BLAST-RADIUS-JIT]" in str(after_created.get("additionalContext") or "") and "src/fresh_user.py" in str(after_created.get("additionalContext") or "")
+    assert jms.attach_pre_tool_jit_notes(new_p, {"decision": "allow"}, store=custom_store) == {"decision": "allow"}
+    drained_new = "\n".join(jms.drain_pre_invocation_jit_blocks(new_p, store=custom_store))
+    assert "[BLAST-RADIUS-JIT]" in drained_new and "src/fresh_user.py" in drained_new
     with closing(custom_store.connect()) as cconn:
         assert int(cconn.execute("SELECT COUNT(*) FROM session_injected_blast_radius;").fetchone()[0]) == 1
 
@@ -380,7 +383,8 @@ def test_review_learning_e2e_atomic_dedup_rollback_and_jit_delivery(tmp_path: Pa
         gaps_before = int(conn.execute("SELECT COUNT(*) FROM reachability_gaps;").fetchone()[0])
 
     jit_res = dispatch_hook_event("pre-tool", {"conversationId": "sess-after-rej", "workspacePaths": [str(ws)], "toolCall": {"name": "edit_file", "args": {"Path": str(mod_a)}}})
-    assert jit_res["decision"] == "allow" and "[PROJECT-NOTES-JIT]" in str(jit_res.get("additionalContext") or "") and "Rejeicao security-reviewer" in str(jit_res.get("additionalContext") or "")
+    inv_rej = "\n".join(extract_injected_messages(dispatch_hook_event("pre-invocation", {"conversationId": "sess-after-rej", "workspacePaths": [str(ws)]})))
+    assert jit_res == {"decision": "allow"} and "[PROJECT-NOTES-JIT]" in inv_rej and "Rejeicao security-reviewer" in inv_rej
 
     with pytest.raises(ValueError):
         record_review_audit_and_verifications_atomic(

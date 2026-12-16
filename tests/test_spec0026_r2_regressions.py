@@ -91,12 +91,11 @@ def test_r2_warm_cache_case_mismatch_canonical_target_and_no_self_leak(
     assert cica._resolve_warm_target_key("src/foo.py", {"src/Foo.py": {}}, case_insensitive=False) == "src/foo.py"
     assert cica._resolve_warm_target_key("src/a.py", {"Src/A.py": {}, "SRC/A.PY": {}}) == "src/a.py"
 
-    # E2E via attach_pre_tool_jit_notes sem auto-referência mesmo com chave maiúscula no cache
-    res = jms.attach_pre_tool_jit_notes(
-        {"conversationId": "sess-case-e2e", "workspacePaths": [str(ws)], "toolCall": {"name": "edit_file", "args": {"Path": str(mod)}}},
-        {"decision": "allow"},
-    )
-    ctx = str(res.get("additionalContext") or "")
+    # E2E via attach_pre_tool_jit_notes + fila PreInvocation sem auto-referência mesmo com chave maiúscula no cache
+    case_payload = {"conversationId": "sess-case-e2e", "workspacePaths": [str(ws)], "toolCall": {"name": "edit_file", "args": {"Path": str(mod)}}}
+    res = jms.attach_pre_tool_jit_notes(case_payload, {"decision": "allow"})
+    assert res == {"decision": "allow"}
+    ctx = "\n".join(jms.drain_pre_invocation_jit_blocks(case_payload))
     assert "[BLAST-RADIUS-JIT]" in ctx and "Caller.py" in ctx and "mymod.py:" not in ctx.lower()
 
     # Cache com schema_version inválido cai para cold-cache sem quebrar
@@ -139,14 +138,13 @@ def test_r2_blast_radius_policy_case_insensitive_nan_inf_and_relative_artifact(
     art_py.write_text("# Role: policy\ndef plan_fn():\n    return 1\n", encoding="utf-8")
     (ws / "src" / "use_plan.py").write_text("# Role: service\nfrom plan_mod import plan_fn\nX = plan_fn()\n", encoding="utf-8")
     cica.load_or_update_index(str(ws))
-    art_res = jms.attach_pre_tool_jit_notes(
-        {
-            "conversationId": "sess-rel-art", "workspacePaths": [str(ws)], "artifactDirectoryPath": str(ws / "artifacts"),
-            "toolCall": {"name": "edit_file", "args": {"Path": "artifacts/plan_mod.py"}},
-        },
-        {"decision": "allow"},
-    )
-    assert "[BLAST-RADIUS-JIT]" not in str(art_res.get("additionalContext") or "")
+    art_payload = {
+        "conversationId": "sess-rel-art", "workspacePaths": [str(ws)], "artifactDirectoryPath": str(ws / "artifacts"),
+        "toolCall": {"name": "edit_file", "args": {"Path": "artifacts/plan_mod.py"}},
+    }
+    art_res = jms.attach_pre_tool_jit_notes(art_payload, {"decision": "allow"})
+    assert art_res == {"decision": "allow"}
+    assert jms.drain_pre_invocation_jit_blocks(art_payload) == []
 
 
 def test_r2_review_learning_redacts_hyphen_keys_basic_auth_and_url_creds() -> None:

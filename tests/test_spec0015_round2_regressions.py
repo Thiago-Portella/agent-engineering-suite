@@ -16,6 +16,7 @@ from suite.adapters.gate_telemetry_adapter import read_gate_telemetry_summary
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.subagent_binding_adapter import SubagentBindingAdapter
 from suite.controllers.hook_dispatcher import dispatch_hook_event
+from suite.policies.hook_response_policy import extract_injected_messages
 from suite.policies.memory_notes_policy import select_and_format_session_notes
 from suite.services.lifecycle_service import _resolve_telemetry_workspaces
 from suite.services.project_db_service import project_init, project_upsert_note
@@ -143,7 +144,7 @@ def test_stop_hook_presence_mesh_block_records_stop_presence_mesh_telemetry(
 def test_session_start_concatenates_additional_context_and_multi_workspace_telemetry_targeting(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Rodada 2 (d): session-start concatena additionalContext pré-existente e multi-workspace grava só no workspace com DB."""
+    """Rodada 2 (d): session-start mescla injectSteps pré-existente (protojson) e multi-workspace grava só no workspace com DB."""
     ws0 = tmp_path / "ws0_no_db"
     ws1 = tmp_path / "ws1_with_db"
     ws0.mkdir()
@@ -153,14 +154,16 @@ def test_session_start_concatenates_additional_context_and_multi_workspace_telem
 
     monkeypatch.setattr(
         "suite.services.lifecycle_service.PresenceCoordService.on_session_or_invocation",
-        lambda self, payload, ev: {"additionalContext": "[EXISTING-CTX] contexto previo"},
+        lambda self, payload, ev: {"injectSteps": [{"systemMessage": {"systemMessage": "[EXISTING-CTX] contexto previo"}}]},
     )
     session_res = dispatch_hook_event(
         "session-start",
         {"conversationId": "c-multi-sess-r2", "workspacePaths": [str(ws0), str(ws1)]},
     )
-    ctx = str(session_res.get("additionalContext") or "")
-    assert ctx.startswith("[EXISTING-CTX] contexto previo\n\n[PROJECT-NOTES] ")
+    assert set(session_res.keys()) == {"injectSteps"} and "additionalContext" not in session_res and "systemMessage" not in session_res
+    ctx = "\n".join(extract_injected_messages(session_res))
+    assert ctx.startswith("[EXISTING-CTX] contexto previo\n\n")
+    assert "\n\n[PROJECT-NOTES] " in ctx
     assert "NoteWS1: Memoria ativa" in ctx
     assert not (ws0 / ".agents" / "project.db").exists()
 

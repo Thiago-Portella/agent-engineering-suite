@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from suite.adapters.code_intel_cache_adapter import load_index_for_jit_fast
@@ -12,9 +13,12 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, is_artifact_path, normalize_rel_path, resolve_repo_root
 from suite.policies.code_intel_policy import compute_blast_radius
+from suite.policies.hook_response_policy import sanitize_hook_response
 from suite.policies.jit_blast_radius_policy import format_blast_radius_jit_block
 from suite.policies.memory_notes_policy import note_matches_path, select_and_format_jit_notes
 from suite.policies.path_identity_policy import is_canonical_subpath, normalize_posix_path
+
+_LOGGER = logging.getLogger(__name__)
 
 JIT_MEMORY_TOOLS: frozenset[str] = frozenset({
     "read_file", "edit_file", "write_file", "write_to_file",
@@ -95,7 +99,7 @@ def _collect_jit_block(payload: dict[str, Any], store: PresenceStoreAdapter | No
         return ""
     active_store = store or PresenceStoreAdapter()
     jit_state = JitNotesStateAdapter(active_store)
-    root_id, injected = jit_state.resolve_root_and_injected_ids(str(payload.get("conversationId") or "").strip())
+    root_id, injected = jit_state.resolve_root_and_injected_ids(_extract_conversation_id(payload, default=""))
     selected = select_and_format_jit_notes(candidates, rel_path, already_injected_ids=injected)
     matched_ids = selected["matched_ids"]
     if not matched_ids:
@@ -133,7 +137,7 @@ def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStor
         return ""
     repo_key = canonicalize_fs_path(workspace) or workspace
     jit_state = JitNotesStateAdapter(store or PresenceStoreAdapter())
-    conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
+    conv_id = _extract_conversation_id(payload, default="")
     root_id = jit_state.resolve_root_session_id(conv_id)
     if not jit_state.claim_blast_radius_injection(root_id, repo_key, rel_path):
         return ""
@@ -151,6 +155,10 @@ def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStor
     )
 
 
+def _extract_conversation_id(payload: dict[str, Any], *, default: str = "default") -> str:
+    return str(payload.get("conversationId") or payload.get("conversation_id") or "").strip() or default
+
+
 def attach_pre_tool_jit_notes(
     payload: dict[str, Any],
     base_response: dict[str, Any],
@@ -158,9 +166,9 @@ def attach_pre_tool_jit_notes(
     store: PresenceStoreAdapter | None = None,
     include_blast_radius: bool = True,
 ) -> dict[str, Any]:
-    """Anexa [PROJECT-NOTES-JIT] e [BLAST-RADIUS-JIT] em additionalContext sem bloquear a ferramenta."""
+    """Coleta [PROJECT-NOTES-JIT] e [BLAST-RADIUS-JIT] e enfileira para o próximo PreInvocation sem vazar additionalContext."""
     if base_response.get("decision") == "deny":
-        return base_response
+        return sanitize_hook_response("pre-tool", base_response)
     blocks: list[str] = []
     try:
         notes_block = _collect_jit_block(payload, store=store)
@@ -175,13 +183,50 @@ def attach_pre_tool_jit_notes(
                 blocks.append(blast_block)
         except Exception as exc:
             append_diagnostic_log("jit_blast_radius", f"Falha defensiva no blast-radius JIT PreToolUse: {exc}")
-    if not blocks:
-        return base_response
-    result = dict(base_response)
-    existing_ctx = str(result.get("additionalContext") or "")
-    joined = "\n\n".join(blocks)
-    result["additionalContext"] = f"{existing_ctx}\n\n{joined}" if existing_ctx else joined
-    return result
+    if blocks:
+        conv_id = _extract_conversation_id(payload)
+        try:
+            JitNotesStateAdapter(store or PresenceStoreAdapter()).enqueue_pending_jit_context(
+                conv_id, "\n\n".join(blocks)
+            )
+        except Exception as exc:
+            append_diagnostic_log("jit_memory", f"Falha defensiva ao enfileirar memória JIT PreToolUse: {exc}")
+    return sanitize_hook_response("pre-tool", base_response)
+
+
+def drain_pre_invocation_jit_blocks(
+    payload: dict[str, Any],
+    *,
+    store: PresenceStoreAdapter | None = None,
+) -> list[str]:
+    """Drena atomicamente blocos JIT pendentes para injeção via injectSteps no PreInvocation."""
+    conv_id = _extract_conversation_id(payload)
+    try:
+        return JitNotesStateAdapter(store or PresenceStoreAdapter()).drain_pending_jit_context(conv_id)
+    except Exception as exc:
+        append_diagnostic_log("jit_memory", f"Falha defensiva ao drenar memória JIT PreInvocation: {exc}")
+        return []
+
+
+def record_hook_warning_context(
+    conv_id: str,
+    warning_text: str,
+    *,
+    enqueue: bool,
+    store: PresenceStoreAdapter | None = None,
+) -> None:
+    """Persiste aviso fail-open do hook em log diagnóstico e opcionalmente na fila JIT pendente."""
+    try:
+        append_diagnostic_log("hook_dispatcher", warning_text)
+    except Exception as exc:
+        _LOGGER.debug("Falha defensiva ao gravar log diagnóstico do hook: %s", exc)
+    clean_conv = str(conv_id or "").strip()
+    if not enqueue or not clean_conv:
+        return
+    try:
+        JitNotesStateAdapter(store or PresenceStoreAdapter()).enqueue_pending_jit_context(clean_conv, warning_text)
+    except Exception as exc:
+        append_diagnostic_log("hook_dispatcher", f"Falha defensiva ao enfileirar aviso JIT '{clean_conv}': {exc}")
 
 
 def build_pre_tool_jit_response(payload: dict[str, Any]) -> dict[str, Any]:
