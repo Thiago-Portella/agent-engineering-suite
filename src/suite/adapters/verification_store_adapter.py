@@ -7,7 +7,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.presence_store_adapter import ACTIVE_HEARTBEAT_TTL_SECONDS, PresenceStoreAdapter
 from suite.policies.agent_gate_policy import compute_files_snapshot_digest, normalize_agent_role, validate_review_verdict_submission
 from suite.policies.change_impact_policy import is_dirty_tracked_file, relativize_to_workspace
 from suite.policies.code_hygiene_policy import is_production_code_file
@@ -41,6 +41,36 @@ class VerificationStoreAdapter:
     def resolve_tree_identity(self, conv_id: str) -> tuple[str, str]:
         """Retorna (root_session_id, agent_role) da conversa."""
         return self.store.get_session_identity(conv_id or "default")
+
+    def resolve_workspace_root_session(self, repo_root: str, *, now_ts: float | None = None) -> tuple[str, str]:
+        """Resolve de forma somente-leitura uma sessão raiz única ativa ou árvore para repo_root."""
+        if not (clean_repo := str(repo_root or "").strip()):
+            return "", "default_fallback"
+        ts = time.time() if now_ts is None else float(now_ts)
+        with closing(self.store.connect()) as conn:
+            active_rows = conn.execute(
+                "SELECT DISTINCT root_session_id FROM agent_sessions "
+                "WHERE repo_root = ? AND status = 'ACTIVE' AND last_heartbeat_at >= ? "
+                "AND root_session_id != '' AND root_session_id != 'default'",
+                (clean_repo, ts - ACTIVE_HEARTBEAT_TTL_SECONDS),
+            ).fetchall()
+            active_roots = [str(r["root_session_id"]) for r in active_rows]
+            if len(active_roots) == 1:
+                return active_roots[0], "workspace_active_session"
+            if len(active_roots) > 1:
+                return "", "ambiguous_active_sessions"
+            tree_rows = conn.execute(
+                "SELECT root_session_id FROM verification_trees "
+                "WHERE repo_root = ? AND root_session_id != '' AND root_session_id != 'default' "
+                "AND (dirty_code = 1 OR last_verified_ts > 0 OR touched_files_json != '[]')",
+                (clean_repo,),
+            ).fetchall()
+            tree_roots = [str(r["root_session_id"]) for r in tree_rows]
+            if len(tree_roots) == 1:
+                return tree_roots[0], "workspace_single_tree"
+            if len(tree_roots) > 1:
+                return "", "ambiguous_active_sessions"
+        return "", "default_fallback"
 
     def get_tree_state(self, root_session_id: str) -> dict[str, Any]:
         """Lê o estado consolidado de verificação da árvore da sessão."""

@@ -39,6 +39,21 @@ def _decode_b64_json_arg(payload: str, flag: str) -> str:
         raise ValueError(f"Payload Base64 em {flag} deve decodificar para UTF-8 válido.") from exc
 
 
+def decode_cli_text_arg(raw: str, flag_name: str) -> str:
+    """Decodifica texto no formato b64:<base64_utf8> de modo fail-closed, preservando texto plano."""
+    if not raw.startswith("b64:"):
+        return raw
+    encoded = raw[4:].strip()
+    if not encoded:
+        raise ValueError(f"{flag_name}: payload b64 vazio.")
+    padded = encoded if "=" in encoded else encoded + "=" * (-len(encoded) % 4)
+    try:
+        decoded = base64.b64decode(padded.replace("-", "+").replace("_", "/"), validate=True)
+        return decoded.decode("utf-8")
+    except (binascii.Error, ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{flag_name}: Base64/UTF-8 inválido.") from exc
+
+
 def _read_json_arg_file(file_path: Path, flag: str) -> str:
     try:
         with file_path.open("rb") as handle:
@@ -220,7 +235,8 @@ def dispatch_project_cli(args: argparse.Namespace) -> dict[str, Any]:
         sens_paths = _parse_roots_arg(getattr(args, "sensitive_paths", None), flag="--sensitive-paths")
         payload.update(name=args.name, stack=args.stack, verify_cmd=args.verify_cmd, summary=args.summary, source_roots=src_roots, test_roots=tst_roots, sensitive_paths=sens_paths, rebuild_from_sql=bool(args.rebuild_from_sql))
     elif action == "query":
-        payload.update(sql=args.sql, params=parse_json_arg(args.params_json, flag="--params-json", expected_type=list), limit=args.limit)
+        sql = decode_cli_text_arg(args.sql, "--sql")
+        payload.update(sql=sql, params=parse_json_arg(args.params_json, flag="--params-json", expected_type=list), limit=args.limit)
     elif action == "upsert-vision":
         payload.update(id=args.id, milestone=args.milestone, domain=args.domain, title=args.title, description=args.description, status=args.status)
     elif action == "upsert-spec":

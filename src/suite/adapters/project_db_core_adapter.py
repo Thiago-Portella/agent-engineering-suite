@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import logging, math, os, sqlite3, tempfile, time
+import logging, math, os, re, sqlite3, tempfile, time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -160,6 +160,38 @@ def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
         _mark_db_initialized(db_path); return conn
     except Exception: conn.close(); raise
 
+def _build_schema_hint(conn: sqlite3.Connection, sql: str, err_msg: str) -> str:
+    low = err_msg.lower()
+    if "no such table" not in low and "no such column" not in low:
+        return ""
+    try:
+        tables = [str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name;").fetchall()]
+        if "no such table" in low:
+            return f" | Tabelas disponíveis: {', '.join(tables)}" if tables else ""
+        table_by_lower = {t.lower(): t for t in tables}
+        matched: list[str] = []
+        seen: set[str] = set()
+        for tok in re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", sql):
+            canon = table_by_lower.get(tok.lower())
+            if canon is not None and canon not in seen:
+                seen.add(canon)
+                matched.append(canon)
+                if len(matched) >= 4:
+                    break
+        parts: list[str] = []
+        for tbl in matched:
+            safe_tbl = tbl.replace('"', '""')
+            cols = [str(r[1]) for r in conn.execute(f'PRAGMA table_info("{safe_tbl}");').fetchall()]
+            if cols:
+                parts.append(f"{tbl}({', '.join(cols)})")
+        if parts:
+            return f" | Colunas: {'; '.join(parts)}"
+        return f" | Tabelas disponíveis: {', '.join(tables)}" if tables else ""
+    except sqlite3.Error as hint_exc:
+        _LOGGER.debug("Falha ao inspecionar schema para dica de erro SQL: %s", hint_exc)
+        return ""
+
+
 class ProjectDbCoreAdapter:
     """Adaptador central de armazenamento SQLite WAL + dump SQL determinístico por workspace."""
 
@@ -202,8 +234,12 @@ class ProjectDbCoreAdapter:
         bounded_limit = max(1, min(raw_limit, 1000))
         try:
             with closing(cls.connect_ro(workspace)) as conn:
-                cursor = conn.execute(result_or_err, tuple(params))
-                columns, fetched = [desc[0] for desc in (cursor.description or ())], cursor.fetchmany(bounded_limit + 1)
+                try:
+                    cursor = conn.execute(result_or_err, tuple(params))
+                    columns, fetched = [desc[0] for desc in (cursor.description or ())], cursor.fetchmany(bounded_limit + 1)
+                except sqlite3.Error as exc:
+                    hint = _build_schema_hint(conn, result_or_err, str(exc))
+                    raise ValueError(f"Erro SQL: {exc}{hint}") from exc
         except sqlite3.Error as exc: raise ValueError(f"Erro SQL: {exc}") from exc
         rows = [dict(zip(columns, tuple(row))) for row in fetched[:bounded_limit]]
         return {"ok": True, "columns": columns, "rows": rows, "row_count": len(rows), "truncated": len(fetched) > bounded_limit}

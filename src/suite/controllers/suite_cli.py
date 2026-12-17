@@ -17,7 +17,7 @@ from suite.controllers.checkpoint_cli_controller import dispatch_checkpoint_cli,
 from suite.controllers.eval_cli_controller import dispatch_eval_cli, register_eval_subparser
 from suite.controllers.smoke_cli_controller import dispatch_smoke_cli, register_smoke_subparser
 from suite.controllers.project_cli_controller import (
-    dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
+    decode_cli_text_arg, dispatch_project_cli, dispatch_tasks_cli, parse_json_arg, parse_str_list_arg, register_project_subparser, register_tasks_subparser,
 )
 from suite.services.presence_service import PresenceCoordService
 from suite.services.review_certification_service import (
@@ -68,6 +68,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_gates = sub.add_parser("check-gates", help="Valida Gate U7 e AST multi-linguagem em um arquivo")
     p_gates.add_argument("--file-path", required=True)
+    p_gates.add_argument("--workspace", default="")
     p_gates.add_argument("--new-file", action="store_true")
 
     p_ver_suite = sub.add_parser("verify", help="Certifica suíte completa na raiz, cobertura de novos módulos e mutação AST")
@@ -184,13 +185,23 @@ def main(argv: list[str] | None = None) -> int:
         _emit(svc.get_workspace_status(args.workspace, args.conv_id) if args.presence_cmd == "status" else svc.clear_stale_sessions(ttl_sec=args.ttl))
         return 0
     if args.cmd == "check-gates":
-        return _emit_status(check_file_gates(args.file_path, is_new_file=True if args.new_file else None))
+        def _run_gates() -> dict[str, Any]:
+            target_path = args.file_path
+            if (ws_arg := (args.workspace or "").strip()) and not Path(target_path).is_absolute():
+                ws_root = Path(ws_arg).resolve()
+                candidate = (ws_root / target_path).resolve()
+                if not candidate.is_relative_to(ws_root):
+                    return {"ok": False, "error": "Caminho fora do workspace informado."}
+                target_path = str(candidate)
+            return check_file_gates(target_path, is_new_file=True if args.new_file else None)
+        return _run_guarded(_run_gates)
     if args.cmd == "verify":
         return _run_guarded(lambda: verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))
     if args.cmd == "review-verdict":
         return _run_guarded(
             lambda: submit_review_verdict(
-                args.workspace, args.conv_id, args.reviewer_role, args.verdict, args.summary,
+                args.workspace, args.conv_id, args.reviewer_role, args.verdict,
+                decode_cli_text_arg(args.summary, "--summary"),
                 spec_id=args.spec_id,
                 evidence=parse_json_arg(args.evidence_json, flag="--evidence-json", expected_type=dict),
                 gaps=parse_json_arg(args.gaps_json, flag="--gaps-json", expected_type=list),

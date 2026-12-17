@@ -151,15 +151,26 @@ def upsert_spec_with_vision_links(workspace: str | Path, *, spec_id: str, title:
         res["domain_scope"], res["vision_item_ids"] = eff_scope, linked_out
     return res
 
-def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str, status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, allow_oversized_decision_id: str = "") -> dict[str, Any]:
+def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str = "", status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, allow_oversized_decision_id: str = "") -> dict[str, Any]:
     """Valida teto de coesão, evidência E2E e grava acceptance_criteria na mesma transação BEGIN IMMEDIATE (zero TOCTOU)."""
     cid, sid = validate_non_empty(criterion_id, "criterion_id"), validate_non_empty(spec_id, "spec_id")
-    gwt, st, now = validate_non_empty(given_when_then, "given_when_then"), validate_enum(status, VALID_CRITERION_STATUSES, "status"), _utc_now()
-    clean_ep, clean_ev = str(entry_point or "").strip(), str(e2e_evidence or "").strip()
-    if st == "verified_e2e" and (not clean_ep or not clean_ev):
-        missing = [f for f, v in (("entry_point", clean_ep), ("e2e_evidence", clean_ev)) if not v]
-        raise ValueError(f"Critério '{cid}' com status='verified_e2e' exige {', '.join(missing)} não-vazio.")
+    if given_when_then is not None and not isinstance(given_when_then, str):
+        raise ValueError("Campo 'given_when_then' deve ser string.")
+    st, now = validate_enum(status, VALID_CRITERION_STATUSES, "status"), _utc_now()
+    clean_ep, clean_ev, eff_vision_id = str(entry_point or "").strip(), str(e2e_evidence or "").strip(), _opt_id(vision_item_id)
     with _write_tx(workspace) as conn:
+        existing_row = conn.execute("SELECT given_when_then, entry_point, e2e_evidence, vision_item_id FROM acceptance_criteria WHERE id = ? AND spec_id = ?;", (cid, sid)).fetchone()
+        gwt = validate_non_empty(given_when_then, "given_when_then") if (given_when_then or "").strip() else (str(existing_row["given_when_then"]) if existing_row is not None else validate_non_empty(given_when_then or "", "given_when_then"))
+        if existing_row is not None:
+            if not clean_ep and existing_row["entry_point"]:
+                clean_ep = str(existing_row["entry_point"])
+            if not clean_ev and existing_row["e2e_evidence"] and st == "verified_e2e":
+                clean_ev = str(existing_row["e2e_evidence"])
+            if vision_item_id is None and existing_row["vision_item_id"]:
+                eff_vision_id = str(existing_row["vision_item_id"])
+        if st == "verified_e2e" and (not clean_ep or not clean_ev):
+            missing = [f for f, v in (("entry_point", clean_ep), ("e2e_evidence", clean_ev)) if not v]
+            raise ValueError(f"Critério '{cid}' com status='verified_e2e' exige {', '.join(missing)} não-vazio.")
         existing_ids = {str(r["id"]) for r in conn.execute("SELECT id FROM acceptance_criteria WHERE spec_id = ?;", (sid,)).fetchall()}
         has_override = _spec_override_tx(conn, sid, allow_oversized_decision_id, allow_implicit=False)
         if errs := validate_spec_cohesion_limit(len(existing_ids), cid not in existing_ids, has_override):
@@ -167,7 +178,7 @@ def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id
         conn.execute(
             "INSERT INTO acceptance_criteria (id, spec_id, given_when_then, status, entry_point, e2e_evidence, vision_item_id, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET spec_id=excluded.spec_id, given_when_then=excluded.given_when_then, status=excluded.status, entry_point=excluded.entry_point, e2e_evidence=excluded.e2e_evidence, vision_item_id=excluded.vision_item_id, updated_at=excluded.updated_at;",
-            (cid, sid, gwt, st, clean_ep, clean_ev, _opt_id(vision_item_id), now),
+            (cid, sid, gwt, st, clean_ep, clean_ev, eff_vision_id, now),
         )
     return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
 

@@ -11,7 +11,15 @@ from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
-from suite.policies.agent_gate_policy import is_readonly_agent_role, is_safe_readonly_command, is_safe_readonly_mcp_tool, is_smoke_probe_command, missing_or_stale_reviews, requires_independent_reviews
+from suite.policies.agent_gate_policy import (
+    diagnose_readonly_command_block,
+    is_readonly_agent_role,
+    is_safe_readonly_command,
+    is_safe_readonly_mcp_tool,
+    is_smoke_probe_command,
+    missing_or_stale_reviews,
+    requires_independent_reviews,
+)
 from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_dirty_tracked_file, relativize_to_workspace
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
@@ -73,13 +81,16 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
     if is_readonly_agent_role(agent_role):
         if tool_name in FORBIDDEN_READONLY_TOOLS:
             return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: agente '{agent_role}' é proibido de chamar '{tool_name}'."}
-        if tool_name == "run_command" and not is_safe_readonly_command(str(args.get("CommandLine") or args.get("command") or "")):
-            return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'."}
+        if tool_name == "run_command":
+            cmd_line = str(args.get("CommandLine") or args.get("command") or "")
+            if not is_safe_readonly_command(cmd_line):
+                hint = diagnose_readonly_command_block(cmd_line)
+                return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'.{hint}"}
         if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
             extracted = extract_mcp_server_and_tool(tool_name, args)
             mcp_tname = extracted[1] if extracted is not None else ""
             if not is_safe_readonly_mcp_tool(mcp_tname):
-                return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP mutável '{mcp_tname}' bloqueada para '{agent_role}'."}
+                return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: ferramenta MCP externa ou mutável '{mcp_tname}' bloqueada para '{agent_role}'."}
 
     if tool_name in ASYNC_WAIT_TOOLS:
         if conv_id == root_id:

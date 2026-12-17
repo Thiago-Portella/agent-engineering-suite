@@ -1,11 +1,12 @@
 # Role: service
 """Serviço de certificação determinística da suíte completa, mutação AST e vereditos assinados de revisão."""
 
+import os
 from typing import Any
 
 from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
 from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
-from suite.adapters.repo_root_adapter import canonicalize_fs_path
+from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
 from suite.adapters.verification_state_adapter import (
     execute_full_workspace_verification,
     execute_mutation_trial,
@@ -174,7 +175,19 @@ def submit_review_verdict(
 def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
     """Inspeciona prontidão completa de encerramento da árvore da sessão."""
     vstore = VerificationStoreAdapter()
-    root_id, role = vstore.resolve_tree_identity(conv_id)
+    raw_conv = str(conv_id or "").strip()
+    if raw_conv and raw_conv != "default":
+        effective_conv_id, resolved_from = raw_conv, "explicit"
+    else:
+        env_conv = (os.environ.get("AGY_CONVERSATION_ID") or os.environ.get("AGY_SESSION_ID") or "").strip()
+        if env_conv and env_conv != "default":
+            effective_conv_id, resolved_from = env_conv, "env"
+        else:
+            repo_root, _ = resolve_repo_root([workspace] if workspace else None)
+            auto_root, source = vstore.resolve_workspace_root_session(repo_root)
+            effective_conv_id = auto_root if auto_root else "default"
+            resolved_from = source
+    root_id, role = vstore.resolve_tree_identity(effective_conv_id)
     tstate = vstore.get_tree_state(root_id)
     ws_base = _resolve_ws_base(workspace, tstate)
     candidates = collect_candidate_code_files(tstate, workspace=workspace)
@@ -193,7 +206,7 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
     has_verified = bool(tstate.get("last_verified_digest"))
     static_ok = has_verified and bool(tstate.get("last_verified_static_passed", False))
     smoke_ok = has_verified and bool(tstate.get("last_verified_smoke_passed", False))
-    return {
+    result: dict[str, Any] = {
         "root_session_id": root_id,
         "agent_role": role,
         "dirty_code": tstate["dirty_code"],
@@ -202,6 +215,7 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         "pending_reviews": missing_rev,
         "touched_files": tstate["touched_files"],
         "new_prod_files": tstate["new_prod_files"],
+        "resolved_from": resolved_from,
         "verify_receipt": {
             "valid": (not tstate["dirty_code"]) and has_verified and (tstate["last_verified_digest"] == digest) and static_ok and smoke_ok,
             "verified_at": tstate["last_verified_ts"],
@@ -213,6 +227,12 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
             "smoke_cmd": str(tstate.get("last_verified_smoke_cmd") or ""),
         },
     }
+    if resolved_from in {"default_fallback", "ambiguous_active_sessions"}:
+        result["conv_id_warning"] = (
+            "Múltiplas sessões ativas ou nenhuma sessão raiz única encontrada para este workspace; "
+            "passe --conv-id <root_session_id> para consultar o recibo exato desta sessão."
+        )
+    return result
 
 
 def run_incremental_mutation_check(

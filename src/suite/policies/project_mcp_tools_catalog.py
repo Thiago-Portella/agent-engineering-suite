@@ -83,7 +83,10 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "workspace": {"type": "string", "default": "."},
                 "id": {"type": "string"},
                 "spec_id": {"type": "string"},
-                "given_when_then": {"type": "string"},
+                "given_when_then": {
+                    "type": "string",
+                    "description": "Obrigatória ao criar critério novo; opcional ao atualizar critério existente (preserva valor atual quando omitida/vazia).",
+                },
                 "status": {
                     "type": "string",
                     "enum": ["pending", "unit_only", "verified_e2e", "foundation_deferred"],
@@ -94,7 +97,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "vision_item_id": {"type": "string"},
                 "allow_oversized_decision_id": {"type": "string"},
             },
-            "required": ["id", "spec_id", "given_when_then"],
+            "required": ["id", "spec_id"],
         },
     },
     {
