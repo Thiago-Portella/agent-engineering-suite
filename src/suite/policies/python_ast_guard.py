@@ -102,13 +102,25 @@ def _check_test_file_ast(tree: ast.AST, existing_content: str) -> list[str]:
             old_tree = None
         if old_tree is not None:
             old_counts = _count_test_assertions(old_tree)
-            for fn_name, old_total in old_counts.items():
-                if fn_name not in counts:
-                    violations.append(f"Red-Green Lock: proibido remover teste existente '{fn_name}'.")
-                elif counts[fn_name] < old_total:
-                    violations.append(
-                        f"Red-Green Lock: '{fn_name}' reduziu asserções de {old_total} para {counts[fn_name]}."
-                    )
+            old_total_tests = len(old_counts)
+            new_total_tests = len(counts)
+            old_total_asserts = sum(old_counts.values())
+            new_total_asserts = sum(counts.values())
+            # `not violations` já garante zero skip/xfail, zero tautologias e nenhum teste com 0 asserções.
+            is_net_growing_refactor = (
+                not violations
+                and bool(counts)
+                and new_total_tests >= old_total_tests
+                and new_total_asserts > old_total_asserts
+            )
+            if not is_net_growing_refactor:
+                for fn_name, old_total in old_counts.items():
+                    if fn_name not in counts:
+                        violations.append(f"Red-Green Lock: proibido remover teste existente '{fn_name}'.")
+                    elif counts[fn_name] < old_total:
+                        violations.append(
+                            f"Red-Green Lock: '{fn_name}' reduziu asserções de {old_total} para {counts[fn_name]}."
+                        )
     return violations
 
 

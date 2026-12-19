@@ -20,6 +20,15 @@ _NVGT_KEYWORDS = frozenset(
         "sizeof", "new", "delete", "namespace",
     }
 )
+_GENERIC_JIT_NOISE_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "start", "stop", "close", "open", "run", "read", "write", "get", "set",
+        "update", "reset", "clear", "load", "save", "init", "setup", "teardown",
+        "handle", "execute", "render", "format", "parse", "validate", "check",
+        "build", "create", "delete", "remove", "add", "append", "items", "keys",
+        "values", "copy", "clone", "to_dict", "from_dict",
+    }
+)
 
 
 def extract_nvgt_symbols_and_refs(content: str) -> dict[str, list[dict[str, Any]]]:
@@ -159,6 +168,7 @@ def compute_blast_radius(
     file_path: str = "",
     max_refs: int | None = None,
     max_symbols: int | None = None,
+    exclude_private_symbols: bool = False,
 ) -> dict[str, Any]:
     """Calcula definidores, referências em código e referências cross-boundary em configs."""
     target = symbol.strip()
@@ -190,7 +200,14 @@ def compute_blast_radius(
             key=lambda name: (1 if name.startswith("_") else 0, name),
         )
         if found_syms:
-            target_symbols = found_syms
+            if exclude_private_symbols:
+                target_symbols = [
+                    name
+                    for name in found_syms
+                    if not name.startswith("_") and name.lower() not in _GENERIC_JIT_NOISE_SYMBOLS
+                ]
+            else:
+                target_symbols = found_syms
         else:
             base_name = norm_file.rsplit("/", 1)[-1]
             stem = base_name.rsplit(".", 1)[0] if "." in base_name else base_name

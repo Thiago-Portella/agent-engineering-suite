@@ -42,6 +42,16 @@ _SUBPATH_FILE_EXT_RE = re.compile(r"^[^/]+\.[A-Za-z][A-Za-z0-9]{0,7}$")
 _SENSITIVE_EXACT_NAMES = frozenset({"credentials.json", "secrets.json", "secrets.yaml", "secrets.yml", ".npmrc", ".pypirc"})
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx")
 _SENSITIVE_PREFIXES = ("id_rsa", "id_ed25519")
+_IGNORED_ARTIFACT_DIRS: frozenset[str] = frozenset({
+    "build", "dist", ".agents", ".tmp", ".venv", "venv", "node_modules",
+    "__pycache__", ".git", ".pytest_cache", ".hypothesis", ".ruff_cache",
+})
+_IGNORED_BINARY_SUFFIXES: frozenset[str] = frozenset({
+    ".exe", ".pyz", ".pyc", ".pyo", ".dll", ".so", ".dylib", ".pyd",
+    ".sqlite", ".sqlite3", ".db", ".whl", ".zip", ".tar", ".gz",
+    ".png", ".jpg", ".jpeg", ".gif", ".ico", ".wav", ".ogg", ".mp3",
+    ".pdf", ".bin", ".dat", ".o", ".a", ".lib",
+})
 _KNOWN_ROOT_EXTENSIONS = frozenset({
     ".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".json", ".toml", ".yaml", ".yml",
     ".md", ".sql", ".sh", ".bash", ".cmd", ".bat", ".ps1", ".rs", ".go", ".cs", ".kt", ".kts",
@@ -118,6 +128,14 @@ def _normalize_clean_rel_path(raw_candidate: str, *, allow_line_suffix: bool = F
     return None if _is_sensitive_filename(rel_path) else rel_path
 
 
+def _is_artifact_or_binary_path(rel_path: str) -> bool:
+    parts = rel_path.split("/")
+    if any(seg.lower() in _IGNORED_ARTIFACT_DIRS for seg in parts[:-1]):
+        return True
+    lower_name = parts[-1].lower()
+    return any(lower_name.endswith(suffix) for suffix in _IGNORED_BINARY_SUFFIXES)
+
+
 def _looks_like_concrete_file_path(rel_path: str) -> bool:
     basename = rel_path.rsplit("/", 1)[-1]
     if "/" in rel_path:
@@ -142,7 +160,8 @@ def extract_concrete_relative_paths(
         canonical_map = {}
         for raw_known in known_workspace_files:
             if (norm_known := _normalize_clean_rel_path(raw_known, allow_line_suffix=False)) is not None:
-                canonical_map.setdefault(norm_known.lower(), norm_known)
+                if not _is_artifact_or_binary_path(norm_known):
+                    canonical_map.setdefault(norm_known.lower(), norm_known)
         if not canonical_map:
             return []
     found: set[str] = set()
@@ -151,6 +170,8 @@ def extract_concrete_relative_paths(
             continue
         for token in _TOKEN_SPLIT_RE.split(raw_text):
             if not token or (rel := _normalize_clean_rel_path(token, allow_line_suffix=True)) is None:
+                continue
+            if _is_artifact_or_binary_path(rel):
                 continue
             if canonical_map is not None:
                 if (matched := canonical_map.get(rel.lower())) is not None:
@@ -192,7 +213,7 @@ def distill_rejection_pitfall_note(
 
     clean_spec, clean_role = str(spec_id or "").strip(), str(reviewer_role or "").strip().lower()
     digest = hashlib.sha256(f"{clean_spec}|{clean_role}|{','.join(path_globs)}".encode("utf-8")).hexdigest()[:10]
-    spec_slug = re.sub(r"[^a-z0-9]+", "-", clean_spec.lower()).strip("-")[:24] or "general"
+    spec_slug = re.sub(r"[^a-z0-9]+", "-", clean_spec.lower()).strip("-")[:32].rstrip("-") or "general"
     note_id = f"{AUTO_NOTE_ID_PREFIX}{spec_slug}-{digest}"
 
     clean_summary, display_role = redact_sensitive_text(raw_summary), (redact_sensitive_text(clean_role) or "reviewer")

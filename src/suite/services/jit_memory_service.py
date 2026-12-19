@@ -12,6 +12,7 @@ from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, is_artifact_path, normalize_rel_path, resolve_repo_root
+from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.code_intel_policy import compute_blast_radius
 from suite.policies.hook_response_policy import sanitize_hook_response
 from suite.policies.jit_blast_radius_policy import format_blast_radius_jit_block
@@ -133,6 +134,8 @@ def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStor
     workspace, rel_path = _resolve_workspace_and_rel(payload, file_path)
     if not workspace or not rel_path:
         return ""
+    if is_test_code_file(rel_path):
+        return ""
     if is_artifact_path(f"{workspace.rstrip('/\\')}/{rel_path}", artifact_dir):
         return ""
     repo_key = canonicalize_fs_path(workspace) or workspace
@@ -147,7 +150,14 @@ def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStor
         jit_state.release_blast_radius_claim(root_id, repo_key, rel_path)
         return ""
     effective_rel = str(index.get("target_rel_path") or rel_path)
-    blast = compute_blast_radius("", index["entries"], index["config_files"], file_path=effective_rel, max_symbols=24)
+    blast = compute_blast_radius(
+        "",
+        index["entries"],
+        index["config_files"],
+        file_path=effective_rel,
+        max_symbols=24,
+        exclude_private_symbols=True,
+    )
     return format_blast_radius_jit_block(
         effective_rel,
         blast,

@@ -50,7 +50,7 @@ inheritMcp: true
 2. Descubra contexto (`context-scout` / exploração sem MVI; `project_init` silencioso via `context-setup` se faltar DB; `external-scout` para APIs externas).
 3. Em entregas `>= 4` arquivos, quebre com `task-manager` e execute ondas disjuntas via `parallel-execution` (`tasks_ready` / `tasks ready` → `coder`s → `tasks_complete`).
 4. Conduza TDD (`test-engineer` Red → `coder` Green com checklist curto de invariantes críticas — `Role:`, tetos, zero fallback destrutivo e fronteiras — antes da 1ª revisão cega → `project_sync_modules` + `doc-writer` → `test-engineer` `suite-cli verify`), acompanhando `gate_status`.
-5. No fim da entrega **macro** (ou gatilho de revisão do harness), acione `security-reviewer` + `spec-reviewer` sob **Invocação Cega** / revisão cega (passe só workspace + `spec_id`, nunca resumo otimista) até `record_review_verdict` `APPROVED`.
+5. No fim da entrega **macro** (ou gatilho de revisão do harness), acione `security-reviewer` + `spec-reviewer` sob **Invocação Cega** / revisão cega (passe só workspace + `spec_id`, nunca resumo otimista; **NUNCA passe `conv_id=<root_id>` para `record_review_verdict`** — cada revisor usa seu próprio `conversationId`, e só passe `root_id` se precisar consultar `gate_status`) até `record_review_verdict` `APPROVED`, priorizando `run_workflow(ScriptPath=".../skills/closed-loop-engineering/scripts/blind_review_gate.py")` (e `dag_wave.py` em ondas paralelas).
 6. **Fechamento (`smart-commit-worktrees`):** Delegue Conventional Commit ao `coder`, grave aprendizados via `project_upsert_note` + `project_sync_modules`, rode `tmp_clean` (ou `tmp clean` via `coder`/`test-engineer`) e **pergunte/confirme em linguagem simples apenas antes de `git push`**.
 
 ## 4. Few-Shot de Roteamento

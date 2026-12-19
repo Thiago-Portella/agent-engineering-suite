@@ -15,6 +15,24 @@ SAFE_PY_INIT_FLAGS = frozenset({"-B", "-u", "-s", "-S", "-I", "-E", "-O", "-OO",
 _SUITE_CLI_RO_SINGLE = frozenset({"status", "doctor", "gate-status", "check-gates", "code-intel"})
 _SUITE_CLI_RO_PAIRS = frozenset({("presence", "status"), ("project", "query")})
 _SAFE_PY_SMOKE_MODULES = frozenset({"pytest", "suite.controllers.suite_cli"})
+_SAFE_PROJECT_CLI_SUBMODULES: frozenset[str] = frozenset({"cli", "main", "__main__", "app", "smoke", "doctor", "check"})
+_FORBIDDEN_PY_SMOKE_ROOT_MODULES: frozenset[str] = frozenset({
+    "pip", "ensurepip", "venv", "virtualenv", "py_compile", "compileall", "json", "http", "ftplib", "smtplib",
+    "urllib", "socketserver", "webbrowser", "shutil", "subprocess", "os", "sys", "ctypes", "pdb", "code", "idlelib",
+    "zipapp", "tarfile", "zipfile", "sqlite3", "runpy", "site", "sysconfig", "distutils", "setuptools", "wheel",
+    "build", "twine", "uv", "poetry", "conda", "unittest", "doctest", "timeit", "cprofile", "profile", "trace",
+    "antigravity", "this", "base64", "gzip", "bz2", "lzma", "pickle", "shelve", "dbm", "tempfile", "pathlib",
+    "glob", "io", "logging", "multiprocessing", "threading", "asyncio", "concurrent", "ssl", "socket", "xml",
+    "html", "email", "csv", "configparser", "tomllib", "re", "ast", "inspect", "importlib", "pkgutil",
+    "modulefinder", "encodings", "codecs", "tkinter", "turtle", "curses", "readline", "rlcompleter", "pydoc",
+    "pydoc_data", "lib2to3", "test", "pytest", "suite",
+})
+_FORBIDDEN_PROJECT_CLI_FLAGS: frozenset[str] = frozenset({
+    "--output", "--out", "-o", "--write", "-w", "--save", "--delete", "--rm", "--remove", "--install",
+    "--fix", "--in-place", "-i", "--force", "-f", "--exec", "--eval", "--config", "-c", "--cache-dir", "--basetemp",
+})
+_FORBIDDEN_PROJECT_CLI_CHARS = frozenset("'\":@$%;|&<>(){}`\n\r\x00")
+_SAFE_PY_MOD_SEG_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PYTEST_BOOL_FLAGS = frozenset({
     "-q", "--quiet", "-v", "--verbose", "-x", "--exitfirst", "-s", "-l", "--showlocals", "--no-header", "--no-summary",
     "--disable-warnings", "--strict-markers", "--strict-config", "--co", "--collect-only", "--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first", "--full-trace",
@@ -161,15 +179,47 @@ def _validate_node_smoke_args(args: list[str]) -> tuple[bool, str]:
     return False, "smoke_cmd rejeitado: Node exige script-alvo relativo seguro."
 
 
+def _is_safe_project_cli_module(mod_name: str) -> bool:
+    parts = mod_name.split(".")
+    return (
+        len(parts) >= 2
+        and all(bool(_SAFE_PY_MOD_SEG_RE.fullmatch(seg)) for seg in parts)
+        and parts[0].lower() not in _FORBIDDEN_PY_SMOKE_ROOT_MODULES
+        and parts[-1].lower() in _SAFE_PROJECT_CLI_SUBMODULES
+    )
+
+
+def _validate_project_cli_args(rest: list[str]) -> tuple[bool, str]:
+    for tok in rest:
+        if not tok or tok != tok.strip():
+            return False, "smoke_cmd rejeitado: argumento vazio ou com espaços externos em CLI Python."
+        if any(ch in _FORBIDDEN_PROJECT_CLI_CHARS for ch in tok):
+            return False, f"smoke_cmd rejeitado: caractere inseguro em argumento CLI '{tok}'."
+        parts_to_check = (tok, tok.split("=", 1)[1]) if "=" in tok else (tok,)
+        for part in parts_to_check:
+            if part.lstrip().startswith(("/", "\\")) or any(seg.strip() == ".." for seg in part.replace("\\", "/").split("/")):
+                return False, f"smoke_cmd rejeitado: caminho absoluto ou traversal '..' proibido em '{tok}'."
+        if tok.startswith("-"):
+            flag = tok.split("=", 1)[0].lower()
+            if flag in _FORBIDDEN_PROJECT_CLI_FLAGS:
+                return False, f"smoke_cmd rejeitado: flag mutável '{flag}' proibida em smoke-probe."
+    return True, ""
+
+
 def _validate_python_smoke_args(normalized: list[str]) -> tuple[bool, str]:
-    args, idx = [t.strip() for t in normalized[1:]], 0
+    raw_args = list(normalized[1:])
+    args, idx = [t.strip() for t in raw_args], 0
     while idx < len(args) and args[idx].startswith("-"):
         tok = args[idx]
         if tok == "-m":
+            raw_mod = raw_args[idx + 1] if idx + 1 < len(raw_args) else ""
             mod = args[idx + 1].lower() if idx + 1 < len(args) else ""
-            if mod not in _SAFE_PY_SMOKE_MODULES: return False, f"smoke_cmd rejeitado: módulo Python '{mod or '(vazio)'}' fora da allowlist segura."
             mod_args = args[idx + 2 :]
-            return validate_pytest_readonly_args(mod_args) if mod == "pytest" else _validate_suite_cli_args([t.lower() for t in mod_args])
+            if mod in _SAFE_PY_SMOKE_MODULES:
+                return validate_pytest_readonly_args(mod_args) if mod == "pytest" else _validate_suite_cli_args([t.lower() for t in mod_args])
+            if _is_safe_project_cli_module(raw_mod):
+                return _validate_project_cli_args(raw_args[idx + 2 :])
+            return False, f"smoke_cmd rejeitado: módulo Python '{mod or '(vazio)'}' fora da allowlist segura."
         if tok not in SAFE_PY_INIT_FLAGS: return False, f"smoke_cmd rejeitado: flag Python '{tok}' antes do script/módulo não é permitida."
         idx += 1
     if idx >= len(args): return False, "smoke_cmd rejeitado: Python exige script ou módulo permitido."
