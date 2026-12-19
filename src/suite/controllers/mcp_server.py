@@ -37,11 +37,35 @@ from suite.services.verification_service import check_file_gates
 from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
+_MUTATING_CHECKPOINT_ACTIONS = frozenset({"save", "rewind", "delete", "worktree_ensure", "worktree", "worktree_remove"})
+
+
+def _resolve_mcp_workspace(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    key: str = "workspace",
+    mutating: bool = False,
+) -> str:
+    """Saneia workspace=None e bloqueia fail-closed escrita MCP acidental em $PLUGIN_ROOT."""
+    raw_val = args.get(key)
+    raw = "" if raw_val is None else str(raw_val).strip()
+    if mutating and (not raw or raw in {".", "./", ".\\"}):
+        cwd_res = Path.cwd().resolve()
+        plugin_root_res = Path(__file__).resolve().parents[3]
+        if cwd_res.is_relative_to(plugin_root_res):
+            raise ValueError(
+                f"Ferramenta MCP mutável '{tool_name}' exige '{key}' explícito (caminho absoluto do projeto alvo); "
+                f"default '.' apontaria para o diretório do plugin ('{plugin_root_res}') e quebraria o auto-updater."
+            )
+    return raw or "."
+
+
 def dispatch_code_intel(args: dict[str, Any]) -> dict[str, Any]:
     """Despacha argumentos unificados de code_intel (MCP e CLI) para code_intel_service."""
     from suite.services.code_intel_service import run_code_intel
 
-    workspace = "." if args.get("workspace") is None else str(args["workspace"])
+    workspace = _resolve_mcp_workspace("code_intel", args, mutating=False)
     mode_raw = "repo_map" if args.get("mode") is None else str(args["mode"]).replace("-", "_")
     symbol = "" if args.get("symbol") is None else str(args["symbol"])
     file_path = "" if args.get("file_path") is None else str(args["file_path"]).strip()
@@ -62,21 +86,27 @@ def dispatch_code_intel(args: dict[str, Any]) -> dict[str, Any]:
 def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Roteia chamadas de ferramentas MCP para os serviços correspondentes."""
     if name.startswith("project_"):
-        return dispatch_project_tool(name, args)
+        ws = _resolve_mcp_workspace(name, args, mutating=(name != "project_query"))
+        return dispatch_project_tool(name, {**args, "workspace": ws})
     if name == "suite_status":
         return get_suite_status()
     if name == "suite_update":
         return run_manual_or_scheduled_update(force=bool(args.get("force", False)))
     if name == "presence_status":
-        return PresenceCoordService().get_workspace_status(str(args.get("workspace", ".")), str(args.get("conv_id", "")))
+        ws = _resolve_mcp_workspace(name, args, mutating=False)
+        conv_id = "" if args.get("conv_id") is None else str(args.get("conv_id"))
+        return PresenceCoordService().get_workspace_status(ws, conv_id)
     if name == "check_code_gates":
         return check_file_gates(str(args["file_path"]), content=args.get("content"), is_new_file=args.get("is_new_file"))
     if name == "verify_full_suite":
-        return verify_workspace_suite(str(args.get("workspace", ".")), str(args.get("conv_id", "default")))
+        ws = _resolve_mcp_workspace(name, args, mutating=True)
+        return verify_workspace_suite(ws, str(args.get("conv_id") or "default"))
     if name == "record_review_verdict":
+        ws = _resolve_mcp_workspace(name, args, mutating=True)
+        conv_id = "" if args.get("conv_id") is None else str(args.get("conv_id"))
         return submit_review_verdict(
-            str(args.get("workspace", ".")),
-            str(args["conv_id"]),
+            ws,
+            conv_id,
             str(args["reviewer_role"]),
             str(args["verdict"]),
             str(args.get("summary", "")),
@@ -86,46 +116,60 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             verifications=args.get("verifications"),
         )
     if name == "gate_status":
-        return get_tree_gate_status(str(args.get("workspace", ".")), str(args.get("conv_id", "default")))
+        ws = _resolve_mcp_workspace(name, args, mutating=False)
+        return get_tree_gate_status(ws, str(args.get("conv_id") or "default"))
     if name == "run_mutation_check":
         mut_kwargs: dict[str, Any] = {"max_mutants": int(args.get("max_mutants", 12))}
-        if "fast" in inspect.signature(run_incremental_mutation_check).parameters:
+        sig_params = inspect.signature(run_incremental_mutation_check).parameters
+        if "fast" in sig_params:
             mut_kwargs["fast"] = bool(args.get("fast", False))
+        if "workspace" in sig_params:
+            raw_ws = args.get("workspace")
+            mut_kwargs["workspace"] = _resolve_mcp_workspace(name, args, mutating=False) if (raw_ws is not None and str(raw_ws).strip()) else ""
         return run_incremental_mutation_check(str(args["target_file"]), str(args["test_command"]), **mut_kwargs)
     if name == "telemetry_scan":
-        return telemetry_scan(str(args.get("project_dir", ".")))
+        return telemetry_scan(_resolve_mcp_workspace(name, args, key="project_dir", mutating=False))
     if name == "telemetry_migrate_jsonl":
-        return telemetry_migrate(str(args.get("project_dir", ".")), bool(args.get("purge_legacy", False)))
+        pdir = _resolve_mcp_workspace(name, args, key="project_dir", mutating=True)
+        return telemetry_migrate(pdir, bool(args.get("purge_legacy", False)))
     if name == "telemetry_verify":
-        return telemetry_verify(str(args.get("project_dir", ".")), str(args.get("server_rel", "mcp/telemetry_server/server.py")))
+        pdir = _resolve_mcp_workspace(name, args, key="project_dir", mutating=False)
+        return telemetry_verify(pdir, str(args.get("server_rel", "mcp/telemetry_server/server.py")))
     if name == "telemetry_register_plugin":
         return telemetry_register_plugin(str(args["name"]), str(args["display_name"]), str(args["server_path"]), str(args.get("description", "")))
     if name == "tasks_status":
-        return tasks_status(str(args.get("workspace", ".")), str(args["feature"]), save_tasks=args.get("save_tasks"))
+        ws = _resolve_mcp_workspace(name, args, mutating=(args.get("save_tasks") is not None))
+        return tasks_status(ws, str(args["feature"]), save_tasks=args.get("save_tasks"))
     if name == "tasks_ready":
-        return tasks_ready(str(args.get("workspace", ".")), str(args["feature"]), max_parallel=int(args.get("max_parallel", 4)))
+        ws = _resolve_mcp_workspace(name, args, mutating=False)
+        return tasks_ready(ws, str(args["feature"]), max_parallel=int(args.get("max_parallel", 4)))
     if name == "tasks_complete":
+        ws = _resolve_mcp_workspace(name, args, mutating=True)
         return tasks_complete(
-            str(args.get("workspace", ".")),
+            ws,
             str(args["feature"]),
             str(args["subtask_id"]),
             str(args.get("summary", "")),
             agent_id=args.get("agent_id"),
         )
     if name == "tmp_clean":
+        dry_run = bool(args.get("dry_run", False))
+        ws = _resolve_mcp_workspace(name, args, mutating=(not dry_run))
         return tmp_clean(
-            str(args.get("workspace", ".")),
+            ws,
             external_days=int(args.get("external_days", 7)),
             task_days=int(args.get("task_days", 30)),
-            dry_run=bool(args.get("dry_run", False)),
+            dry_run=dry_run,
             session_days=int(args.get("session_days", 7)),
         )
     if name == "workspace_doctor":
-        return workspace_doctor(str(args.get("workspace", ".")))
+        return workspace_doctor(_resolve_mcp_workspace(name, args, mutating=False))
     if name == "session_bundle":
+        action = str(args["action"])
+        ws = _resolve_mcp_workspace(name, args, mutating=(action.strip().lower() != "read"))
         return session_bundle(
-            str(args.get("workspace", ".")),
-            str(args["action"]),
+            ws,
+            action,
             str(args["session_id"]),
             goal=str(args.get("goal", "")),
             mode=str(args.get("mode", "light")),
@@ -139,7 +183,9 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         return dispatch_code_intel(args)
     if name == "workspace_checkpoint":
         from suite.services.checkpoint_service import dispatch_checkpoint_tool
-        return dispatch_checkpoint_tool(args)
+        action = str(args.get("action") or "").strip().lower()
+        ws = _resolve_mcp_workspace(name, args, mutating=(action in _MUTATING_CHECKPOINT_ACTIONS))
+        return dispatch_checkpoint_tool({**args, "workspace": ws})
     raise ValueError(f"Ferramenta desconhecida: {name}")
 
 

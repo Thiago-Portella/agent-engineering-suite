@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import inspect, os, shlex, shutil, sqlite3
+import inspect, os, re, shlex, shutil, sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
@@ -21,6 +21,12 @@ _PY_SIBLING_TOOLS = frozenset({"ruff", "mypy", "pyright", "pytest"})
 _WIN_NODE_CMD_NAMES = frozenset({"npm", "npx", "pnpm", "yarn", "eslint", "tsc"})
 _WIN_DEFAULT_PATHEXT = (".exe", ".cmd", ".bat", ".com")
 _TRUSTED_NODE_BINS = frozenset({"tsc", "eslint"})
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_PYVENV_CFG_MAX_BYTES = 8192
+_VENV_ROOT_NAMES = (".venv", "venv")
+_VENV_BIN_DIRS = ("Scripts", "bin")
+_VENV_PY_NAMES_NT = frozenset({"python.exe"})
+_VENV_PY_NAMES_POSIX = frozenset({"python", "python3"})
 
 
 def is_shutil_which_patched() -> bool:
@@ -163,8 +169,104 @@ def has_cwd_or_root_decoy(head: str, extra_dirs: tuple[Path, ...] = ()) -> bool:
             except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao inspecionar decoy '{base_dir / name}': {exc}")
     return False
 
-def _is_trusted_abs_exe(exe_path: Path, ws_root: Path, *, allow_node_bin: bool) -> bool:
-    """Libera somente o Python confiável (symlink e destino) e node_modules/.bin contido para tsc/eslint."""
+def _is_symlink_or_reparse(path: Path) -> bool:
+    """Retorna True se path for symlink ou reparse point/junction (fail-closed em OSError)."""
+    try:
+        if path.is_symlink(): return True
+        st = os.lstat(path)
+    except OSError as exc:
+        append_diagnostic_log("verify_command", f"Falha ao inspecionar symlink/reparse '{path}': {exc}")
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _read_valid_pyvenv_home(venv_root: Path) -> tuple[bool, Path | None]:
+    """Valida pyvenv.cfg PEP 405 e extrai diretório home absoluto não-UNC/não-symlink quando válido."""
+    cfg = venv_root / "pyvenv.cfg"
+    if not cfg.is_file() or _is_symlink_or_reparse(cfg): return False, None
+    try:
+        with cfg.open("rb") as fh: raw = fh.read(_PYVENV_CFG_MAX_BYTES + 1)
+    except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao ler pyvenv.cfg '{cfg}': {exc}"); return False, None
+    if not raw or len(raw) > _PYVENV_CFG_MAX_BYTES: return False, None
+    has_meta, home_raw = False, ""
+    for line in raw.decode("utf-8", errors="ignore").splitlines():
+        if "=" not in line: continue
+        k, v = (part.strip() for part in line.split("=", 1))
+        if k.lower() in {"home", "version"} and v: has_meta = True
+        if k.lower() == "home" and v and not home_raw: home_raw = v
+    if not has_meta: return False, None
+    home_dir: Path | None = None
+    if home_raw and not home_raw.startswith(("\\\\", "//")):
+        try:
+            cand = Path(home_raw)
+            if cand.is_absolute() and cand.is_dir() and not _is_symlink_or_reparse(cand): home_dir = cand
+        except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao validar home em '{cfg}': {exc}")
+    return True, home_dir
+
+def _has_valid_pyvenv_cfg(venv_root: Path) -> bool:
+    return _read_valid_pyvenv_home(venv_root)[0]
+
+def _is_valid_external_python_target(target: Path, ws_res: Path, pyvenv_home: Path | None) -> bool:
+    """Valida alvo externo de symlink .venv: não-UNC, arquivo regular, python canônico e origem confiável."""
+    if str(target).startswith(("\\\\", "//")) or not target.is_file(): return False
+    pat = r"python(?:3(?:\.\d+)*)?\.exe" if os.name == "nt" else r"python(?:3(?:\.\d+)*)?"
+    if not re.fullmatch(pat, target.name.lower() if os.name == "nt" else target.name): return False
+    if any(target.is_relative_to(d) for d in _trusted_python_dirs()): return True
+    if pyvenv_home is None: return False
+    try: home_res = pyvenv_home.resolve()
+    except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao resolver pyvenv_home '{pyvenv_home}': {exc}"); return False
+    return not home_res.is_relative_to(ws_res) and target.is_relative_to(home_res)
+
+def is_trusted_project_venv_python(exe_path: Path, ws_root: Path) -> bool:
+    """Valida interpretador Python canônico de .venv/venv PEP-405 contido em ws_root."""
+    if not exe_path.is_absolute() or ".." in exe_path.parts or not exe_path.is_file(): return False
+    allowed_names = _VENV_PY_NAMES_NT if os.name == "nt" else _VENV_PY_NAMES_POSIX
+    exe_name = exe_path.name.lower() if os.name == "nt" else exe_path.name
+    if exe_name not in allowed_names: return False
+    try:
+        ws_res, bin_raw, venv_raw = ws_root.resolve(), exe_path.parent, exe_path.parent.parent
+        if _is_symlink_or_reparse(venv_raw) or _is_symlink_or_reparse(bin_raw): return False
+        bin_raw_res, venv_raw_res = bin_raw.resolve(), venv_raw.resolve()
+        matched = next(
+            ((ws_res / v, ws_res / v / b) for v in _VENV_ROOT_NAMES for b in _VENV_BIN_DIRS
+             if _norm_str(bin_raw_res) == _norm_str(ws_res / v / b) and _norm_str(venv_raw_res) == _norm_str(ws_res / v)),
+            None,
+        )
+        if matched is None: return False
+        venv_dir, bin_path = matched
+        if _is_symlink_or_reparse(venv_dir) or _is_symlink_or_reparse(bin_path): return False
+        if not bin_path.resolve().is_relative_to(ws_res): return False
+        cfg_ok, pyvenv_home = _read_valid_pyvenv_home(venv_dir)
+        if not cfg_ok: return False
+        if _is_symlink_or_reparse(exe_path):
+            target = exe_path.resolve(strict=True)
+            if target.is_relative_to(ws_res):
+                t_name = target.name.lower() if os.name == "nt" else target.name
+                return target.is_file() and _norm_str(target.parent) == _norm_str(bin_path) and t_name in allowed_names
+            return _is_valid_external_python_target(target, ws_res, pyvenv_home)
+        return True
+    except OSError as exc:
+        append_diagnostic_log("verify_command", f"Falha ao validar Python .venv '{exe_path}': {exc}")
+        return False
+
+
+def resolve_project_venv_python(ws_root: Path) -> str | None:
+    """Resolve o primeiro interpretador Python PEP-405 confiável em .venv ou venv do projeto."""
+    try: ws_res = Path(ws_root).resolve()
+    except OSError as exc:
+        append_diagnostic_log("verify_command", f"Falha ao resolver ws_root '{ws_root}' para .venv: {exc}")
+        return None
+    rel_cands = (("Scripts", "python.exe"),) if os.name == "nt" else (("bin", "python"), ("bin", "python3"))
+    for venv_name in _VENV_ROOT_NAMES:
+        for bin_dir, exe_name in rel_cands:
+            cand = ws_res / venv_name / bin_dir / exe_name
+            if is_trusted_project_venv_python(cand, ws_res): return str(cand)
+    return None
+
+
+def _is_trusted_abs_exe(exe_path: Path, ws_root: Path, *, allow_node_bin: bool, allow_project_venv: bool = False) -> bool:
+    """Libera somente o Python confiável (symlink e destino), .venv PEP-405 opcional e node_modules/.bin contido."""
+    if allow_project_venv and is_trusted_project_venv_python(exe_path, ws_root): return True
     try: exe_res = exe_path.resolve()
     except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao resolver executável '{exe_path}': {exc}"); return False
     if any(exe_res.is_relative_to(d) for d in _trusted_python_dirs()): return True
@@ -178,7 +280,7 @@ def _is_trusted_abs_exe(exe_path: Path, ws_root: Path, *, allow_node_bin: bool) 
     return False
 
 def guard_executable_not_in_workspace(
-    exe: str, ws_root: Path, *, extra_dirs: tuple[Path, ...] = (), allow_node_bin: bool = False,
+    exe: str, ws_root: Path, *, extra_dirs: tuple[Path, ...] = (), allow_node_bin: bool = False, allow_project_venv: bool = False,
 ) -> str | None:
     """Bloqueia fail-closed executável relativo, decoy local ou binário em subárvore de ws_root/CWD/extra_dirs."""
     raw = (exe or "").strip()
@@ -193,7 +295,7 @@ def guard_executable_not_in_workspace(
             return f"Executável bloqueado: decoy local em workspace/CWD para '{raw}' sem binário confiável no PATH."
         return None
     if not is_in_excluded_dirs(exe_path, excluded, include_subtrees=True): return None
-    if _is_trusted_abs_exe(exe_path, ws_root, allow_node_bin=allow_node_bin): return None
+    if _is_trusted_abs_exe(exe_path, ws_root, allow_node_bin=allow_node_bin, allow_project_venv=allow_project_venv): return None
     return f"Executável bloqueado: binário absoluto em workspace/CWD não permitido ('{raw}')."
 
 def _normalize_executable(argv: list[str], ws_root: Path | None = None) -> list[str]:

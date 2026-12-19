@@ -77,7 +77,12 @@ def validate_review_verdict_submission(conv_id: str, root_session_id: str, actua
     """Retorna mensagem de erro se houver tentativa de falsificação de revisão, ou None se legítima."""
     norm_claimed = normalize_agent_role(claimed_reviewer_role)
     if norm_claimed not in REQUIRED_REVIEWER_ROLES: return f"Papel de revisor inválido: '{claimed_reviewer_role}'. Use {REQUIRED_REVIEWER_ROLES}."
-    if not conv_id or conv_id == root_session_id: return f"Anti-Spoofing: a sessão coordenadora raiz não pode auto-aprovar código; invoque o subagente '{norm_claimed}'."
+    if not conv_id or conv_id == root_session_id:
+        return (
+            "Anti-Spoofing: a sessão coordenadora raiz não pode auto-aprovar código; "
+            "passe o seu próprio Conversation ID (subagente revisor), não o da sessão raiz, "
+            f"ou invoque o subagente '{norm_claimed}'."
+        )
     norm_actual = normalize_agent_role(actual_session_role)
     if norm_actual not in REQUIRED_REVIEWER_ROLES: return f"Anti-Spoofing: a sessão '{conv_id}' possui papel '{norm_actual}' e não pertence ao corpo de revisores independentes."
     if norm_actual != norm_claimed: return f"Anti-Spoofing: a sessão '{conv_id}' possui papel real '{norm_actual}' e não pode assinar veredito como '{norm_claimed}'."

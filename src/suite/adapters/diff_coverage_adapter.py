@@ -10,7 +10,7 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.silent_subprocess_adapter import run_silent
-from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, sanitize_env_path
+from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_project_venv_python, sanitize_env_path
 from suite.policies.code_hygiene_policy import is_production_code_file, is_test_code_file
 from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
 from suite.policies.test_rigor_policy import evaluate_diff_coverage, extract_executable_lines
@@ -83,7 +83,8 @@ def build_diff_cov_sitecustomize(target_files: Mapping[str, str], out_path: Path
 def _python_prefix_dirs(py_exe: str, root_res: Path) -> tuple[str, ...]:
     py_path = Path(py_exe) if py_exe else None
     if py_path is None or not py_path.is_absolute(): return ()
-    if py_path.resolve(strict=False).is_relative_to(root_res) or py_path.parent.resolve(strict=False).is_relative_to(root_res): return ()
+    in_root = py_path.resolve(strict=False).is_relative_to(root_res) or py_path.parent.resolve(strict=False).is_relative_to(root_res)
+    if in_root and not is_trusted_project_venv_python(py_path, root_res): return ()
     py_dir = py_path.parent
     return (str(py_dir), *(str(py_dir / sub) for sub in ("Scripts", "bin") if (py_dir / sub).is_dir()))
 
@@ -198,7 +199,7 @@ def measure_python_diff_coverage(
     if not selected_paths: return evaluate_diff_coverage(filtered_diff_exec, {}, min_ratio=min_ratio)
 
     total_lines = sum(len(v) for v in filtered_diff_exec.values())
-    if (runner is None or runner is _DEFAULT_RUN_SILENT) and (guard_err := guard_executable_not_in_workspace(py_exe, root_res, allow_node_bin=False)):
+    if (runner is None or runner is _DEFAULT_RUN_SILENT) and (guard_err := guard_executable_not_in_workspace(py_exe, root_res, allow_node_bin=False, allow_project_venv=True)):
         append_diagnostic_log("diff_coverage", f"Executável bloqueado: {guard_err} root='{root_res}'")
         return {"ok": False, "available": False, "ratio": 0.0, "min_ratio": float(min_ratio), "covered_lines": 0, "total_lines": total_lines, "uncovered_by_file": {}, "error": guard_err}
 

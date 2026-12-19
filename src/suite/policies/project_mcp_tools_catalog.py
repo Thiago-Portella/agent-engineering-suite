@@ -6,7 +6,7 @@ from typing import Any
 PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "name": "project_init",
-        "description": "Inicializa ou reconstrói o banco estruturado de estado do projeto (.agents/project.sql e cache SQLite).",
+        "description": "Inicializa ou reconstrói o banco estruturado de estado do projeto (.agents/project.sql e cache SQLite) (params: workspace, name, stack, verify_cmd, source_roots, test_roots).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -24,13 +24,20 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_query",
-        "description": "Executa consulta SQL estritamente somente-leitura no banco estruturado do projeto.",
+        "description": (
+            "Executa consulta SQL estritamente somente-leitura no banco estruturado "
+            "(params: workspace, sql, params, limit). Tabelas: project_meta, vision_items, "
+            "specs, spec_vision_links, acceptance_criteria(id,spec_id,given_when_then,status,"
+            "entry_point,e2e_evidence), decisions, modules, tasks, task_dependencies, "
+            "knowledge_notes(id,kind,priority,topic,body,path_globs), reachability_gaps, "
+            "review_audits, review_verifications, gate_telemetry."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "workspace": {"type": "string", "default": "."},
                 "sql": {"type": "string"},
-                "params": {"type": "array", "items": {}},
+                "params": {"type": "array", "items": {"type": "string"}},
                 "limit": {"type": "integer", "default": 200},
             },
             "required": ["sql"],
@@ -38,7 +45,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_vision",
-        "description": "Cria ou atualiza um item de visão/roadmap do projeto por milestone e domínio.",
+        "description": "Cria ou atualiza um item de visão/roadmap do projeto por milestone e domínio (params: workspace, id, milestone, domain, title, description, status).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -55,7 +62,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_spec",
-        "description": "Cria ou atualiza uma especificação formal (Proposal/Behaviour/Tech) com escopo e alternativas rejeitadas.",
+        "description": "Cria ou atualiza uma especificação formal (Proposal/Behaviour/Tech) com escopo e alternativas rejeitadas (params: workspace, id, title, milestone, scope_kind, domain_scope, vision_item_ids, proposal, tech_notes, rejected_alternatives, status).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -76,7 +83,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_criterion",
-        "description": "Cria ou atualiza um critério de aceitação Given/When/Then vinculado a uma spec e evidência E2E.",
+        "description": "Cria ou atualiza um critério de aceitação Given/When/Then vinculado a uma spec e evidência E2E (params: workspace, id, spec_id, given_when_then [opcional em update], status, entry_point, e2e_evidence, vision_item_id).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -102,7 +109,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_record_decision",
-        "description": "Registra ou atualiza decisão arquitetural protegendo itens 'decided' contra alteração sem aprovação humana.",
+        "description": "Registra ou atualiza decisão arquitetural protegendo itens 'decided' contra alteração sem aprovação humana (params: workspace, id, title, rationale, status, approved_by_human, superseded_by).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -119,7 +126,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_gap",
-        "description": "Registra ou atualiza uma lacuna de alcançabilidade/integração vinculada a spec, critério ou visão.",
+        "description": "Registra ou atualiza uma lacuna de alcançabilidade/integração vinculada a spec, critério ou visão (params: workspace, id, title, detail, spec_id, criterion_id, vision_item_id, blocking, status).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -139,7 +146,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_sync_modules",
-        "description": "Sincroniza o catálogo de módulos de produção em disco com a tabela modules e regenera visões derivadas.",
+        "description": "Sincroniza o catálogo de módulos de produção em disco com a tabela modules e regenera visões derivadas (params: workspace, summaries).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -150,7 +157,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_note",
-        "description": "Cria ou atualiza uma nota estruturada de inteligência, padrão, armadilha ou convenção do projeto.",
+        "description": "Cria ou atualiza uma nota estruturada de inteligência, padrão, armadilha ou convenção do projeto (params: workspace, id, kind, priority, topic, body, path_globs).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -167,7 +174,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_migrate_legacy",
-        "description": "Migra arquivos legados (.agents/context, specs/, .tmp/tasks) para o banco estruturado do projeto.",
+        "description": "Migra arquivos legados (.agents/context, specs/, .tmp/tasks) para o banco estruturado do projeto (params: workspace, retire_legacy_files).",
         "inputSchema": {
             "type": "object",
             "properties": {

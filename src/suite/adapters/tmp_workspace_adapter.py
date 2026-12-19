@@ -44,6 +44,16 @@ def _resolve_tmp_root(workspace: str) -> Path:
     return _assert_safe_within(ws_root / ".tmp", ws_root, ".tmp")
 
 
+def resolve_workspace_target_path(workspace: str, target_file: str) -> tuple[Path, Path]:
+    """Resolve (workspace_root, target_path) garantindo contenção estrita contra path traversal."""
+    ws_res = Path(workspace).resolve()
+    raw_target = Path(target_file)
+    cand = raw_target.resolve() if raw_target.is_absolute() else (ws_res / raw_target).resolve()
+    if not cand.is_relative_to(ws_res):
+        raise ValueError("Arquivo alvo fora do workspace informado.")
+    return ws_res, cand
+
+
 def _resolve_feature_dir(workspace: str, feature: str) -> Path:
     safe_feature = _validate_identifier(feature, "feature")
     tmp_root = _resolve_tmp_root(workspace)
@@ -82,7 +92,7 @@ def read_feature_workspace(workspace: str, feature: str) -> tuple[dict[str, Any]
     """Lê task.json e todos os subtask_*.json de uma feature validada em .tmp/tasks/<feature>/."""
     feature_dir = _resolve_feature_dir(workspace, feature)
     if not feature_dir.is_dir():
-        raise FileNotFoundError(f"Feature não encontrada em .tmp/tasks/{feature}")
+        raise FileNotFoundError(f"Feature não encontrada em .agents/project.db nem em .tmp/tasks/{feature}")
     task_path = feature_dir / "task.json"
     task_doc = _read_json_file(task_path, feature_dir) if (task_path.exists() or task_path.is_symlink()) else {"feature": feature, "status": "active"}
     return task_doc, [_read_json_file(p, feature_dir) for p in sorted(feature_dir.glob("subtask_*.json"))]
@@ -105,7 +115,7 @@ def complete_subtask_record(workspace: str, feature: str, subtask_id: str, summa
     """Atualiza atomicamente subtask_NN.json e task.json marcando a subtarefa como concluída."""
     feature_dir = _resolve_feature_dir(workspace, feature)
     if not feature_dir.is_dir():
-        raise FileNotFoundError(f"Feature não encontrada em .tmp/tasks/{feature}")
+        raise FileNotFoundError(f"Feature não encontrada em .agents/project.db nem em .tmp/tasks/{feature}")
     sub_path = _find_subtask_file(feature_dir, subtask_id)
     _assert_safe_within(sub_path, feature_dir, sub_path.name)
 

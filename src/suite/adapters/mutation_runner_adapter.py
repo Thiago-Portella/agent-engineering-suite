@@ -11,7 +11,7 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
-from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, sanitize_env_path
+from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_project_venv_python, resolve_project_venv_python, sanitize_env_path
 from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.mutation_policy import generate_single_ast_mutants
 from suite.policies.mutation_scope_policy import compute_mutation_cache_key, find_referencing_test_files, should_disable_pytest_autoload
@@ -174,15 +174,20 @@ def run_isolated_mutation_trial(
     target_path = Path(target_file).resolve()
     if not target_path.is_file() or target_path.suffix.lower() != ".py": return {"success": False, "error": f"Arquivo Python inválido: {target_path}"}
     if allowed_root is not None and not target_path.is_relative_to(allowed_root.resolve()): return {"success": False, "error": "Arquivo alvo fora do diretório permitido."}
+    run_cwd = (cwd_override or resolve_execution_cwd(target_path)).resolve()
+    effective_resolver = python_resolver if python_resolver is not None else (lambda: resolve_project_venv_python(run_cwd) or resolve_real_python_executable())
     try:
-        argv = _ensure_pytest_failfast(parse_safe_test_argv(test_command, python_resolver=python_resolver))
+        argv = _ensure_pytest_failfast(parse_safe_test_argv(test_command, python_resolver=effective_resolver))
     except ValueError as exc:
         return {"success": False, "error": str(exc)}
-    run_cwd, original_text = (cwd_override or resolve_execution_cwd(target_path)).resolve(), target_path.read_text(encoding="utf-8")
+    original_text = target_path.read_text(encoding="utf-8")
     if any(runner is r for r in (None, _DEFAULT_RUN_SILENT, run_silent)):
         check_exes = tuple(argv[:3:2]) if _base_exe(argv[0]) in _WRAPPER_RUNNERS else (argv[0],)
         for exe_tok in check_exes:
-            if guard_err := guard_executable_not_in_workspace(exe_tok, run_cwd, allow_node_bin=_base_exe(exe_tok) in {"vitest", "jest", "npm"}):
+            if guard_err := guard_executable_not_in_workspace(
+                exe_tok, run_cwd, allow_node_bin=_base_exe(exe_tok) in {"vitest", "jest", "npm"},
+                allow_project_venv=(_base_exe(exe_tok) in _PYTHON_RUNNERS),
+            ):
                 append_diagnostic_log("mutation", f"{guard_err} cmd='{test_command}' root='{run_cwd}'")
                 return {"success": False, "error": guard_err}
     norm_lines = frozenset(int(x) for x in target_lines) if target_lines is not None else None
@@ -195,7 +200,10 @@ def run_isolated_mutation_trial(
     if use_cache and (cached := _lookup_mutation_cache(cache_key)) is not None: return cached
     base_env = {**os.environ, "HYPOTHESIS_STORAGE_DIRECTORY": os.environ.get("HYPOTHESIS_STORAGE_DIRECTORY", str(Path(tempfile.gettempdir()) / "suite_mut_hypothesis")), "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1")}
     exe_p = Path(argv[0]) if argv else None
-    safe_exe = exe_p is not None and exe_p.is_absolute() and not exe_p.resolve(strict=False).is_relative_to(run_cwd) and not exe_p.parent.resolve(strict=False).is_relative_to(run_cwd)
+    safe_exe = exe_p is not None and exe_p.is_absolute() and (
+        (not exe_p.resolve(strict=False).is_relative_to(run_cwd) and not exe_p.parent.resolve(strict=False).is_relative_to(run_cwd))
+        or is_trusted_project_venv_python(exe_p, run_cwd)
+    )
     py_prefix_dirs = (str(exe_p.parent), *(str(exe_p.parent / s) for s in ("Scripts", "bin") if (exe_p.parent / s).is_dir())) if safe_exe else ()
     base_env["PATH"] = sanitize_env_path(run_cwd, prepend_dirs=py_prefix_dirs)
     if disable_plugin_autoload or (_is_pytest_argv(argv) and should_disable_pytest_autoload(selected_tests)):

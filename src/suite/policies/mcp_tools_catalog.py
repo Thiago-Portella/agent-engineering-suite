@@ -19,7 +19,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "presence_status",
-        "description": "Lista sessões de agentes ativas/recentes e arquivos tocados no repositório.",
+        "description": "Lista sessões de agentes ativas/recentes e arquivos tocados no repositório (params: workspace, conv_id).",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string", "default": "."}, "conv_id": {"type": "string", "default": ""}},
@@ -27,7 +27,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "check_code_gates",
-        "description": "Valida Gate U7 (Role:, <= 350 linhas prod / <= 500 testes, nomes) e AST multi-linguagem em um arquivo.",
+        "description": "Valida Gate U7 (Role:, <= 350 linhas prod / <= 500 testes, nomes) e AST multi-linguagem em um arquivo (params: file_path, content, is_new_file).",
         "inputSchema": {
             "type": "object",
             "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}, "is_new_file": {"type": "boolean"}},
@@ -36,7 +36,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "verify_full_suite",
-        "description": "Executa suíte completa na raiz, checa cobertura AST de novos módulos, mutação AST diff-scoped e diff-coverage, gravando recibo exit 0.",
+        "description": "Executa suíte completa na raiz, checa cobertura AST de novos módulos, mutação AST diff-scoped e diff-coverage, gravando recibo exit 0 (params: workspace, conv_id).",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string", "default": "."}, "conv_id": {"type": "string", "default": "default"}},
@@ -44,7 +44,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "record_review_verdict",
-        "description": "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer).",
+        "description": "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer) (params: reviewer_role, verdict, conv_id=<SEU_SUBAGENT_ID_NAO_RAIZ>, workspace, spec_id, summary, evidence, verifications, gaps).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -87,7 +87,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "gate_status",
-        "description": "Inspeciona prontidão da árvore da sessão (dirty_code, digest SHA-256 e revisões pendentes).",
+        "description": "Inspeciona prontidão da árvore da sessão (dirty_code, digest SHA-256 e revisões pendentes) (params: workspace, conv_id).",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string", "default": "."}, "conv_id": {"type": "string", "default": "default"}},
@@ -95,12 +95,13 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "run_mutation_check",
-        "description": "Executa mutação AST incremental segura em um módulo Python contra um comando de teste.",
+        "description": "Executa mutação AST incremental segura em um módulo Python contra um comando de teste (params: target_file, test_command, workspace, max_mutants, fast).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target_file": {"type": "string"},
                 "test_command": {"type": "string"},
+                "workspace": {"type": "string", "default": "", "description": "Raiz do projeto alvo para resolver target_file relativo e .venv."},
                 "max_mutants": {"type": "integer", "default": 12},
                 "fast": {"type": "boolean", "default": False},
             },
@@ -147,7 +148,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tasks_status",
-        "description": "Retorna progresso agregado e integridade do DAG de subtarefas (.agents/project.db ou .tmp/tasks/<feature>). Se save_tasks for informado, persiste as subtarefas em .agents/project.db antes de retornar o status atualizado.",
+        "description": "Retorna progresso agregado e integridade do DAG de subtarefas (.agents/project.db ou .tmp/tasks/<feature>). Se save_tasks for informado, persiste as subtarefas em .agents/project.db antes de retornar o status atualizado (params: workspace, feature, save_tasks).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -160,7 +161,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tasks_ready",
-        "description": "Seleciona a próxima onda de subtarefas prontas com disjunção estrita de arquivos.",
+        "description": "Seleciona a próxima onda de subtarefas prontas com disjunção estrita de arquivos (params: workspace, feature, max_parallel).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -173,7 +174,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tasks_complete",
-        "description": "Marca uma subtarefa como concluída atomicamente e atualiza o resumo da feature.",
+        "description": "Marca uma subtarefa como concluída atomicamente e atualiza o resumo da feature (params: workspace, feature, subtask_id, summary).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -188,7 +189,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "tmp_clean",
-        "description": "Avalia e remove artefatos expirados em .tmp/, protegendo tarefas e sessões ativas.",
+        "description": "Avalia e remove artefatos expirados em .tmp/, protegendo tarefas e sessões ativas (params: workspace, dry_run).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -202,7 +203,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "workspace_doctor",
-        "description": "Executa diagnóstico completo do workspace: contexto MVI, runtime/.venv, SQLite e higiene de .tmp/.",
+        "description": "Executa diagnóstico completo do workspace: contexto MVI, runtime/.venv, SQLite e higiene de .tmp/ (params: workspace).",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string", "default": "."}},
@@ -210,7 +211,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "session_bundle",
-        "description": "Gerencia ciclo de vida (init, update, close) de session bundles em .tmp/sessions/<id>/.",
+        "description": "Gerencia ciclo de vida (init, update, close) de session bundles em .tmp/sessions/<id>/ (params: workspace, action, session_id).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -230,7 +231,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "code_intel",
-        "description": "Gera repo_map multi-stack ou blast_radius (definidores, chamadores e refs em configs) somente-leitura com cache incremental.",
+        "description": "Gera repo_map multi-stack ou blast_radius (definidores, chamadores e refs em configs) somente-leitura com cache incremental (params: workspace, mode, symbol, file_path, focus_paths, max_lines, max_refs).",
         "inputSchema": {
             "type": "object",
             "properties": {

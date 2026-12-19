@@ -7,6 +7,7 @@ from typing import Any
 from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
 from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
+from suite.adapters.tmp_workspace_adapter import resolve_workspace_target_path
 from suite.adapters.verification_state_adapter import (
     execute_full_workspace_verification,
     execute_mutation_trial,
@@ -137,10 +138,17 @@ def submit_review_verdict(
     verifications: object = None,
 ) -> dict[str, Any]:
     """Valida anti-spoofing, evidência e portões matemáticos antes de registrar veredito assinado."""
+    raw_conv = str(conv_id or "").strip()
+    if not raw_conv or raw_conv == "default":
+        env_conv = (os.environ.get("AGY_CONVERSATION_ID") or os.environ.get("AGY_SESSION_ID") or "").strip()
+        effective_conv_id = env_conv if env_conv else raw_conv
+    else:
+        effective_conv_id = raw_conv
+
     vstore = VerificationStoreAdapter()
-    root_id, actual_role = vstore.resolve_tree_identity(conv_id)
+    root_id, actual_role = vstore.resolve_tree_identity(effective_conv_id)
     spoof_err = validate_review_verdict_submission(
-        conv_id=conv_id, root_session_id=root_id, actual_session_role=actual_role,
+        conv_id=effective_conv_id, root_session_id=root_id, actual_session_role=actual_role,
         claimed_reviewer_role=reviewer_role, verdict=verdict,
     )
     if spoof_err:
@@ -150,8 +158,8 @@ def submit_review_verdict(
     norm_role = normalize_agent_role(reviewer_role)
     tstate = vstore.get_tree_state(root_id)
     for existing_role, rec in (tstate.get("verdicts") or {}).items():
-        if existing_role != norm_role and rec.get("reviewer_conv_id") == conv_id:
-            dup_err = f"Anti-Spoofing: conversa '{conv_id}' já assinou como '{existing_role}'."
+        if existing_role != norm_role and rec.get("reviewer_conv_id") == effective_conv_id:
+            dup_err = f"Anti-Spoofing: conversa '{effective_conv_id}' já assinou como '{existing_role}'."
             _record_certification_block(workspace, "review_verdict", dup_err, "blocked")
             return {"ok": False, "error": dup_err}
 
@@ -159,14 +167,14 @@ def submit_review_verdict(
     _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
     ok_proj, proj_msg, proj_meta = validate_and_record_project_review(
         workspace=workspace, spec_id=spec_id, files_digest=digest, reviewer_role=norm_role,
-        reviewer_conv_id=conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
+        reviewer_conv_id=effective_conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
         verifications=verifications,
     )
     if not ok_proj:
         _record_certification_block(workspace, "review_verdict", proj_msg, "blocked")
         return {"ok": False, "error": proj_msg, **proj_meta}
 
-    res = vstore.record_signed_verdict(conv_id, reviewer_role, verdict, digest, summary)
+    res = vstore.record_signed_verdict(effective_conv_id, reviewer_role, verdict, digest, summary)
     if res.get("ok") and str(verdict or "").strip().upper() == "REJECTED":
         _record_certification_block(workspace, "review_verdict", "verdict_rejected", "rejected")
     return {**res, **proj_meta} if (res.get("ok") and proj_meta) else res
@@ -241,8 +249,24 @@ def run_incremental_mutation_check(
     max_mutants: int = 12,
     timeout_sec: int = 20,
     fast: bool = False,
+    workspace: str = "",
 ) -> dict[str, Any]:
-    """Delega ao adaptador a execução segura de mutação AST na raiz do repositório."""
+    """Delega ao adaptador a execução segura de mutação AST na raiz do repositório ou workspace informado."""
+    ws_clean = str(workspace or "").strip()
+    if ws_clean:
+        try:
+            ws_res, resolved_target = resolve_workspace_target_path(ws_clean, target_file)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        return execute_mutation_trial(
+            target_file=str(resolved_target),
+            test_command=test_command,
+            max_mutants=max_mutants,
+            timeout_sec=timeout_sec,
+            allowed_root=ws_res,
+            cwd_override=ws_res,
+            fast=fast,
+        )
     return execute_mutation_trial(
         target_file=target_file,
         test_command=test_command,
