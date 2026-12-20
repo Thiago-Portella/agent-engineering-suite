@@ -27,7 +27,13 @@ from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
 from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
-from suite.services.review_certification_service import collect_candidate_code_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check
+from suite.services.review_certification_service import (
+    collect_candidate_code_files,
+    collect_prod_candidate_files,
+    collect_shell_watch_files,
+    group_disk_violations,
+    run_incremental_mutation_check,
+)
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm", "ask_question"})
@@ -281,7 +287,9 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
         changed_lines = measure_changed_lines_by_file(workspaces[0] if workspaces else proj_ws, touched)
         need_reviews = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sens, changed_lines_by_file=changed_lines)
     if need_reviews:
-        missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest)
+        prod_candidates = collect_prod_candidate_files(tstate, workspace=ws_base)
+        prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=ws_base)[1] if prod_candidates else ""
+        missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest, current_prod_digest=prod_digest)
         if missing:
             return {
                 "decision": "continue",

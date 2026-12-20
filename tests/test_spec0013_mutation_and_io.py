@@ -80,7 +80,8 @@ def test_c1_agent_prompts_cite_verify_receipt_and_fast_mutation_within_limit() -
 
     assert "verify_receipt" in spec_rev
     assert "verify_receipt" in sec_rev
-    assert "mutation-check --fast" in coder
+    assert "mutation-check --fast" not in coder
+    assert "suite-cli verify" in coder and "test-engineer" in coder
     assert len(spec_rev.splitlines()) <= 80
     assert len(sec_rev.splitlines()) <= 80
 

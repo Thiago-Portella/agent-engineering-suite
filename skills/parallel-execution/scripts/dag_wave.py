@@ -14,6 +14,25 @@ import posixpath
 from typing import Any
 
 _SUCCESS_STATUSES: frozenset[str] = frozenset({"ok", "completed"})
+ALLOWED_MODELS: frozenset[str] = frozenset({"inherit", "flash", "flash_lite", "pro"})
+MECHANICAL_FLASH_ROLES: frozenset[str] = frozenset({"context-scout", "task-manager", "doc-writer"})
+
+
+def _resolve_task_type(task: dict[str, Any]) -> str:
+    return str(task.get("suggested_agent") or task.get("type_name") or "coder").strip() or "coder"
+
+
+def _resolve_task_model(task: dict[str, Any], type_name: str) -> str:
+    raw_model = task.get("model")
+    if raw_model is not None:
+        if not isinstance(raw_model, str):
+            raise ValueError(f"model inválido para '{type_name}': esperado string, recebido {type(raw_model).__name__}.")
+        cleaned = raw_model.strip()
+        if cleaned:
+            if cleaned not in ALLOWED_MODELS:
+                raise ValueError(f"Modelo não permitido '{cleaned}'. Permitidos: {sorted(ALLOWED_MODELS)}.")
+            return cleaned
+    return "flash" if type_name.strip().lower() in MECHANICAL_FLASH_ROLES else "inherit"
 
 TASK_RESULT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -60,6 +79,7 @@ def _validate_disjoint_targets(tasks: list[dict[str, Any]], workspace: str) -> N
     seen: dict[str, tuple[int, str]] = {}
     for idx, task in enumerate(tasks):
         label = str(task.get("subtask_id") or "").strip() or f"#{idx}"
+        _resolve_task_model(task, _resolve_task_type(task))
         raw_ctx = task.get("context_files")
         if raw_ctx is not None and (not isinstance(raw_ctx, list) or not all(isinstance(p, str) for p in raw_ctx)):
             raise ValueError(f"context_files da tarefa {label} deve ser uma lista de strings.")
@@ -128,13 +148,15 @@ _validate_disjoint_targets(_tasks_raw, _workspace)
 async def _run_task(task: dict[str, Any]) -> dict[str, Any]:
     sid = str(task.get("subtask_id") or "").strip()
     title = str(task.get("title") or "").strip()
-    target_type = str(task.get("suggested_agent") or task.get("type_name") or "coder").strip() or "coder"
+    target_type = _resolve_task_type(task)
     card_role = str(task.get("role") or f"{target_type} {sid}").strip()
+    resolved_model = "inherit"
     try:
+        resolved_model = _resolve_task_model(task, target_type)
         prompt = _build_task_prompt(_workspace, _feature, task)
         raw_out = await agent(
             prompt=prompt, schema=TASK_RESULT_SCHEMA, role=card_role,
-            type_name=target_type, workspace="inherit", model="inherit",
+            type_name=target_type, workspace="inherit", model=resolved_model,
         )
         data = _normalize_output(raw_out)
         status = str(data.get("status") or "").strip().lower()
@@ -146,11 +168,14 @@ async def _run_task(task: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(f"exit_code inválido: {exit_code!r}")
         touched = _extract_string_list(data, "created_files") + _extract_string_list(data, "modified_files")
         checks = _extract_string_list(data, "boundary_checks")
-        return {"ok": True, "subtask_id": sid, "title": title, "summary": str(data.get("summary") or ""), "touched": touched, "boundary_checks": checks}
+        return {
+            "ok": True, "subtask_id": sid, "title": title, "model": resolved_model,
+            "summary": str(data.get("summary") or ""), "touched": touched, "boundary_checks": checks,
+        }
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
         log(f"[dag_wave] Falha isolada na subtarefa {sid}: {err}")
-        return {"ok": False, "subtask_id": sid, "title": title, "status": "error", "error": err}
+        return {"ok": False, "subtask_id": sid, "title": title, "model": resolved_model, "status": "error", "error": err}
 
 
 phase("Wave")
@@ -162,13 +187,19 @@ _touched_files: list[str] = []
 _boundary_checks: list[str] = []
 for _item in _outcomes:
     if _item["ok"]:
-        _completed.append({"subtask_id": _item["subtask_id"], "title": _item["title"], "summary": _item["summary"]})
+        _completed.append({
+            "subtask_id": _item["subtask_id"], "title": _item["title"],
+            "model": _item["model"], "summary": _item["summary"],
+        })
         for _fp in _item["touched"]:
             if _fp not in _touched_files:
                 _touched_files.append(_fp)
         _boundary_checks.extend(_item["boundary_checks"])
     else:
-        _failed.append({"subtask_id": _item["subtask_id"], "title": _item["title"], "error": _item["error"]})
+        _failed.append({
+            "subtask_id": _item["subtask_id"], "title": _item["title"],
+            "model": _item["model"], "error": _item["error"],
+        })
 
 result: dict[str, Any] = {
     "workspace": _workspace,

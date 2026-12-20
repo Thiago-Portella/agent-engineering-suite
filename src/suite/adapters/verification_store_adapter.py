@@ -15,6 +15,11 @@ from suite.policies.code_hygiene_policy import is_production_code_file
 
 _MAX_TOUCHED_FILES = 2000
 _MAX_NEW_PROD_FILES = 1000
+_REVIEW_VERDICT_DIGESTS_DDL = (
+    "CREATE TABLE IF NOT EXISTS review_verdict_digests ("
+    "root_session_id TEXT NOT NULL, reviewer_role TEXT NOT NULL, "
+    "prod_files_digest TEXT NOT NULL, PRIMARY KEY (root_session_id, reviewer_role))"
+)
 
 
 def _sha256_file(path: Path) -> str:
@@ -76,20 +81,30 @@ class VerificationStoreAdapter:
                 return "", "ambiguous_active_sessions"
         return "", "default_fallback"
 
+    @staticmethod
+    def _ensure_verdict_digests_table(conn: sqlite3.Connection) -> None:
+        conn.execute(_REVIEW_VERDICT_DIGESTS_DDL)
+
     def get_tree_state(self, root_session_id: str) -> dict[str, Any]:
         """Lê o estado consolidado de verificação da árvore da sessão."""
         root_id = root_session_id or "default"
         with closing(self.store.connect()) as conn:
+            self._ensure_verdict_digests_table(conn)
             row = conn.execute("SELECT * FROM verification_trees WHERE root_session_id = ?", (root_id,)).fetchone()
             verdicts = conn.execute(
-                "SELECT reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at "
-                "FROM review_verdicts WHERE root_session_id = ?",
+                "SELECT v.reviewer_role, v.reviewer_conv_id, v.verdict, v.files_digest, v.summary, v.recorded_at, "
+                "COALESCE(d.prod_files_digest, '') AS prod_files_digest "
+                "FROM review_verdicts v "
+                "LEFT JOIN review_verdict_digests d "
+                "ON d.root_session_id = v.root_session_id AND d.reviewer_role = v.reviewer_role "
+                "WHERE v.root_session_id = ?",
                 (root_id,),
             ).fetchall()
         vmap = {
             r["reviewer_role"]: {
                 "reviewer_conv_id": r["reviewer_conv_id"], "verdict": r["verdict"],
-                "files_digest": r["files_digest"], "summary": r["summary"], "recorded_at": r["recorded_at"],
+                "files_digest": r["files_digest"], "prod_files_digest": r["prod_files_digest"],
+                "summary": r["summary"], "recorded_at": r["recorded_at"],
             }
             for r in verdicts
         }
@@ -205,7 +220,9 @@ class VerificationStoreAdapter:
                 dirty_nc = {os.path.normcase(str(Path(p).resolve(strict=False))) for p in git_dirty_paths}
                 if not (touched_nc & dirty_nc):
                     touched, new_prod = [], []
+                    self._ensure_verdict_digests_table(conn)
                     conn.execute("DELETE FROM review_verdicts WHERE root_session_id = ?", (root_id,))
+                    conn.execute("DELETE FROM review_verdict_digests WHERE root_session_id = ?", (root_id,))
             if norm_path not in touched:
                 touched.append(norm_path)
             if is_new_file and is_production_code_file(relativize_to_workspace(norm_path, repo_root or None)) and norm_path not in new_prod:
@@ -255,7 +272,7 @@ class VerificationStoreAdapter:
         return entries, compute_files_snapshot_digest(entries)
 
     def record_signed_verdict(
-        self, conv_id: str, claimed_role: str, verdict: str, files_digest: str, summary: str
+        self, conv_id: str, claimed_role: str, verdict: str, files_digest: str, summary: str, prod_files_digest: str = ""
     ) -> dict[str, Any]:
         """Valida anti-spoofing, exige conversas revisoras distintas por papel e persiste selo criptográfico."""
         root_id, actual_role = self.resolve_tree_identity(conv_id)
@@ -267,8 +284,10 @@ class VerificationStoreAdapter:
             return {"ok": False, "error": spoof_err}
         norm_role = normalize_agent_role(claimed_role)
         norm_verdict = verdict.strip().upper()
+        norm_prod_digest = str(prod_files_digest or "")
         now = time.time()
         with self._immediate_tx() as conn:
+            self._ensure_verdict_digests_table(conn)
             other = conn.execute(
                 "SELECT reviewer_role FROM review_verdicts WHERE root_session_id = ? AND reviewer_conv_id = ? AND reviewer_role != ?",
                 (root_id, conv_id, norm_role),
@@ -279,5 +298,16 @@ class VerificationStoreAdapter:
                 "INSERT OR REPLACE INTO review_verdicts (root_session_id, reviewer_role, reviewer_conv_id, verdict, files_digest, summary, recorded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (root_id, norm_role, conv_id, norm_verdict, files_digest, summary[:500], now),
             )
+            conn.execute(
+                "INSERT OR REPLACE INTO review_verdict_digests (root_session_id, reviewer_role, prod_files_digest) VALUES (?, ?, ?)",
+                (root_id, norm_role, norm_prod_digest),
+            )
             conn.execute("UPDATE verification_trees SET async_wait_ts = 0.0 WHERE root_session_id = ?", (root_id,))
-        return {"ok": True, "root_session_id": root_id, "reviewer_role": norm_role, "verdict": norm_verdict, "files_digest": files_digest}
+        return {
+            "ok": True,
+            "root_session_id": root_id,
+            "reviewer_role": norm_role,
+            "verdict": norm_verdict,
+            "files_digest": files_digest,
+            "prod_files_digest": norm_prod_digest,
+        }

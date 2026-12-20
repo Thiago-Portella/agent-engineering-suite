@@ -1,7 +1,7 @@
 # Role: adapter
 """Configuração global do pytest com isolamento pré-import, perfil ágil Hypothesis e template Git de sessão."""
 
-import atexit, functools, hashlib, json, os, shutil, site, sqlite3, subprocess, sys, tempfile
+import atexit, functools, hashlib, json, os, shutil, site, sqlite3, subprocess, sys, tempfile, threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -91,7 +91,7 @@ def _install_shared_presence_pool() -> None:
     def _fast_connect(self: psa.PresenceStoreAdapter, *, init_wal: bool = False) -> sqlite3.Connection:
         global _SHARED_CONN
         if _is_shared(self.db_path):
-            if _SHARED_CONN is None: _SHARED_DB_PATH.touch(exist_ok=True); _SHARED_CONN = sqlite3.connect(":memory:", timeout=5.0, isolation_level=None); _SHARED_CONN.row_factory = sqlite3.Row; _SHARED_CONN.execute("PRAGMA foreign_keys=ON;")
+            if _SHARED_CONN is None: _SHARED_DB_PATH.touch(exist_ok=True); _SHARED_CONN = sqlite3.connect(":memory:", timeout=5.0, isolation_level=None, check_same_thread=False); _SHARED_CONN.row_factory = sqlite3.Row; _SHARED_CONN.execute("PRAGMA foreign_keys=ON;")
             return _PooledConnectionProxy(_SHARED_CONN)  # type: ignore[return-value] -- proxy compatível com sqlite3.Connection nos testes
         return orig_connect(self, init_wal=init_wal)
     def _fast_p_mark(db_path: Path) -> None:
@@ -185,7 +185,7 @@ def _install_shared_sql_state_cache() -> None:
         if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos: return _open_mem_rw(db_path)
         return orig_open_rw(db_path)
     def _fast_open_file_ro(db_path: Path) -> sqlite3.Connection:
-        if not _using_shared_pdata() or (st := _stat_or_none(db_path)) is None or (db_path.parent / (db_path.name + "-wal")).exists(): return orig_open_file_ro(db_path)
+        if threading.current_thread() is not threading.main_thread() or not _using_shared_pdata() or (st := _stat_or_none(db_path)) is None or (db_path.parent / (db_path.name + "-wal")).exists(): return orig_open_file_ro(db_path)
         norm_p, sig = os.path.normcase(os.path.abspath(str(db_path))), (st.st_size, st.st_mtime_ns)
         if (hit := ro_cache.get(norm_p)) is not None and hit[0] == sig: return _PooledConnectionProxy(hit[1])  # type: ignore[return-value] -- proxy RO em memória nos testes
         try: raw = db_path.read_bytes()

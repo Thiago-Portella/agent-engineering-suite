@@ -116,7 +116,7 @@ def test_c2_resolve_and_execute_verify_cmd_precedence_rejection_and_fallback(tmp
     captured_argvs: list[list[str]] = []
     monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", lambda argv, **kw: (captured_argvs.append(list(argv)) or _completed(0, "3 passed in 0.03s\n")))
     res_custom = execute_full_workspace_verification(str(ws_custom), [], [])
-    assert res_custom["ok"] is True; assert captured_argvs and "--maxfail=1" in captured_argvs[-1]; assert "cargo" not in " ".join(captured_argvs[-1]).lower()
+    assert res_custom["ok"] is True; assert captured_argvs and any("--maxfail=1" in argv for argv in captured_argvs); assert all("cargo" not in " ".join(argv).lower() for argv in captured_argvs)
 
     ws_unsafe = _seed_workspace(tmp_path, "c2_unsafe", sync_mods=False)
     with closing(ProjectDbCoreAdapter().connect_rw(ws_unsafe)) as conn:
@@ -139,7 +139,7 @@ def test_c2_resolve_and_execute_verify_cmd_precedence_rejection_and_fallback(tmp
     captured_fb: list[list[str]] = []
     monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", lambda argv, **kw: (captured_fb.append(list(argv)) or _completed(0, "2 passed in 0.02s\n")))
     res_fb = execute_full_workspace_verification(str(ws_fallback), [], [])
-    assert res_fb["ok"] is True; assert captured_fb and any("pytest" in part.lower() for part in captured_fb[-1])
+    assert res_fb["ok"] is True; assert captured_fb and any("pytest" in part.lower() for argv in captured_fb for part in argv)
 
 
 @pytest.mark.parametrize("stdout,stderr", [("collected 0 items\n", ""), ("==== no tests ran in 0.01s ====\n", ""), ("", "Ran 0 tests in 0.000s\n\nOK\n"), ("0 passed in 0.01s\n", ""), ("running 0 tests\n\ntest result: ok. 0 passed; 0 failed;\n", ""), ("?   \tgithub.com/acme/pkg\t[no test files]\n", ""), ("Total tests: 0\n", ""), ("No tests found, exiting with code 0\n", "")])

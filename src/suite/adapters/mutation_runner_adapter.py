@@ -222,7 +222,7 @@ def _runner_accepts_env(runner: Callable[..., Any]) -> bool:
         return True
 def run_isolated_mutation_trial(
     target_file: str, test_command: str, max_mutants: int = 12, timeout_sec: int = 20, allowed_root: Path | None = None,
-    cwd_override: Path | None = None, disable_plugin_autoload: bool = False, stop_on_first_survivor: bool = False, *,
+    cwd_override: Path | None = None, disable_plugin_autoload: bool = False, stop_on_first_survivor: bool | None = None, *,
     fast: bool = False, use_cache: bool = True, runner: Callable[..., Any] | None = None,
     python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
     precomputed_test_entries: Mapping[str, str | bytes] | None = None,
@@ -272,7 +272,8 @@ def run_isolated_mutation_trial(
     if disable_plugin_autoload or (_is_pytest_argv(argv) and should_disable_pytest_autoload(autoload_sources)):
         base_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     effective_runner, target_names = runner or run_silent, derive_target_module_names(target_path, run_cwd)
-    pass_env, early_stop, stop_event, orig_py_path = _runner_accepts_env(effective_runner), bool(fast or stop_on_first_survivor), threading.Event(), base_env.get("PYTHONPATH", "")
+    early_stop = bool(fast) if stop_on_first_survivor is None else bool(stop_on_first_survivor)
+    pass_env, stop_event, orig_py_path = _runner_accepts_env(effective_runner), threading.Event(), base_env.get("PYTHONPATH", "")
 
     def _run_one(mutant: dict[str, Any]) -> tuple[str, dict[str, Any] | str]:
         if stop_event.is_set(): return ("skipped", "")

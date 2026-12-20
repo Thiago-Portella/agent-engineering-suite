@@ -89,14 +89,28 @@ def validate_review_verdict_submission(conv_id: str, root_session_id: str, actua
     if verdict.strip().upper() not in {"APPROVED", "REJECTED"}: return "Veredito inválido: use 'APPROVED' ou 'REJECTED'."
     return None
 
-def missing_or_stale_reviews(verdicts_by_role: dict[str, dict[str, str]], current_digest: str) -> list[str]:
+def missing_or_stale_reviews(
+    verdicts_by_role: dict[str, dict[str, Any]],
+    current_digest: str,
+    *,
+    current_prod_digest: str | None = None,
+) -> list[str]:
     """Retorna quais revisores independentes faltam aprovar ou estão com SHA-256 expirado."""
     pending: list[str] = []
     for req_role in REQUIRED_REVIEWER_ROLES:
         rec = verdicts_by_role.get(req_role)
-        if not rec: pending.append(f"{req_role} (pendente)")
-        elif rec.get("verdict", "").upper() != "APPROVED": pending.append(f"{req_role} (veredito: {rec.get('verdict', 'REJECTED')})")
-        elif rec.get("files_digest") != current_digest: pending.append(f"{req_role} (expirado por edição posterior ao laudo)")
+        if not rec:
+            pending.append(f"{req_role} (pendente)")
+        elif str(rec.get("verdict") or "").upper() != "APPROVED":
+            pending.append(f"{req_role} (veredito: {rec.get('verdict', 'REJECTED')})")
+        elif rec.get("files_digest") != current_digest:
+            prod_ok = (
+                req_role == "security-reviewer"
+                and bool(current_prod_digest)
+                and rec.get("prod_files_digest") == current_prod_digest
+            )
+            if not prod_ok:
+                pending.append(f"{req_role} (expirado por edição posterior ao laudo)")
     return pending
 
 

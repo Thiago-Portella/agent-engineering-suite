@@ -26,6 +26,7 @@ from suite.policies.change_impact_policy import (
     is_dirty_tracked_file,
     relativize_to_workspace,
 )
+from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.gate_telemetry_policy import classify_gate_block
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.services.project_gate_service import read_project_sensitive_paths, validate_and_record_project_review
@@ -56,6 +57,16 @@ def collect_candidate_code_files(tree_state: dict[str, Any], workspace: Any = No
             seen.add(raw_path)
             candidates.append(raw_path)
     return candidates
+
+
+def collect_prod_candidate_files(tree_state: dict[str, Any], workspace: Any = None) -> list[str]:
+    """Reúne os arquivos rastreados não-teste (produção e configs) tocados pela sessão."""
+    ws_base = _resolve_ws_base(workspace, tree_state)
+    return [
+        p
+        for p in collect_candidate_code_files(tree_state, workspace=workspace)
+        if not is_test_code_file(relativize_to_workspace(p, ws_base))
+    ]
 
 
 def collect_shell_watch_files(tree_state: dict[str, Any], workspace_paths: list[str]) -> list[str]:
@@ -165,6 +176,8 @@ def submit_review_verdict(
 
     candidates = collect_candidate_code_files(tstate, workspace=workspace)
     _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
+    prod_candidates = collect_prod_candidate_files(tstate, workspace=workspace)
+    prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=workspace)[1] if prod_candidates else ""
     ok_proj, proj_msg, proj_meta = validate_and_record_project_review(
         workspace=workspace, spec_id=spec_id, files_digest=digest, reviewer_role=norm_role,
         reviewer_conv_id=effective_conv_id, verdict=verdict, evidence=evidence, gaps=gaps, summary=summary,
@@ -174,7 +187,7 @@ def submit_review_verdict(
         _record_certification_block(workspace, "review_verdict", proj_msg, "blocked")
         return {"ok": False, "error": proj_msg, **proj_meta}
 
-    res = vstore.record_signed_verdict(effective_conv_id, reviewer_role, verdict, digest, summary)
+    res = vstore.record_signed_verdict(effective_conv_id, reviewer_role, verdict, digest, summary, prod_files_digest=prod_digest)
     if res.get("ok") and str(verdict or "").strip().upper() == "REJECTED":
         _record_certification_block(workspace, "review_verdict", "verdict_rejected", "rejected")
     return {**res, **proj_meta} if (res.get("ok") and proj_meta) else res
@@ -200,6 +213,8 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
     ws_base = _resolve_ws_base(workspace, tstate)
     candidates = collect_candidate_code_files(tstate, workspace=workspace)
     _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
+    prod_candidates = collect_prod_candidate_files(tstate, workspace=workspace)
+    prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=workspace)[1] if prod_candidates else ""
     touched, new_prod = tstate["touched_files"], tstate["new_prod_files"]
     rel_touched = [relativize_to_workspace(p, ws_base) for p in touched]
     rel_new_prod = [relativize_to_workspace(p, ws_base) for p in new_prod]
@@ -210,7 +225,7 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         needs_rev = requires_independent_reviews(
             rel_touched, rel_new_prod, sensitive_paths=sensitive_paths, changed_lines_by_file=changed_lines
         )
-    missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest) if needs_rev else []
+    missing_rev = missing_or_stale_reviews(tstate["verdicts"], digest, current_prod_digest=prod_digest) if needs_rev else []
     has_verified = bool(tstate.get("last_verified_digest"))
     static_ok = has_verified and bool(tstate.get("last_verified_static_passed", False))
     smoke_ok = has_verified and bool(tstate.get("last_verified_smoke_passed", False))
@@ -219,6 +234,7 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         "agent_role": role,
         "dirty_code": tstate["dirty_code"],
         "files_digest": digest,
+        "prod_files_digest": prod_digest,
         "requires_reviews": needs_rev,
         "pending_reviews": missing_rev,
         "touched_files": tstate["touched_files"],
