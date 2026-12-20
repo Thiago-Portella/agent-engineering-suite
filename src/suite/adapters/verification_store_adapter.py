@@ -13,6 +13,10 @@ from suite.policies.change_impact_policy import is_dirty_tracked_file, relativiz
 from suite.policies.code_hygiene_policy import is_production_code_file
 
 
+_MAX_TOUCHED_FILES = 2000
+_MAX_NEW_PROD_FILES = 1000
+
+
 def _sha256_file(path: Path) -> str:
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -211,7 +215,7 @@ class VerificationStoreAdapter:
                 "VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0.0) ON CONFLICT(root_session_id) DO UPDATE SET "
                 "repo_root = CASE WHEN excluded.repo_root != '' THEN excluded.repo_root ELSE verification_trees.repo_root END, "
                 "dirty_code = 1, async_wait_ts = 0.0, new_prod_files_json = excluded.new_prod_files_json, touched_files_json = excluded.touched_files_json, last_edit_ts = excluded.last_edit_ts",
-                (root_id, repo_root, json.dumps(new_prod[-80:], ensure_ascii=False), json.dumps(touched[-120:], ensure_ascii=False), pre_snap, now, ver_ts, ver_cmd, ver_dig),
+                (root_id, repo_root, json.dumps(new_prod[-_MAX_NEW_PROD_FILES:], ensure_ascii=False), json.dumps(touched[-_MAX_TOUCHED_FILES:], ensure_ascii=False), pre_snap, now, ver_ts, ver_cmd, ver_dig),
             )
         return root_id
 

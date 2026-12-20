@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.verify_command_adapter import _normalize_executable, guard_executable_not_in_workspace, resolve_project_smoke_command, sanitize_env_path, split_command_tokens
@@ -216,13 +217,14 @@ def _resolve_smoke_tokens(root: Path, cmd_override: str, stack_id: str | None) -
     auto_tokens = plan_auto_smoke_command(eff_stack, has_suite_cli=(root / "src" / "suite" / "controllers" / "suite_cli.py").is_file(), python_cli_script=_detect_python_cli_script(root), has_dev_py=(root / "tools" / "dev.py").is_file(), has_cargo_lock=(root / "Cargo.lock").is_file(), node_cli_script=_detect_node_cli_script(root))
     return (None, "", "") if auto_tokens is None else (auto_tokens, " ".join(auto_tokens), "")
 
-def execute_isolated_smoke_probe(ws_root: str | Path, *, cmd_override: str = "", timeout_sec: float = 15.0, runner: Callable[..., Any] | None = None, stack_id: str | None = None) -> dict[str, Any]:
+def execute_isolated_smoke_probe(ws_root: str | Path, *, cmd_override: str = "", timeout_sec: float | None = None, runner: Callable[..., Any] | None = None, stack_id: str | None = None) -> dict[str, Any]:
     """Executa comando smoke seguro em TemporaryDirectory isolado e retorna diagnóstico estruturado."""
     root = Path(ws_root).resolve()
     if not root.is_dir(): return _error_result((cmd_override or "").strip(), f"Workspace inexistente: {root}")
     raw_tokens, display_cmd, resolve_err = _resolve_smoke_tokens(root, cmd_override, stack_id)
     if resolve_err: return _error_result(display_cmd, resolve_err)
     if raw_tokens is None: return {"ok": True, "executed": False, "exit_code": 0, "command": "", "stdout_excerpt": "", "stderr_excerpt": "", "duration_ms": 0.0, "isolated_cwd": "", "error": ""}
+    eff_timeout = float(timeout_sec) if timeout_sec is not None else load_project_scale_config(root).smoke_timeout_sec
     exec_fn = runner or run_silent
     with tempfile.TemporaryDirectory(prefix="suite_smoke_probe_", ignore_cleanup_errors=True) as iso_dir:
         iso_path = Path(iso_dir)
@@ -233,7 +235,7 @@ def execute_isolated_smoke_probe(ws_root: str | Path, *, cmd_override: str = "",
             append_diagnostic_log("smoke_probe", f"{msg} root='{root}'")
             return _error_result(display_cmd, msg, executed=False, isolated_cwd=str(iso_path))
         iso_env, nvgt_zip, t0 = _build_isolated_env(root, iso_path), _nvgt_ephemeral_zip(root, resolved_argv), time.perf_counter()
-        try: proc = exec_fn(resolved_argv, cwd=iso_path, env=iso_env, timeout=timeout_sec)
+        try: proc = exec_fn(resolved_argv, cwd=iso_path, env=iso_env, timeout=eff_timeout)
         except OSError as exc:
             dur = round((time.perf_counter() - t0) * 1000.0, 2)
             append_diagnostic_log("smoke_probe", f"Falha ao executar smoke '{display_cmd}': {exc}")

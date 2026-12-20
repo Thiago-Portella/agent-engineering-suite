@@ -11,6 +11,7 @@ from suite.adapters.gate_telemetry_adapter import read_scoped_knowledge_notes
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, is_artifact_path, normalize_rel_path, resolve_repo_root
 from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.code_intel_policy import compute_blast_radius
@@ -98,14 +99,15 @@ def _collect_jit_block(payload: dict[str, Any], store: PresenceStoreAdapter | No
     candidates = [n for n in scoped_notes if note_matches_path(n.get("path_globs"), rel_path)]
     if not candidates:
         return ""
+    ttl_sec = load_project_scale_config(workspace).jit_dedup_ttl_sec
     active_store = store or PresenceStoreAdapter()
     jit_state = JitNotesStateAdapter(active_store)
-    root_id, injected = jit_state.resolve_root_and_injected_ids(_extract_conversation_id(payload, default=""))
+    root_id, injected = jit_state.resolve_root_and_injected_ids(_extract_conversation_id(payload, default=""), ttl_sec=ttl_sec)
     selected = select_and_format_jit_notes(candidates, rel_path, already_injected_ids=injected)
     matched_ids = selected["matched_ids"]
     if not matched_ids:
         return ""
-    claimed = jit_state.mark_notes_injected(root_id, matched_ids)
+    claimed = jit_state.mark_notes_injected(root_id, matched_ids, ttl_sec=ttl_sec)
     if not claimed:
         return ""
     if len(claimed) == len(matched_ids):
@@ -138,11 +140,12 @@ def _collect_blast_radius_jit_block(payload: dict[str, Any], store: PresenceStor
         return ""
     if is_artifact_path(f"{workspace.rstrip('/\\')}/{rel_path}", artifact_dir):
         return ""
+    ttl_sec = load_project_scale_config(workspace).jit_dedup_ttl_sec
     repo_key = canonicalize_fs_path(workspace) or workspace
     jit_state = JitNotesStateAdapter(store or PresenceStoreAdapter())
     conv_id = _extract_conversation_id(payload, default="")
     root_id = jit_state.resolve_root_session_id(conv_id)
-    if not jit_state.claim_blast_radius_injection(root_id, repo_key, rel_path):
+    if not jit_state.claim_blast_radius_injection(root_id, repo_key, rel_path, ttl_sec=ttl_sec):
         return ""
     lookup_rel = _preserve_rel_case(file_path, rel_path)
     index = load_index_for_jit_fast(workspace, lookup_rel)

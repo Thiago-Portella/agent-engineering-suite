@@ -12,11 +12,12 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from suite.adapters import code_intel_cache_adapter as cica
-from suite.adapters.git_checkpoint_adapter import list_checkpoint_refs, save_checkpoint_ref
+from suite.adapters.git_checkpoint_adapter import list_checkpoint_refs
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import updater_log_path
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.repo_root_adapter import read_git_ref_fast
 from suite.adapters.review_verification_adapter import filter_existing_workspace_files, record_review_audit_and_verifications_atomic
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL, plan_auto_checkpoint_cap
 from suite.policies.code_intel_policy import compute_blast_radius, extract_config_references
@@ -440,20 +441,20 @@ def test_property_plan_auto_checkpoint_cap_invariants(sids: list[str], active: s
 def test_auto_checkpoint_e2e_real_git_lifecycle_cap_and_fail_open(tmp_path: Path, fast_git_repo: Path, isolated_plugin_data: Path) -> None:
     """0026-c3 E2E: cria auto-session 1x em repo Git real sem alterar HEAD/index, poda excedentes e degrada fail-open."""
     assert isolated_plugin_data.is_dir()
-    readme = fast_git_repo / "README.md"
-    head_before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout.strip()
-    status_before = subprocess.run(["git", "status", "--porcelain"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout
+    readme, head_before = fast_git_repo / "README.md", read_git_ref_fast(fast_git_repo, "HEAD") or ""
+    index_before, readme_before = (fast_git_repo / ".git" / "index").read_bytes(), readme.read_text(encoding="utf-8")
     store = PresenceStoreAdapter()
     store.upsert_session("sess-keep", str(fast_git_repo), str(fast_git_repo), "m", "keep", "ACTIVE", time.time())
-    assert save_checkpoint_ref(str(fast_git_repo), "sess-old-1", AUTO_SESSION_LABEL)["ok"] is True
-    assert save_checkpoint_ref(str(fast_git_repo), "sess-keep", AUTO_SESSION_LABEL)["ok"] is True
-
+    for seed_sid in ("sess-old-1", "sess-keep"):
+        rf = fast_git_repo / ".git" / "refs" / "suite-checkpoints" / seed_sid / AUTO_SESSION_LABEL; rf.parent.mkdir(parents=True, exist_ok=True); rf.write_text(head_before + "\n", encoding="utf-8")
+    assert read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-old-1/{AUTO_SESSION_LABEL}") == head_before
+    assert read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-keep/{AUTO_SESSION_LABEL}") == head_before
     edit_p = {"conversationId": "sess-main", "workspacePaths": [str(fast_git_repo)], "toolCall": {"name": "edit_file", "args": {"Path": str(readme), "Target": "hello", "Replacement": "world"}}}
     assert dispatch_hook_event("pre-tool", edit_p)["decision"] == "allow"
-    assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout.strip() == head_before
-    assert subprocess.run(["git", "status", "--porcelain", "--", "README.md"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout == status_before
-    assert subprocess.run(["git", "diff", "--cached"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout == ""
-    assert subprocess.run(["git", "stash", "list"], cwd=str(fast_git_repo), check=True, capture_output=True, text=True).stdout == ""
+    assert read_git_ref_fast(fast_git_repo, "HEAD") == head_before
+    assert readme.read_text(encoding="utf-8") == readme_before
+    assert (fast_git_repo / ".git" / "index").read_bytes() == index_before
+    assert read_git_ref_fast(fast_git_repo, "refs/stash") is None and not (fast_git_repo / ".git" / "refs" / "stash").exists()
     assert any(r["ref"] == "refs/suite-checkpoints/sess-main/auto-session" for r in list_checkpoint_refs(str(fast_git_repo)))
 
     assert cps.ensure_session_auto_checkpoint(edit_p, store=store) == {"ok": True, "skipped": True, "reason": "already_taken"}

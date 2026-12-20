@@ -183,11 +183,11 @@ def test_property_safe_session_id_and_bindable_specific_role(raw_id: str, role_c
     assert is_bindable_specific_role(None) is False
 
 
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=20, deadline=None, database=None)
 @given(
     real_role=st.sampled_from(["spec-reviewer", "security-reviewer", "coder", "context-scout", "test-engineer"]),
     forged_role=st.sampled_from(["coder", "test-engineer", "doc-writer"]),
-    child_uuid=st.from_regex(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", fullmatch=True),
+    child_uuid=st.uuids().map(str),
     label=st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789 _-", min_size=1, max_size=20),
 )
 def test_property_parse_workflow_task_log_never_trusts_output_section(

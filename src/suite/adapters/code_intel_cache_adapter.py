@@ -15,9 +15,11 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log, atomic_write
 
 CACHE_SCHEMA_VERSION = 1
 MAX_FILE_BYTES = 1_000_000
+_MAX_WARM_CONFIG_BYTES = 262_144
 IGNORED_DIRS = frozenset({
-    ".git", ".venv", "venv", "node_modules", "__pycache__", ".tmp", "build",
-    "dist", ".gradle", ".pytest_cache", ".hypothesis", ".mypy_cache", ".ruff_cache", "target",
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".tmp", "build", "dist", ".gradle",
+    ".pytest_cache", ".hypothesis", ".mypy_cache", ".ruff_cache", "target", "assets", "data",
+    "packaging", ".cache", "vendor", "third_party", "coverage", "docs", "bin", "obj", ".next", ".agents",
 })
 
 
@@ -71,18 +73,17 @@ def _scan_workspace_bounded(
         for fname in sorted(filenames):
             if deadline is not None and time.monotonic() >= deadline:
                 return None
+            is_code = is_code_file(fname)
+            if not is_code and not is_config_file(fname):
+                continue
+            fpath = base / fname
+            if _is_link_or_junction(fpath) and not _is_within_root(fpath, ws_root):
+                continue
             if max_scan_files is not None:
                 scanned += 1
                 if scanned > max_scan_files:
                     return None
-            fpath = base / fname
-            if _is_link_or_junction(fpath) and not _is_within_root(fpath, ws_root):
-                continue
             rel = fpath.relative_to(ws_root).as_posix()
-            is_code = is_code_file(rel)
-            is_cfg = (not is_code) and is_config_file(rel)
-            if not is_code and not is_cfg:
-                continue
             try:
                 st = fpath.stat()
             except OSError as exc:
@@ -266,7 +267,7 @@ def _load_warm_jit_index(
         if len(config_files) >= cfg_cap or time.monotonic() >= deadline:
             break
         resolved_cfg = _resolve_safe_ws_file(ws_root, cfg_rel, data_dir=data_dir)
-        if resolved_cfg is None or not is_config_file(resolved_cfg[0]):
+        if resolved_cfg is None or not is_config_file(resolved_cfg[0]) or resolved_cfg[2].st_size > _MAX_WARM_CONFIG_BYTES:
             continue
         if (item := _read_config_text(resolved_cfg[0], resolved_cfg[1], data_dir)) is not None:
             config_files.append(item)
@@ -281,7 +282,7 @@ def _load_warm_jit_index(
 
 def load_index_for_jit_fast(
     workspace: str, target_rel_path: str, *, data_dir: str | None = None,
-    max_scan_files: int = 400, max_config_files: int = 32, time_budget_sec: float = 0.06,
+    max_scan_files: int = 1200, max_config_files: int = 32, time_budget_sec: float = 0.06,
 ) -> dict[str, Any] | None:
     """Fast-path fail-open de leitura do índice AST para [BLAST-RADIUS-JIT] no PreToolUse."""
     start = time.monotonic()

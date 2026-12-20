@@ -2,7 +2,7 @@
 """Adaptador de inspeção Git, mutação AST isolada e certificação completa sem shell=True."""
 
 import ast, os, re, shlex, time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any, Callable
 
@@ -10,6 +10,7 @@ from suite.adapters.diff_coverage_adapter import measure_python_diff_coverage
 from suite.adapters.git_diff_stats_adapter import measure_changed_line_numbers_by_file
 from suite.adapters.mutation_runner_adapter import ALLOWED_TEST_RUNNERS, parse_safe_test_argv, resolve_execution_cwd, run_isolated_mutation_trial
 from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
@@ -24,7 +25,14 @@ from suite.adapters.verify_command_adapter import (
 )
 from suite.policies.change_impact_policy import is_dirty_tracked_file
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_test_code_file
-from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
+from suite.policies.mutation_scope_policy import (
+    TestReferenceIndex,
+    build_test_reference_index,
+    collect_sources_covered_by_targets,
+    find_referencing_test_files_indexed,
+    select_pytest_argv_targets,
+    should_disable_pytest_autoload,
+)
 from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.policies.verify_command_policy import detect_zero_test_pass
 
@@ -91,6 +99,8 @@ def execute_mutation_trial(
     cwd_override: Path | None = None, disable_plugin_autoload: bool = False, stop_on_first_survivor: bool = False, *,
     fast: bool = False, use_cache: bool = True, runner: Callable[..., Any] | None = None,
     python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
+    precomputed_test_entries: Mapping[str, str | bytes] | None = None,
+    test_reference_index: TestReferenceIndex | None = None,
 ) -> dict[str, Any]:
     """Delega a mutação AST isolada preservando compatibilidade com monkeypatches do módulo."""
     eff_runner = runner if runner is not None else (run_silent if run_silent is not _DEFAULT_RUN_SILENT else None)
@@ -99,6 +109,7 @@ def execute_mutation_trial(
         target_file=target_file, test_command=test_command, max_mutants=max_mutants, timeout_sec=timeout_sec, allowed_root=allowed_root,
         cwd_override=cwd_override, disable_plugin_autoload=disable_plugin_autoload, stop_on_first_survivor=stop_on_first_survivor,
         fast=fast, use_cache=use_cache, runner=eff_runner, python_resolver=eff_py_resolver, target_lines=target_lines,
+        precomputed_test_entries=precomputed_test_entries, test_reference_index=test_reference_index,
     )
 
 def _collect_workspace_test_map(root: Path) -> dict[Path, str]:
@@ -146,6 +157,7 @@ def execute_full_workspace_verification(
 ) -> dict[str, Any]:
     """Roda análise estática, suíte completa, mutação AST diff-scoped, diff-coverage e smoke real isolado."""
     ws_root, py_exe = Path(workspace).resolve(), resolve_real_python_executable()
+    scale_cfg = load_project_scale_config(ws_root)
     effective_py = resolve_project_venv_python(ws_root) or py_exe
     custom_argv, custom_err = resolve_project_verify_command(ws_root)
     if custom_err: return _fail_verify("", custom_err)
@@ -172,7 +184,6 @@ def execute_full_workspace_verification(
         if not p_res.is_relative_to(ws_root): continue
         rel_key = p_res.relative_to(ws_root).as_posix()
         test_map[p], rel_test_sources[rel_key], rel_to_path[rel_key] = txt, txt, p
-    conftest_sources = [txt for rel, txt in rel_test_sources.items() if Path(rel).name.lower() == "conftest.py"]
     py_exec_test_sources = {rel: txt for rel, txt in rel_test_sources.items() if rel.lower().endswith(".py") and is_test_code_file(rel) and ((st := Path(rel).stem.lower()).startswith("test_") or st.endswith("_test"))}
     new_prod_rel = [
         (np_res.relative_to(ws_root).as_posix() if np_res.is_relative_to(ws_root) else str(nf).replace("\\", "/"))
@@ -185,7 +196,7 @@ def execute_full_workspace_verification(
     # Propaga runner monkeypatched em testes unitários, preservando monkeypatch direto nos adaptadores.
     patched_runner = run_silent if run_silent is not _DEFAULT_RUN_SILENT else None
     eff_stack = _resolve_effective_stack(ws_root, touched_files, stack_id, custom_argv)
-    static_res = run_repo_static_checks(ws_root, eff_stack, runner=patched_runner)
+    static_res = run_repo_static_checks(ws_root, eff_stack, runner=patched_runner, timeout_sec=scale_cfg.static_timeout_sec)
     if not static_res["ok"]: return _fail_verify(cmd_label, f"Análise estática falhou: {static_res['error']}")
 
     plain_mode = custom_argv is None and dev_py is None and stack_id == "python" and _can_run_plain_python_tests(test_map)
@@ -203,7 +214,11 @@ def execute_full_workspace_verification(
     suite_env, t0 = ({**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"} if lean_pytest else dict(os.environ)), time.time()
     suite_env["PATH"] = sanitize_env_path(ws_root, prepend_dirs=py_prefix_dirs)
     try:
-        suite_proc = _run_plain_tests_subproc(effective_py, ws_root, list(test_map), env=suite_env) if plain_mode else run_silent(argv, cwd=ws_root, env=suite_env, timeout=180.0)
+        suite_proc = (
+            _run_plain_tests_subproc(effective_py, ws_root, list(test_map), timeout_sec=scale_cfg.verify_timeout_sec, env=suite_env)
+            if plain_mode
+            else run_silent(argv, cwd=ws_root, env=suite_env, timeout=scale_cfg.verify_timeout_sec)
+        )
     except OSError as exc:
         return _fail_verify(cmd_label, f"Falha ao executar '{cmd_label}': {exc}", static_passed=True)
     mut_timeout = max(30, int((time.time() - t0) * 1.8) + 15)
@@ -212,6 +227,8 @@ def execute_full_workspace_verification(
 
     diff_lines_map = measure_changed_line_numbers_by_file(ws_root, touched_files, runner=patched_runner)
     diff_lines_cf = {k.replace("\\", "/").casefold(): v for k, v in diff_lines_map.items()}
+    ordered_exec_keys = sorted(py_exec_test_sources)
+    test_ref_index = build_test_reference_index(py_exec_test_sources) if ordered_exec_keys else {}
     use_custom_mut = bool(custom_argv) and "pytest" not in cmd_label.lower() and "dev.py" not in cmd_label.lower()
     custom_mut_cmd, total_survived, survived_details = (shlex.join(custom_argv) if use_custom_mut and custom_argv else ""), 0, []
     for tf in touched_files:
@@ -225,15 +242,17 @@ def execute_full_workspace_verification(
         if not (is_pure or MUTABLE_ROLE_RE.search(hdr)): continue
         diff_lines = diff_lines_cf.get(target_rel.casefold())
         if not is_pure and not diff_lines: continue
-        selected_rel = find_referencing_test_files(target_rel, py_exec_test_sources) if py_exec_test_sources else []
-        rel_paths = [rel_to_path[k] for k in (selected_rel or sorted(py_exec_test_sources)) if k in rel_to_path]
-        if not custom_mut_cmd and not rel_paths: continue
-        selected_sources = [py_exec_test_sources[k] for k in selected_rel if k in py_exec_test_sources] or list(py_exec_test_sources.values())
-        mut_argv = [effective_py.replace("\\", "/"), "-B", "-m", "pytest", *(str(p).replace("\\", "/") for p in rel_paths), "-q", "-p", "no:cacheprovider", "--tb=no"]
+        selected_rel = find_referencing_test_files_indexed(target_rel, test_ref_index, ordered_exec_keys) if ordered_exec_keys else []
+        candidate_rel = [k for k in (selected_rel or ordered_exec_keys) if k in rel_to_path]
+        if not custom_mut_cmd and not candidate_rel: continue
+        compact_targets = select_pytest_argv_targets(candidate_rel, ordered_exec_keys)
+        covered_sources = collect_sources_covered_by_targets(compact_targets, rel_test_sources) if compact_targets else list(rel_test_sources.values())
+        mut_argv = [effective_py.replace("\\", "/"), "-B", "-m", "pytest", *compact_targets, "-q", "-p", "no:cacheprovider", "--tb=no"]
         mres = execute_mutation_trial(
             str(tp), custom_mut_cmd or shlex.join(mut_argv), max_mutants=max_auto_mutants, timeout_sec=mut_timeout,
-            cwd_override=ws_root, disable_plugin_autoload=should_disable_pytest_autoload([*selected_sources, *conftest_sources]),
+            cwd_override=ws_root, disable_plugin_autoload=should_disable_pytest_autoload(covered_sources),
             stop_on_first_survivor=True, fast=True, use_cache=True, target_lines=(diff_lines if diff_lines else None),
+            precomputed_test_entries=rel_test_sources, test_reference_index=test_ref_index,
         )
         surv = list(mres.get("survived") or [])
         if not mres.get("success", False) and not surv:
@@ -247,11 +266,15 @@ def execute_full_workspace_verification(
         return _fail_verify(cmd_label, f"Testes fracos: {total_survived} mutante(s) sobreviveram na mutação AST.", static_passed=True, mutants_survived=total_survived, survived_details=survived_details)
     diff_cov: dict[str, Any] = {"ok": True, "available": False, "ratio": 1.0, "min_ratio": 0.8, "covered_lines": 0, "total_lines": 0, "uncovered_by_file": {}}
     if eff_stack == "python" and diff_lines_map:
-        diff_cov = measure_python_diff_coverage(ws_root, diff_lines_map, rel_test_sources, rel_to_path, py_exe=effective_py, timeout_sec=mut_timeout, runner=patched_runner, env_base=suite_env)
+        diff_cov = measure_python_diff_coverage(
+            ws_root, diff_lines_map, rel_test_sources, rel_to_path,
+            py_exe=effective_py, timeout_sec=mut_timeout, runner=patched_runner,
+            env_base=suite_env, test_reference_index=test_ref_index,
+        )
         if not diff_cov.get("ok", True):
             uncov = ", ".join(f"{f}:{lns[:10]}" for f, lns in sorted((diff_cov.get("uncovered_by_file") or {}).items())) or str(diff_cov.get("error") or "")
             return _fail_verify(cmd_label, f"Diff-coverage insuficiente ({float(diff_cov.get('ratio', 0.0)) * 100:.1f}% < {float(diff_cov.get('min_ratio', 0.8)) * 100:.0f}%): {uncov}", static_passed=True, survived_details=survived_details, diff_coverage=diff_cov)
-    smoke_res = execute_isolated_smoke_probe(ws_root, runner=patched_runner, stack_id=eff_stack)
+    smoke_res = execute_isolated_smoke_probe(ws_root, runner=patched_runner, stack_id=eff_stack, timeout_sec=scale_cfg.smoke_timeout_sec)
     smoke_cmd = str(smoke_res.get("command", ""))
     if not smoke_res.get("ok", False):
         smoke_err = str(smoke_res.get("error") or smoke_res.get("stderr_excerpt") or f"exit {smoke_res.get('exit_code')}")

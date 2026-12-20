@@ -3,14 +3,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import sys
 import tempfile
 from collections.abc import Callable, Collection
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
-from suite.adapters.plugin_data_paths import append_diagnostic_log
+from suite.adapters.plugin_data_paths import append_diagnostic_log, resolve_plugin_data_dir
+from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.verify_command_adapter import (
     _normalize_executable,
@@ -155,9 +159,27 @@ def _guard_static_executable(root: Path, cmd: list[str], resolved_cmd: list[str]
     return err
 
 
+def _resolve_persistent_static_cache_dir(root: Path) -> Path | None:
+    """Resolve cache persistente em $PLUGIN_DATA/tool_caches/<hash>/{ruff,mypy} fora do repositório."""
+    repo_hash = hashlib.sha256(str(root.resolve()).lower().encode("utf-8")).hexdigest()[:16]
+    try:
+        cache_root = resolve_plugin_data_dir() / "tool_caches" / repo_hash
+        if cache_root.resolve(strict=False).is_relative_to(root):
+            return None
+        (cache_root / "ruff").mkdir(parents=True, exist_ok=True)
+        (cache_root / "mypy").mkdir(parents=True, exist_ok=True)
+        return cache_root
+    except OSError as exc:
+        try:
+            append_diagnostic_log("static_analysis", f"Cache persistente indisponível em '{root}'; usando temporário: {exc}")
+        except OSError as log_exc:
+            sys.stderr.write(f"[static_analysis] Falha ao gravar log diagnóstico ({root}): {log_exc}\n")
+        return None
+
+
 def run_repo_static_checks(
     ws_root: str | Path, stack_id: str, *, runner: Callable[..., Any] | None = None,
-    available_tools: Collection[str] | None = None, timeout_sec: float = 60.0,
+    available_tools: Collection[str] | None = None, timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     """Executa análise estática/build repo-wide sem criar caches dentro da árvore do repositório."""
     root = Path(ws_root).resolve()
@@ -177,9 +199,16 @@ def run_repo_static_checks(
         return {"ok": False, "checks": [], "error": str(exc)}
     if not commands: return {"ok": True, "checks": [], "error": ""}
 
+    eff_timeout = float(timeout_sec) if timeout_sec is not None else load_project_scale_config(root).static_timeout_sec
+    persistent_cache = _resolve_persistent_static_cache_dir(root)
+    cache_ctx = (
+        nullcontext(str(persistent_cache))
+        if persistent_cache is not None
+        else tempfile.TemporaryDirectory(prefix="suite_static_cache_", ignore_cleanup_errors=True)
+    )
     exec_fn, checks = (runner or run_silent), []
-    # Direciona caches efêmeros (ruff/mypy) para diretório temporário garantindo árvore limpa.
-    with tempfile.TemporaryDirectory(prefix="suite_static_cache_", ignore_cleanup_errors=True) as cache_dir:
+    # Direciona caches (ruff/mypy) para $PLUGIN_DATA/tool_caches/ (ou temporário em falha) mantendo árvore Git limpa.
+    with cache_ctx as cache_dir:
         run_env = _build_static_run_env(root, cache_dir)
         for cmd in commands:
             resolved_cmd, cmd_label, nvgt_zip = _resolve_static_argv(root, cmd), " ".join(cmd), _nvgt_ephemeral_zip(root, cmd)
@@ -188,7 +217,7 @@ def run_repo_static_checks(
                 checks.append({"command": cmd_label, "exit_code": 1, "stdout": "", "stderr": guard_err})
                 continue
             try:
-                proc = exec_fn(resolved_cmd, cwd=root, env=run_env, timeout=timeout_sec)
+                proc = exec_fn(resolved_cmd, cwd=root, env=run_env, timeout=eff_timeout)
             except OSError as exc:
                 append_diagnostic_log("static_analysis", f"Falha ao executar '{cmd_label}' em '{root}': {exc}")
                 checks.append({"command": cmd_label, "exit_code": 1, "stdout": "", "stderr": str(exc)[:1000]})

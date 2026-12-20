@@ -5,11 +5,12 @@ import re
 import time
 from typing import Any, Iterable
 
-from suite.adapters.git_checkpoint_adapter import delete_checkpoint_ref, list_checkpoint_refs, rewind_to_checkpoint_ref, save_checkpoint_ref
+from suite.adapters.git_checkpoint_adapter import AUTO_CHECKPOINT_TIMEOUT_SEC, delete_checkpoint_ref, list_checkpoint_refs, rewind_to_checkpoint_ref, save_checkpoint_ref
 from suite.adapters.git_worktree_adapter import ensure_session_worktree, is_path_in_session_worktree, list_managed_worktrees, remove_managed_worktree, resolve_git_repo_root
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, has_git_marker, is_artifact_path, is_existing_regular_file_within_root, resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL, DEFAULT_MAX_AUTO_CHECKPOINTS, build_checkpoint_ref, plan_auto_checkpoint_cap, plan_checkpoint_and_worktree_cleanup
@@ -18,6 +19,7 @@ from suite.policies.path_identity_policy import is_canonical_subpath
 _AUTO_CHECKPOINT_WRITE_TOOLS: frozenset[str] = frozenset({
     "write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content",
 })
+_MIN_PRUNE_BUDGET_SEC = 0.2
 
 
 def auto_provision_worktree_on_collision(
@@ -259,22 +261,29 @@ def _sanitize_sid_raw(raw: str) -> str:
 
 
 def _prune_excess_auto_checkpoints(
-    repo_root: str, jit_state: JitNotesStateAdapter, safe_sid: str, *, max_auto_refs: int, runner: Any,
+    repo_root: str, jit_state: JitNotesStateAdapter, safe_sid: str, *,
+    max_auto_refs: int, runner: Any, timeout_sec: float = AUTO_CHECKPOINT_TIMEOUT_SEC,
 ) -> int:
+    deadline = time.monotonic() + float(timeout_sec)
+    if (rem := deadline - time.monotonic()) <= _MIN_PRUNE_BUDGET_SEC:
+        return 0
     pruned_count = 0
     try:
-        refs = list_checkpoint_refs(repo_root, runner=runner)
+        refs = list_checkpoint_refs(repo_root, runner=runner, timeout_sec=rem)
         active_ids = {cid for s in jit_state.list_active_root_session_ids() if (cid := _sanitize_sid_raw(s))} | {safe_sid}
         to_prune = plan_auto_checkpoint_cap(refs, max_auto_refs=max_auto_refs, active_session_ids=active_ids)
     except Exception as exc:
         append_diagnostic_log("auto_checkpoint", f"Falha ao planejar retenção em {repo_root}: {exc}")
         return 0
     for item in to_prune:
+        if (rem := deadline - time.monotonic()) <= _MIN_PRUNE_BUDGET_SEC:
+            append_diagnostic_log("auto_checkpoint", f"Orçamento de poda esgotado em {repo_root}; interrompendo fail-open.")
+            break
         target_ref = str(item.get("ref") or "")
         if not target_ref:
             continue
         try:
-            del_res = delete_checkpoint_ref(repo_root, target_ref, runner=runner)
+            del_res = delete_checkpoint_ref(repo_root, target_ref, runner=runner, timeout_sec=rem)
             if del_res.get("ok"):
                 pruned_count += 1
             else:
@@ -301,6 +310,9 @@ def ensure_session_auto_checkpoint(
             return {"ok": True, "skipped": True, "reason": "not_git_repo"}
         if not is_canonical_subpath(resolved_target, repo_root):
             return {"ok": True, "skipped": True, "reason": "not_eligible"}
+        scale_cfg = load_project_scale_config(repo_root)
+        if not scale_cfg.auto_checkpoint:
+            return {"ok": True, "skipped": True, "status": "disabled_by_config", "ref": ""}
         conv_id = str(payload.get("conversationId") or payload.get("conversation_id") or "").strip()
         jit_state = JitNotesStateAdapter(store or PresenceStoreAdapter())
         root_id = jit_state.resolve_root_session_id(conv_id)
@@ -312,11 +324,17 @@ def ensure_session_auto_checkpoint(
         if not jit_state.claim_auto_checkpoint(root_id, repo_key):
             return {"ok": True, "skipped": True, "reason": "already_taken"}
         safe_sid = _sanitize_sid_raw(root_id) or "default"
-        res = save_checkpoint_ref(repo_root, safe_sid, AUTO_SESSION_LABEL, runner=runner)
+        deadline = time.monotonic() + AUTO_CHECKPOINT_TIMEOUT_SEC
+        res = save_checkpoint_ref(
+            repo_root, safe_sid, AUTO_SESSION_LABEL, runner=runner,
+            timeout_sec=AUTO_CHECKPOINT_TIMEOUT_SEC, exclude_large_untracked=True,
+            max_untracked_bytes=int(scale_cfg.auto_checkpoint_max_file_mb * 1024 * 1024),
+        )
         if res.get("ok"):
             ref_name = str(res.get("ref") or "")
             jit_state.finalize_auto_checkpoint(root_id, repo_key, ref_name=ref_name, status="saved")
-            pruned = _prune_excess_auto_checkpoints(repo_root, jit_state, safe_sid, max_auto_refs=max_auto_refs, runner=runner)
+            rem = deadline - time.monotonic()
+            pruned = _prune_excess_auto_checkpoints(repo_root, jit_state, safe_sid, max_auto_refs=max_auto_refs, runner=runner, timeout_sec=rem) if rem > _MIN_PRUNE_BUDGET_SEC else 0
             return {"ok": True, "created": True, "ref": ref_name, "pruned": pruned}
         status = "skipped" if res.get("skipped") else "failed"
         err_msg = str(res.get("error") or "")

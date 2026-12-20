@@ -9,10 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
-from suite.adapters.silent_subprocess_adapter import run_silent
+from suite.adapters.silent_subprocess_adapter import SubprocessTimeoutError, run_silent
 from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_project_venv_python, sanitize_env_path
 from suite.policies.code_hygiene_policy import is_production_code_file, is_test_code_file
-from suite.policies.mutation_scope_policy import find_referencing_test_files, should_disable_pytest_autoload
+from suite.policies.mutation_scope_policy import (
+    TestReferenceIndex,
+    build_test_reference_index,
+    collect_sources_covered_by_targets,
+    find_referencing_test_files_indexed,
+    select_pytest_argv_targets,
+    should_disable_pytest_autoload,
+)
 from suite.policies.test_rigor_policy import evaluate_diff_coverage, extract_executable_lines
 
 _DEFAULT_RUN_SILENT = run_silent
@@ -89,11 +96,18 @@ def _python_prefix_dirs(py_exe: str, root_res: Path) -> tuple[str, ...]:
     return (str(py_dir), *(str(py_dir / sub) for sub in ("Scripts", "bin") if (py_dir / sub).is_dir()))
 
 
-def _unavailable_result(min_ratio: float, total_lines: int) -> dict[str, Any]:
-    return {
+def _unavailable_result(min_ratio: float, total_lines: int, reason: str = "") -> dict[str, Any]:
+    res: dict[str, Any] = {
         "ok": True, "available": False, "ratio": 1.0, "min_ratio": float(min_ratio),
         "covered_lines": 0, "total_lines": total_lines, "uncovered_by_file": {},
     }
+    if reason:
+        res["reason"] = reason
+    return res
+
+
+def _format_pytest_targets(compact_targets: list[str], root_res: Path, rel_to_path: Mapping[str, Path]) -> list[str]:
+    return [tgt if ((root_res / tgt).exists() or tgt not in rel_to_path) else str(rel_to_path[tgt]) for tgt in compact_targets]
 
 
 def _resolve_contained_py_target(root_res: Path, raw_rel: str) -> tuple[str, Path] | None:
@@ -165,6 +179,7 @@ def measure_python_diff_coverage(
     timeout_sec: float = 45.0,
     runner: Callable[..., Any] | None = None,
     env_base: Mapping[str, str] | None = None,
+    test_reference_index: TestReferenceIndex | None = None,
 ) -> dict[str, Any]:
     """Mede cobertura de linhas executáveis alteradas no diff rodando apenas os testes AST-referenciadores."""
     root_res = Path(ws_root).resolve()
@@ -183,29 +198,33 @@ def measure_python_diff_coverage(
         target_files[os.path.realpath(str(abs_path)).replace("\\", "/").casefold()] = rel_posix
     if not filtered_diff_exec: return evaluate_diff_coverage({}, {}, min_ratio=min_ratio)
 
-    conftest_srcs = [
-        txt for rel, txt in (rel_test_sources or {}).items()
-        if Path(norm_r := str(rel).replace("\\", "/")).name.lower() == "conftest.py" and "src" not in norm_r.lower().split("/")[:-1]
-    ]
     py_test_sources = {
         rel: txt for rel, txt in (rel_test_sources or {}).items()
         if str(rel).lower().endswith(".py") and is_test_code_file(str(rel)) and ((st := Path(str(rel).replace("\\", "/")).stem.lower()).startswith("test_") or st.endswith("_test"))
     }
+    ordered_exec_keys = sorted(py_test_sources) if py_test_sources else (sorted(test_reference_index) if test_reference_index else [])
+    test_ref_index = (
+        test_reference_index
+        if test_reference_index is not None and all(k in test_reference_index for k in ordered_exec_keys)
+        else build_test_reference_index(py_test_sources)
+    )
     selected_keys = sorted({
         test_rel for rel_posix in sorted(filtered_diff_exec)
-        for test_rel in find_referencing_test_files(rel_posix, py_test_sources) if test_rel in rel_to_path
+        for test_rel in find_referencing_test_files_indexed(rel_posix, test_ref_index, ordered_exec_keys) if test_rel in rel_to_path
     })
-    selected_paths = list(dict.fromkeys(rel_to_path[k] for k in selected_keys))
-    if not selected_paths: return evaluate_diff_coverage(filtered_diff_exec, {}, min_ratio=min_ratio)
+    if not selected_keys: return evaluate_diff_coverage(filtered_diff_exec, {}, min_ratio=min_ratio)
 
     total_lines = sum(len(v) for v in filtered_diff_exec.values())
     if (runner is None or runner is _DEFAULT_RUN_SILENT) and (guard_err := guard_executable_not_in_workspace(py_exe, root_res, allow_node_bin=False, allow_project_venv=True)):
         append_diagnostic_log("diff_coverage", f"Executável bloqueado: {guard_err} root='{root_res}'")
         return {"ok": False, "available": False, "ratio": 0.0, "min_ratio": float(min_ratio), "covered_lines": 0, "total_lines": total_lines, "uncovered_by_file": {}, "error": guard_err}
 
-    selected_sources = [py_test_sources.get(k, "") for k in selected_keys]
+    compact_targets = select_pytest_argv_targets(selected_keys, ordered_exec_keys)
+    autoload_map = rel_test_sources if rel_test_sources else ({k: v[2] for k, v in test_ref_index.items()} if test_ref_index else {})
+    covered_sources = collect_sources_covered_by_targets(compact_targets, autoload_map)
+    pytest_targets = _format_pytest_targets(compact_targets, root_res, rel_to_path)
     effective_runner = runner or run_silent
-    argv = [py_exe, "-B", "-m", "pytest", *(str(p) for p in selected_paths), "-q", "-p", "no:cacheprovider", "--tb=no"]
+    argv = [py_exe, "-B", "-m", "pytest", *pytest_targets, "-q", "-p", "no:cacheprovider", "--tb=no"]
     try:
         with tempfile.TemporaryDirectory(prefix="suite_cov_", ignore_cleanup_errors=True) as tmp_dir:
             tmp_root = Path(tmp_dir)
@@ -216,7 +235,7 @@ def measure_python_diff_coverage(
             env["PATH"] = sanitize_env_path(root_res, prepend_dirs=_python_prefix_dirs(py_exe, root_res))
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(tmp_root / "hyp")
-            if should_disable_pytest_autoload([*selected_sources, *conftest_srcs]): env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
+            if should_disable_pytest_autoload(covered_sources): env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
             else: env.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
             orig_py_path = env.get("PYTHONPATH", "")
             py_entries = [str(tmp_root), *([orig_py_path] if orig_py_path else [])]
@@ -225,17 +244,24 @@ def measure_python_diff_coverage(
             proc = effective_runner(argv, cwd=root_res, env=env, timeout=float(timeout_sec))
             raw_rc = getattr(proc, "returncode", 0)
             rc = 0 if raw_rc is None else int(raw_rc)
+            err_tail = str(getattr(proc, "stderr", "") or "").strip()[:240]
             if rc != 0:
-                append_diagnostic_log("diff_coverage", f"Runner de diff-coverage retornou exit {rc}; degradando graciosamente.")
-                return _unavailable_result(min_ratio, total_lines)
+                reason = (
+                    f"Runner de diff-coverage excedeu timeout ({timeout_sec}s): {err_tail}"
+                    if rc == 124
+                    else (f"Runner de diff-coverage falhou (exit {rc}): {err_tail}" if err_tail else f"Runner de diff-coverage falhou (exit {rc}).")
+                )
+                append_diagnostic_log("diff_coverage", f"{reason}; degradando graciosamente.")
+                return _unavailable_result(min_ratio, total_lines, reason=reason)
             if (executed_map := _merge_executed_lines(out_dir, tmp_root / "diff_cov.json")) is not None:
                 return evaluate_diff_coverage(filtered_diff_exec, executed_map, min_ratio=min_ratio)
-            err_tail = str(getattr(proc, "stderr", "") or "").strip()[:240]
-            append_diagnostic_log("diff_coverage", f"Relatório de cobertura ausente ou inválido (exit={rc}): {err_tail}")
-            return _unavailable_result(min_ratio, total_lines)
-    except OSError as exc:
-        append_diagnostic_log("diff_coverage", f"Falha OSError em diff-coverage ({root_res}): {exc}")
-        return _unavailable_result(min_ratio, total_lines)
+            reason = f"Relatório de cobertura ausente ou inválido (exit={rc}): {err_tail}" if err_tail else f"Relatório de cobertura ausente ou inválido (exit={rc})."
+            append_diagnostic_log("diff_coverage", reason)
+            return _unavailable_result(min_ratio, total_lines, reason=reason)
+    except (OSError, SubprocessTimeoutError) as exc:
+        reason = f"Falha {type(exc).__name__} em diff-coverage ({root_res}): {exc}"
+        append_diagnostic_log("diff_coverage", reason)
+        return _unavailable_result(min_ratio, total_lines, reason=reason)
 
 
 __all__ = ["build_diff_cov_sitecustomize", "measure_python_diff_coverage"]

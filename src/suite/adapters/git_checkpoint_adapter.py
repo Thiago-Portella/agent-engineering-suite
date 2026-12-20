@@ -3,18 +3,26 @@
 
 import os
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
-from suite.adapters.repo_root_adapter import find_git_toplevel_fast, has_git_marker, read_git_ref_fast
+from suite.adapters.repo_root_adapter import has_git_marker, read_git_ref_fast
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.checkpoint_policy import CHECKPOINT_REF_PREFIX, build_checkpoint_ref, parse_checkpoint_ref, sanitize_checkpoint_segment
 
 GitRunner = Callable[..., Any]
 _DEFAULT_TIMEOUT = 20.0
+AUTO_CHECKPOINT_TIMEOUT_SEC = 4.0
+_MIN_BUDGET_SEC = 0.05
+_STAGE_CHUNK_SIZE = 80
+_HEAVY_BINARY_UNTRACKED_SUFFIXES = frozenset({
+    ".sqlite", ".sqlite3", ".db", ".pbf", ".parquet", ".tif", ".tiff",
+    ".wav", ".ogg", ".flac", ".mp3", ".zip", ".zst", ".7z", ".exe", ".dll", ".bin",
+})
 _GIT_ID_DEFAULTS = (("GIT_AUTHOR_NAME", "Suite Checkpoint"), ("GIT_AUTHOR_EMAIL", "checkpoint@suite.local"), ("GIT_COMMITTER_NAME", "Suite Checkpoint"), ("GIT_COMMITTER_EMAIL", "checkpoint@suite.local"))
 
 
@@ -32,8 +40,11 @@ def _is_link_or_junction(path: Path) -> bool:
     return path.is_symlink() or bool(is_junc is not None and is_junc(path))
 
 
-def _run_git(argv: list[str], cwd: str | Path, *, env_extra: dict[str, str] | None = None, runner: GitRunner = run_silent) -> Any:
-    return runner(["git", *argv], cwd=str(cwd), env=_git_env(env_extra), timeout=_DEFAULT_TIMEOUT)
+def _run_git(
+    argv: list[str], cwd: str | Path, *, env_extra: dict[str, str] | None = None,
+    runner: GitRunner = run_silent, timeout_sec: float = _DEFAULT_TIMEOUT,
+) -> Any:
+    return runner(["git", *argv], cwd=str(cwd), env=_git_env(env_extra), timeout=float(timeout_sec))
 
 
 def _fail(log_msg: str, err_msg: str, **extra: Any) -> dict[str, Any]:
@@ -41,13 +52,38 @@ def _fail(log_msg: str, err_msg: str, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "error": err_msg, **extra}
 
 
-def _resolve_git_toplevel(workspace: str, *, runner: GitRunner) -> tuple[str | None, str]:
+def _run_git_step(
+    argv: list[str], cwd: str | Path, deadline: float, *,
+    env_extra: dict[str, str] | None = None, runner: GitRunner = run_silent,
+    err_default: str = "", require_stdout: bool = False, skipped_on_fail: bool = False,
+) -> tuple[Any | None, dict[str, Any] | None]:
+    rem = deadline - time.monotonic()
+    if rem <= _MIN_BUDGET_SEC:
+        return None, _fail(f"Orçamento esgotado antes de git {argv[0]} em {cwd}", "timeout_budget_exhausted")
+    proc = _run_git(argv, cwd, env_extra=env_extra, runner=runner, timeout_sec=rem)
+    if proc.returncode != 0 or (require_stdout and not proc.stdout.strip()):
+        msg = proc.stderr.strip() or err_default or f"Falha em git {argv[0]}."
+        extra = {"skipped": True} if skipped_on_fail else {}
+        return None, _fail(f"{argv[0]} falhou em {cwd}: {msg}", msg, **extra)
+    return proc, None
+
+
+def _resolve_git_toplevel(
+    workspace: str, *, runner: GitRunner, timeout_sec: float = _DEFAULT_TIMEOUT,
+) -> tuple[str | None, str]:
     if runner is run_silent:
         if not has_git_marker(workspace):
             return None, "Workspace fora de repositório Git."
-        if (fast_root := find_git_toplevel_fast(workspace)) is not None:
-            return fast_root, ""
-    proc = _run_git(["rev-parse", "--show-toplevel"], workspace, runner=runner)
+        if not os.environ.get("GIT_DIR"):
+            target = Path(os.path.abspath(os.path.expanduser(str(workspace or "."))))
+            start = target if target.is_dir() else target.parent
+            for cand in (start, *start.parents):
+                dot_git = cand / ".git"
+                if dot_git.is_file():
+                    break
+                if dot_git.is_dir() and (dot_git / "HEAD").is_file():
+                    return str(cand.resolve()), ""
+    proc = _run_git(["rev-parse", "--show-toplevel"], workspace, runner=runner, timeout_sec=timeout_sec)
     if proc.returncode != 0 or not proc.stdout.strip():
         err = proc.stderr.strip() or "Workspace fora de repositório Git."
         append_diagnostic_log("git_checkpoint", f"rev-parse --show-toplevel falhou em {workspace}: {err}")
@@ -71,76 +107,136 @@ def _cleanup_temp_index(idx_path: Path) -> None:
             append_diagnostic_log("git_checkpoint", f"Falha ao remover índice temporário {candidate}: {exc}")
 
 
-def save_checkpoint_ref(workspace: str, session_id: str, label: str, *, runner: GitRunner = run_silent) -> dict[str, Any]:
+def _filter_safe_untracked_files(repo_root: str, raw_stdout: str, *, max_untracked_bytes: int | None) -> list[str]:
+    if not raw_stdout:
+        return []
+    root_res = Path(repo_root).resolve()
+    safe: list[str] = []
+    for rel in raw_stdout.split("\0"):
+        if not rel:
+            continue
+        rel_path = Path(rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts or rel_path.parts[0] == ".git":
+            continue
+        if rel_path.suffix.lower() in _HEAVY_BINARY_UNTRACKED_SUFFIXES:
+            continue
+        cand = root_res / rel_path
+        if not Path(os.path.abspath(str(cand))).is_relative_to(root_res):
+            continue
+        if _has_unsafe_ancestor(root_res, rel_path.parts) or _is_link_or_junction(cand):
+            continue
+        try:
+            st = cand.lstat()
+        except OSError as exc:
+            append_diagnostic_log("git_checkpoint", f"Ignorando untracked sem stat legível {rel}: {exc}")
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            continue
+        if max_untracked_bytes is not None and st.st_size > max_untracked_bytes:
+            continue
+        safe.append(rel)
+    return safe
+
+
+def _stage_checkpoint_index(
+    repo_root: str, idx_path: Path, idx_extra: dict[str, str], *,
+    runner: GitRunner, deadline: float, exclude_large_untracked: bool, max_untracked_bytes: int | None,
+) -> dict[str, Any] | None:
+    src_idx, need_read_tree = Path(repo_root) / ".git" / "index", True
+    if runner is run_silent and src_idx.is_file():
+        try:
+            shutil.copyfile(src_idx, idx_path)
+            need_read_tree = False
+        except OSError as exc:
+            append_diagnostic_log("git_checkpoint", f"Falha ao copiar índice {src_idx}; fallback read-tree HEAD: {exc}")
+            _cleanup_temp_index(idx_path)
+    if need_read_tree:
+        if (err := _run_git_step(["read-tree", "HEAD"], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git read-tree HEAD.")[1]) is not None:
+            return err
+    if not exclude_large_untracked:
+        return _run_git_step(["add", "-A"], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git add -A.")[1]
+    if (err := _run_git_step(["add", "-u"], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git add -u.")[1]) is not None:
+        return err
+    ls_proc, err = _run_git_step(["ls-files", "--others", "--exclude-standard", "-z"], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git ls-files --others.")
+    if err is not None or ls_proc is None:
+        return err or _fail(f"Orçamento esgotado em ls-files em {repo_root}", "timeout_budget_exhausted")
+    safe_untracked = _filter_safe_untracked_files(repo_root, ls_proc.stdout, max_untracked_bytes=max_untracked_bytes)
+    for idx in range(0, len(safe_untracked), _STAGE_CHUNK_SIZE):
+        if (err := _run_git_step(["add", "--", *safe_untracked[idx : idx + _STAGE_CHUNK_SIZE]], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git add -- <untracked>.")[1]) is not None:
+            return err
+    return None
+
+
+def save_checkpoint_ref(
+    workspace: str, session_id: str, label: str, *, runner: GitRunner = run_silent,
+    timeout_sec: float = _DEFAULT_TIMEOUT, exclude_large_untracked: bool = False, max_untracked_bytes: int | None = None,
+) -> dict[str, Any]:
     """Grava snapshot do workspace em refs/suite-checkpoints/<sessao>/<label> sem alterar HEAD/index/stash."""
     try:
         ref_name = build_checkpoint_ref(session_id, label)
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
-    repo_root, err = _resolve_git_toplevel(workspace, runner=runner)
+    deadline = time.monotonic() + float(timeout_sec)
+    if (rem := deadline - time.monotonic()) <= _MIN_BUDGET_SEC:
+        return _fail(f"Orçamento esgotado antes de rev-parse em {workspace}", "timeout_budget_exhausted")
+    repo_root, err = _resolve_git_toplevel(workspace, runner=runner, timeout_sec=rem)
     if repo_root is None:
         return {"ok": False, "skipped": True, "error": err}
     head_sha = read_git_ref_fast(repo_root, "HEAD") if runner is run_silent else None
     if head_sha is None:
-        head_proc = _run_git(["rev-parse", "--verify", "HEAD"], repo_root, runner=runner)
-        if head_proc.returncode != 0 or not head_proc.stdout.strip():
-            msg = head_proc.stderr.strip() or "Repositório sem HEAD válido."
-            return _fail(f"rev-parse HEAD falhou em {repo_root}: {msg}", msg, skipped=True)
+        head_proc, step_err = _run_git_step(["rev-parse", "--verify", "HEAD"], repo_root, deadline, runner=runner, err_default="Repositório sem HEAD válido.", require_stdout=True, skipped_on_fail=True)
+        if step_err is not None or head_proc is None:
+            return step_err or _fail(f"Orçamento esgotado em rev-parse HEAD em {repo_root}", "timeout_budget_exhausted")
         head_sha = head_proc.stdout.strip()
-
     idx_path = _create_temp_index_path()
     idx_extra = {"GIT_INDEX_FILE": str(idx_path)}
     try:
-        src_idx = Path(repo_root) / ".git" / "index"
-        steps: tuple[list[str], ...] = (["read-tree", "HEAD"], ["add", "-A"])
-        if runner is run_silent and src_idx.is_file():
-            try:
-                shutil.copyfile(src_idx, idx_path)
-                steps = (["add", "-A"],)
-            except OSError as exc:
-                append_diagnostic_log("git_checkpoint", f"Falha ao copiar índice {src_idx}; fallback read-tree HEAD: {exc}")
-                _cleanup_temp_index(idx_path)
-        for step in steps:
-            proc = _run_git(step, repo_root, env_extra=idx_extra, runner=runner)
-            if proc.returncode != 0:
-                msg = proc.stderr.strip() or f"Falha em git {' '.join(step)}."
-                return _fail(f"{step[0]} falhou em {repo_root}: {msg}", msg)
-        tree_proc = _run_git(["write-tree"], repo_root, env_extra=idx_extra, runner=runner)
-        if tree_proc.returncode != 0 or not tree_proc.stdout.strip():
-            msg = tree_proc.stderr.strip() or "Falha em git write-tree."
-            return _fail(f"write-tree falhou em {repo_root}: {msg}", msg)
+        stage_err = _stage_checkpoint_index(repo_root, idx_path, idx_extra, runner=runner, deadline=deadline, exclude_large_untracked=exclude_large_untracked, max_untracked_bytes=max_untracked_bytes)
+        if stage_err is not None:
+            return stage_err
+        tree_proc, step_err = _run_git_step(["write-tree"], repo_root, deadline, env_extra=idx_extra, runner=runner, err_default="Falha em git write-tree.", require_stdout=True)
+        if step_err is not None or tree_proc is None:
+            return step_err or _fail(f"Orçamento esgotado em write-tree em {repo_root}", "timeout_budget_exhausted")
         tree_sha = tree_proc.stdout.strip()
     finally:
         _cleanup_temp_index(idx_path)
-
-    parsed = parse_checkpoint_ref(ref_name)
-    if parsed is None:
+    if (parsed := parse_checkpoint_ref(ref_name)) is None:
         return {"ok": False, "error": f"Ref inválida gerada: {ref_name}"}
-    commit_proc = _run_git(["commit-tree", tree_sha, "-p", head_sha, "-m", f"suite-checkpoint: {parsed['session_id']}/{parsed['label']}"], repo_root, runner=runner)
-    if commit_proc.returncode != 0 or not commit_proc.stdout.strip():
-        msg = commit_proc.stderr.strip() or "Falha em git commit-tree."
-        return _fail(f"commit-tree falhou em {repo_root}: {msg}", msg)
+    commit_proc, step_err = _run_git_step(["commit-tree", tree_sha, "-p", head_sha, "-m", f"suite-checkpoint: {parsed['session_id']}/{parsed['label']}"], repo_root, deadline, runner=runner, err_default="Falha em git commit-tree.", require_stdout=True)
+    if step_err is not None or commit_proc is None:
+        return step_err or _fail(f"Orçamento esgotado em commit-tree em {repo_root}", "timeout_budget_exhausted")
     commit_sha = commit_proc.stdout.strip()
-    upd_proc = _run_git(["update-ref", ref_name, commit_sha], repo_root, runner=runner)
-    if upd_proc.returncode != 0:
-        msg = upd_proc.stderr.strip() or "Falha em git update-ref."
-        return _fail(f"update-ref {ref_name} falhou em {repo_root}: {msg}", msg)
+    if (step_err := _run_git_step(["update-ref", ref_name, commit_sha], repo_root, deadline, runner=runner, err_default="Falha em git update-ref.")[1]) is not None:
+        return step_err
     return {"ok": True, "ref": ref_name, "session_id": parsed["session_id"], "label": parsed["label"], "commit": commit_sha, "tree": tree_sha, "head": head_sha}
 
 
-def list_checkpoint_refs(workspace: str, session_id: str | None = None, *, runner: GitRunner = run_silent) -> list[dict[str, Any]]:
+def list_checkpoint_refs(
+    workspace: str, session_id: str | None = None, *, runner: GitRunner = run_silent, timeout_sec: float = _DEFAULT_TIMEOUT,
+) -> list[dict[str, Any]]:
     """Lista referências sob refs/suite-checkpoints/ ordenadas por data do commit."""
     safe_sess: str | None = None
     ref_scope = CHECKPOINT_REF_PREFIX.rstrip("/")
     if session_id is not None and str(session_id).strip():
         safe_sess = sanitize_checkpoint_segment(session_id)
         ref_scope = f"{CHECKPOINT_REF_PREFIX}{safe_sess}"
-    repo_root, _ = _resolve_git_toplevel(workspace, runner=runner)
+    deadline = time.monotonic() + float(timeout_sec)
+    rem = deadline - time.monotonic()
+    if rem <= _MIN_BUDGET_SEC:
+        append_diagnostic_log("git_checkpoint", f"Orçamento esgotado antes de for-each-ref em {workspace}")
+        return []
+    repo_root, _ = _resolve_git_toplevel(workspace, runner=runner, timeout_sec=rem)
     if repo_root is None:
         return []
-    proc = _run_git(["for-each-ref", "--sort=committerdate", "--format=%(refname)\t%(committerdate:unix)\t%(objectname)", ref_scope], repo_root, runner=runner)
-    if proc.returncode != 0:
-        append_diagnostic_log("git_checkpoint", f"for-each-ref falhou em {repo_root}: {proc.stderr.strip()}")
+    if runner is run_silent and not os.environ.get("GIT_DIR"):
+        git_dir = Path(repo_root) / ".git"
+        if git_dir.is_dir() and not (git_dir / "refs" / "suite-checkpoints").exists() and not (git_dir / "packed-refs").is_file():
+            return []
+    proc, step_err = _run_git_step(
+        ["for-each-ref", "--sort=committerdate", "--format=%(refname)\t%(committerdate:unix)\t%(objectname)", ref_scope],
+        repo_root, deadline, runner=runner,
+    )
+    if step_err is not None or proc is None:
         return []
     results: list[dict[str, Any]] = []
     for raw_line in proc.stdout.splitlines():
@@ -232,15 +328,18 @@ def rewind_to_checkpoint_ref(
     return {"ok": True, "dry_run": False, "ref": ref_name, "session_id": target_session, "label": parsed["label"], "safety_ref": str(safety["ref"]), "diff_stat": ""}
 
 
-def delete_checkpoint_ref(workspace: str, ref_name: str, *, runner: GitRunner = run_silent) -> dict[str, Any]:
+def delete_checkpoint_ref(
+    workspace: str, ref_name: str, *, runner: GitRunner = run_silent, timeout_sec: float = _DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
     """Remove estritamente uma ref sob refs/suite-checkpoints/, rejeitando qualquer outro caminho."""
     if (parsed := parse_checkpoint_ref(ref_name)) is None:
         return {"ok": False, "error": f"Ref rejeitada por segurança (fora de {CHECKPOINT_REF_PREFIX}): {ref_name}"}
-    repo_root, err = _resolve_git_toplevel(workspace, runner=runner)
+    deadline = time.monotonic() + float(timeout_sec)
+    if (rem := deadline - time.monotonic()) <= _MIN_BUDGET_SEC:
+        return _fail(f"Orçamento esgotado antes de delete {ref_name} em {workspace}", "timeout_budget_exhausted", ref=ref_name)
+    repo_root, err = _resolve_git_toplevel(workspace, runner=runner, timeout_sec=rem)
     if repo_root is None:
         return {"ok": False, "skipped": True, "error": err}
-    proc = _run_git(["update-ref", "-d", ref_name], repo_root, runner=runner)
-    if proc.returncode != 0:
-        msg = proc.stderr.strip() or f"Falha ao remover ref {ref_name}."
-        return _fail(f"update-ref -d {ref_name} falhou em {repo_root}: {msg}", msg, ref=ref_name)
+    if (step_err := _run_git_step(["update-ref", "-d", ref_name], repo_root, deadline, runner=runner, err_default=f"Falha ao remover ref {ref_name}.")[1]) is not None:
+        return {**step_err, "ref": ref_name}
     return {"ok": True, "deleted": True, "ref": ref_name, "session_id": parsed["session_id"], "label": parsed["label"]}

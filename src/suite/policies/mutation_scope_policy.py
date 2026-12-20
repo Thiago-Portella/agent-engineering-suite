@@ -4,7 +4,9 @@
 import ast
 import hashlib
 import re
-from typing import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+
+TestReferenceIndex = dict[str, tuple[frozenset[str], frozenset[str], str]]
 
 _PLUGIN_MARKERS = (
     "@given",
@@ -151,24 +153,146 @@ def find_untested_modules_ast(
     return untested
 
 
-def find_referencing_test_files(target_rel_path: str, test_sources: Mapping[str, str]) -> list[str]:
-    """Seleciona testes que importam o módulo alvo via AST, com fallback determinístico."""
+def build_test_reference_index(test_sources: Mapping[str, str]) -> TestReferenceIndex:
+    """Pré-indexa imports AST e texto dos testes em O(T) para consultas repetidas sem re-parse."""
     if not test_sources:
+        return {}
+    return {
+        str(path): (*_extract_ast_import_refs(text), text)
+        for path, src in test_sources.items()
+        for text in (src or "",)
+    }
+
+
+def find_referencing_test_files_indexed(
+    target_rel_path: str,
+    test_index: Mapping[str, tuple[frozenset[str], frozenset[str], str]],
+    ordered_keys: Sequence[str] | None = None,
+) -> list[str]:
+    """Seleciona testes referenciadores usando índice AST pré-computado sem re-parsear arquivos."""
+    if not test_index:
+        return []
+    keys = (
+        [k for k in ordered_keys if k in test_index]
+        if ordered_keys is not None
+        else sorted(test_index.keys())
+    )
+    if not keys:
         return []
     candidates, stem = _normalize_target_candidates(target_rel_path)
-    ordered_keys = sorted(test_sources.keys())
     if not stem:
-        return ordered_keys
+        return keys
 
     ast_matches = [
-        path for path in ordered_keys if _ast_references_target(test_sources[path] or "", candidates, stem)
+        path
+        for path in keys
+        if _refs_match_target((test_index[path][0], test_index[path][1]), candidates, stem)
     ]
     if ast_matches:
         return ast_matches
 
     word_re = re.compile(rf"\b{re.escape(stem)}\b")
-    word_matches = [path for path in ordered_keys if word_re.search(test_sources[path] or "")]
-    return word_matches if word_matches else ordered_keys
+    word_matches = [path for path in keys if word_re.search(test_index[path][2])]
+    return word_matches if word_matches else keys
+
+
+def find_referencing_test_files(target_rel_path: str, test_sources: Mapping[str, str]) -> list[str]:
+    """Seleciona testes que importam o módulo alvo via AST, com fallback determinístico."""
+    if not test_sources:
+        return []
+    index = build_test_reference_index(test_sources)
+    return find_referencing_test_files_indexed(target_rel_path, index, sorted(index.keys()))
+
+
+def _normalize_rel_posix(path_str: str) -> str:
+    """Normaliza caminho relativo para POSIX sem prefixo './' nem '/' à direita."""
+    norm = str(path_str or "").replace("\\", "/").strip()
+    if not norm:
+        return ""
+    had_dot = norm in {".", "./"} or norm.startswith("./")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    if not norm:
+        return "." if had_dot else ""
+    return norm
+
+
+def _extract_dir_target(rel_path: str, *, top_level: bool) -> str:
+    """Extrai diretório raiz de topo ou diretório pai de um caminho relativo de teste."""
+    norm = _normalize_rel_posix(rel_path).strip("/")
+    if "/" not in norm:
+        return norm
+    return norm.split("/", 1)[0] if top_level else norm.rsplit("/", 1)[0]
+
+
+def filter_test_sources_covered_by_targets(
+    compact_targets: Sequence[str],
+    all_test_sources: Mapping[str, str],
+) -> dict[str, str]:
+    """Retorna submapa determinístico de testes e conftest.py cobertos pelos alvos (incluindo diretórios)."""
+    if not all_test_sources:
+        return {}
+    norm_targets = {
+        tgt
+        for raw_t in compact_targets
+        if (tgt := _normalize_rel_posix(str(raw_t).split("::", 1)[0]))
+    }
+    include_all = "." in norm_targets
+    dir_prefixes = tuple(f"{tgt}/" for tgt in sorted(norm_targets) if tgt != ".")
+    covered: dict[str, str] = {}
+    for raw_rel in sorted(all_test_sources, key=lambda k: (_normalize_rel_posix(str(k)), str(k))):
+        rel_posix = _normalize_rel_posix(str(raw_rel))
+        if not rel_posix:
+            continue
+        rel_low = rel_posix.lower()
+        is_conftest = rel_low == "conftest.py" or (
+            rel_low.endswith("/conftest.py") and "src" not in rel_low.split("/")[:-1]
+        )
+        if (
+            is_conftest
+            or include_all
+            or rel_posix in norm_targets
+            or any(rel_posix.startswith(pref) for pref in dir_prefixes)
+        ):
+            covered[str(raw_rel)] = all_test_sources[raw_rel] or ""
+    return covered
+
+
+def collect_sources_covered_by_targets(
+    compact_targets: Sequence[str],
+    all_test_sources: Mapping[str, str],
+) -> list[str]:
+    """Retorna os fontes de todos os testes e conftest.py cobertos pelos alvos compactados."""
+    return list(filter_test_sources_covered_by_targets(compact_targets, all_test_sources).values())
+
+
+def select_pytest_argv_targets(
+    selected_rel_paths: Sequence[str],
+    all_test_rel_paths: Sequence[str],
+    *,
+    max_explicit_files: int = 40,
+    max_argv_chars: int = 6000,
+) -> list[str]:
+    """Compacta alvos pytest para diretórios quando argv excederia o limite seguro (anti-WinError 206)."""
+    selected = [str(p) for p in selected_rel_paths if str(p).strip()]
+    if not selected:
+        return []
+    limit_files = max(1, int(max_explicit_files))
+    limit_chars = max(1, int(max_argv_chars))
+    total_chars = sum(len(p) for p in selected)
+    if len(selected) <= limit_files and total_chars <= limit_chars:
+        return selected
+    covers_all = len(all_test_rel_paths) > 0 and len(selected) >= len(all_test_rel_paths)
+    if not covers_all:
+        parent_targets = list(
+            dict.fromkeys(tgt for p in selected if (tgt := _extract_dir_target(p, top_level=False)))
+        )
+        if len(parent_targets) <= limit_files and sum(len(p) for p in parent_targets) <= limit_chars:
+            return parent_targets
+    return list(
+        dict.fromkeys(tgt for p in selected if (tgt := _extract_dir_target(p, top_level=True)))
+    )
 
 
 def should_disable_pytest_autoload(

@@ -149,7 +149,7 @@ def record_gate_telemetry_hit(
             (stage, rule, norm_outcome),
         )
         conn.execute("COMMIT;")
-        ProjectDbCoreAdapter.export_deterministic_sql(workspace, conn=conn)
+        # why: telemetria de hook grava apenas em SQLite WAL para evitar re-dump síncrono de .agents/project.sql em todo bloqueio
         return True
     except SchemaDowngradeError as exc:
         if conn is not None and conn.in_transaction:

@@ -14,6 +14,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+SubprocessTimeoutError = subprocess.TimeoutExpired
+
 
 def is_windowsapps_stub_path(raw_path: str | Path) -> bool:
     """Retorna True se o caminho aponta para os atalhos vazios WindowsApps da Microsoft Store."""

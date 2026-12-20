@@ -2,7 +2,7 @@
 """Adaptador de mutação AST isolada em diretório temporário, execução paralela e cache SHA-256."""
 
 import fnmatch, hashlib, inspect, json, os, shlex, sqlite3, tempfile, threading, time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from pathlib import Path
@@ -14,7 +14,16 @@ from suite.adapters.silent_subprocess_adapter import resolve_real_python_executa
 from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_project_venv_python, resolve_project_venv_python, sanitize_env_path
 from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.mutation_policy import generate_single_ast_mutants
-from suite.policies.mutation_scope_policy import compute_mutation_cache_key, find_referencing_test_files, should_disable_pytest_autoload
+from suite.policies.mutation_scope_policy import (
+    TestReferenceIndex,
+    collect_sources_covered_by_targets,
+    compute_mutation_cache_key,
+    filter_test_sources_covered_by_targets,
+    find_referencing_test_files,
+    find_referencing_test_files_indexed,
+    select_pytest_argv_targets,
+    should_disable_pytest_autoload,
+)
 from suite.policies.verify_command_policy import _SHELL_METACHAR_SUBSTRINGS, validate_verify_cmd_tokens
 
 ALLOWED_TEST_RUNNERS = frozenset({"pytest", "pytest.exe", "unittest", "vitest", "vitest.cmd", "jest", "jest.cmd", "python", "python3", "python.exe", "py", "py.exe", "uv", "uv.exe", "poetry", "poetry.exe", "npm", "npm.cmd", "cargo", "cargo.exe", "go", "go.exe", "dotnet", "dotnet.exe"})
@@ -24,7 +33,7 @@ _SAFE_PY_FLAGS = frozenset({"-B", "-E", "-O", "-OO", "-u", "-s", "-q", "-v", "-b
 _SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".hypothesis", ".tmp", "node_modules"})
 _PYTEST_VAL_FLAGS = frozenset({"-k", "-m", "-p", "-o", "-c", "-n", "-W", "--maxfail", "--tb", "--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--ignore", "--deselect"})
 _CACHE_SCHEMA_SQL = "CREATE TABLE IF NOT EXISTS mutation_cache (cache_key TEXT PRIMARY KEY, target_path TEXT NOT NULL, result_json TEXT NOT NULL, updated_at REAL NOT NULL);"
-_MAX_CACHE_ENTRIES, _DEFAULT_RUN_SILENT = 256, run_silent
+_MAX_CACHE_ENTRIES, _DEFAULT_RUN_SILENT = 2048, run_silent
 def _base_exe(token: str) -> str:
     n = Path(token).name.lower()
     return next((n[: -len(e)] for e in (".exe", ".cmd", ".bat") if n.endswith(e) and len(n) > len(e)), n)
@@ -87,14 +96,18 @@ def _ensure_pytest_failfast(argv: list[str]) -> list[str]:
     return out if any(t.startswith("--assert") for t in out) else [*out, "--assert=plain"]  # impede AssertionRewritingHook de furar _SuiteMutFinder em test_*.py
 def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
-def _has_explicit_pytest_target(argv: list[str], root_res: Path) -> bool:
+def _extract_explicit_pytest_targets(argv: list[str], root_res: Path) -> list[str]:
     start, skip_next = next((i + 1 for i, tok in enumerate(argv[1:], 1) if tok.lower() == "pytest"), 1), False
+    targets: list[str] = []
     for tok in argv[start:]:
         if skip_next: skip_next = False; continue
         if tok.startswith("-"): skip_next = tok in _PYTEST_VAL_FLAGS and "=" not in tok; continue
         bare = tok.split("::", 1)[0]
-        if bare.lower().endswith(".py") or (root_res / bare).exists() or Path(bare).exists(): return True
-    return False
+        if bare.lower().endswith(".py") or (root_res / bare).exists() or Path(bare).exists():
+            targets.append(bare)
+    return targets
+def _has_explicit_pytest_target(argv: list[str], root_res: Path) -> bool:
+    return bool(_extract_explicit_pytest_targets(argv, root_res))
 
 def derive_target_module_names(target_path: Path, run_cwd: Path) -> list[str]:
     """Deriva todos os nomes de módulo possíveis (com e sem prefixo src/) para interceptação isolada."""
@@ -105,35 +118,78 @@ def derive_target_module_names(target_path: Path, run_cwd: Path) -> list[str]:
     if rel_parts and rel_parts[-1] == "__init__": rel_parts = rel_parts[:-1]
     names = list(dict.fromkeys(".".join(rel_parts[i:]) for i in range(len(rel_parts)) if rel_parts[i:]))
     return names if (not target_path.stem or target_path.stem in names) else [*names, target_path.stem]
-def _scan_project_files(root_res: Path, pattern: str) -> dict[str, str]:
+def _scan_project_files(root_res: Path, patterns: str | tuple[str, ...]) -> dict[str, str]:
+    pats = (patterns,) if isinstance(patterns, str) else patterns
     found: dict[str, str] = {}
     for dirpath, dirnames, filenames in os.walk(root_res):
         dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS)
         base, rel_dir = Path(dirpath), Path(dirpath).relative_to(root_res).as_posix()
         for fname in sorted(filenames):
-            if fnmatch.fnmatch(fname, pattern) and (p := base / fname).resolve(strict=False).is_relative_to(root_res) and p.is_file():
+            if any(fnmatch.fnmatch(fname, pat) for pat in pats) and (p := base / fname).resolve(strict=False).is_relative_to(root_res) and p.is_file():
                 found[fname if rel_dir == "." else f"{rel_dir}/{fname}"] = p.read_text(encoding="utf-8", errors="ignore")
     return found
-def _collect_relevant_test_entries(target_path: Path, run_cwd: Path, argv: list[str]) -> tuple[list[tuple[str, str]], dict[str, str], list[str]]:
+def _normalize_precomputed_entries(entries: Mapping[str, str | bytes]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for raw_k, raw_v in entries.items():
+        key = str(raw_k).replace("\\", "/").strip()
+        while key.startswith("./"): key = key[2:]
+        if not key: continue
+        out[key] = raw_v.decode("utf-8", errors="ignore") if isinstance(raw_v, (bytes, bytearray)) else str(raw_v or "")
+    return out
+def _collect_relevant_test_entries(
+    target_path: Path, run_cwd: Path, argv: list[str], *,
+    precomputed_test_entries: Mapping[str, str | bytes] | None = None,
+    test_reference_index: TestReferenceIndex | None = None,
+) -> tuple[list[tuple[str, str]], dict[str, str], list[str]]:
     root_res = run_cwd.resolve()
-    conftests = {k: v for k, v in _scan_project_files(root_res, "conftest.py").items() if "src" not in k.lower().split("/")[:-1]}
+    pre_map = _normalize_precomputed_entries(precomputed_test_entries) if precomputed_test_entries is not None else None
     explicit: dict[str, str] = {}
+    explicit_dirs: list[str] = []
     for tok in argv[1:]:
         bare = tok.split("::", 1)[0]
         if bare.startswith("-") or not bare.lower().endswith(".py"): continue
         cand = Path(bare) if Path(bare).is_absolute() else (root_res / bare).resolve()
-        if cand.is_file():
-            rel = str(cand.relative_to(root_res)).replace("\\", "/") if cand.is_relative_to(root_res) else str(cand)
+        cand_res = cand.resolve(strict=False)
+        rel = str(cand_res.relative_to(root_res)).replace("\\", "/") if cand_res.is_relative_to(root_res) else str(cand)
+        if pre_map is not None and rel in pre_map:
+            explicit[rel] = pre_map[rel]
+        elif cand.is_file():
             explicit[rel] = cand.read_text(encoding="utf-8", errors="ignore")
-    if explicit:
+    if _is_pytest_argv(argv):
+        for bare in _extract_explicit_pytest_targets(argv, root_res):
+            if bare.lower().endswith(".py"): continue
+            cand = Path(bare) if Path(bare).is_absolute() else (root_res / bare).resolve()
+            cand_res = cand.resolve(strict=False)
+            if cand_res.is_dir() and cand_res.is_relative_to(root_res):
+                explicit_dirs.append(cand_res.relative_to(root_res).as_posix() or ".")
+    if pre_map is not None:
+        scanned = pre_map
+    elif explicit and not explicit_dirs:
+        scanned = _scan_project_files(root_res, "conftest.py")
+    else:
+        scanned = _scan_project_files(root_res, ("conftest.py", "test_*.py", "*_test.py"))
+    conftests = {k: v for k, v in scanned.items() if k.rsplit("/", 1)[-1].lower() == "conftest.py" and "src" not in k.lower().split("/")[:-1]}
+    if explicit and not explicit_dirs:
         combined = {**conftests, **explicit}
         return [(k, _sha256_text(v)) for k, v in sorted(combined.items())], combined, sorted(explicit.keys())
-    discovered = {k: v for k, v in {**_scan_project_files(root_res, "test_*.py"), **_scan_project_files(root_res, "*_test.py")}.items() if is_test_code_file(k)}
+    discovered = {
+        k: v for k, v in scanned.items()
+        if k.lower().endswith(".py") and is_test_code_file(k) and ((st := Path(k).stem.lower()).startswith("test_") or st.endswith("_test"))
+    }
+    if explicit_dirs:
+        dir_targets = list(dict.fromkeys([*explicit_dirs, *sorted(explicit.keys())]))
+        combined = filter_test_sources_covered_by_targets(dir_targets, {**conftests, **discovered, **explicit})
+        return [(k, _sha256_text(v)) for k, v in sorted(combined.items())], combined, dir_targets
     if not discovered: return [(k, _sha256_text(v)) for k, v in sorted(conftests.items())], conftests, []
     target_rel = str(target_path.resolve().relative_to(root_res)).replace("\\", "/") if target_path.is_relative_to(root_res) else target_path.name
-    selected = find_referencing_test_files(target_rel, discovered)
-    combined = {**conftests, **{k: discovered[k] for k in selected if k in discovered}}
-    return [(k, _sha256_text(v)) for k, v in sorted(combined.items())], combined, selected
+    ordered_disc = sorted(discovered.keys())
+    if test_reference_index is not None and all(k in test_reference_index for k in ordered_disc):
+        selected = find_referencing_test_files_indexed(target_rel, test_reference_index, ordered_disc)
+    else:
+        selected = find_referencing_test_files(target_rel, discovered)
+    argv_targets = select_pytest_argv_targets(selected, ordered_disc)
+    combined = filter_test_sources_covered_by_targets(argv_targets, {**conftests, **discovered})
+    return [(k, _sha256_text(v)) for k, v in sorted(combined.items())], combined, argv_targets
 def build_sitecustomize_source(target_names: list[str], mutated_file: Path) -> str:
     """Gera sitecustomize.py com MetaPathFinder na posição 0 garantindo precedência sobre pythonpath=['src']."""
     return f"import importlib.abc, importlib.util, sys\n_NAMES = frozenset({target_names!r})\n_MUT_PATH = {str(mutated_file)!r}\nclass _SuiteMutFinder(importlib.abc.MetaPathFinder):\n    def find_spec(self, fullname, path, target=None):\n        return importlib.util.spec_from_file_location(fullname, _MUT_PATH) if fullname in _NAMES else None\nif not any(type(f).__name__ == '_SuiteMutFinder' for f in sys.meta_path):\n    sys.meta_path.insert(0, _SuiteMutFinder())\n"
@@ -169,6 +225,8 @@ def run_isolated_mutation_trial(
     cwd_override: Path | None = None, disable_plugin_autoload: bool = False, stop_on_first_survivor: bool = False, *,
     fast: bool = False, use_cache: bool = True, runner: Callable[..., Any] | None = None,
     python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
+    precomputed_test_entries: Mapping[str, str | bytes] | None = None,
+    test_reference_index: TestReferenceIndex | None = None,
 ) -> dict[str, Any]:
     """Executa mutantes AST sem tocar no arquivo original, com isolamento, paralelismo e cache SHA-256."""
     target_path = Path(target_file).resolve()
@@ -193,7 +251,11 @@ def run_isolated_mutation_trial(
     norm_lines = frozenset(int(x) for x in target_lines) if target_lines is not None else None
     mutants = generate_single_ast_mutants(original_text, max_mutants=max_mutants, target_lines=norm_lines)
     if not mutants: return {"success": True, "mutants_tested": 0, "survived": [], "killed": 0, "cache_hit": False}
-    test_entries, selected_tests, discovered_paths = _collect_relevant_test_entries(target_path, run_cwd, argv)
+    test_entries, selected_tests, discovered_paths = _collect_relevant_test_entries(
+        target_path, run_cwd, argv,
+        precomputed_test_entries=precomputed_test_entries,
+        test_reference_index=test_reference_index,
+    )
     if _is_pytest_argv(argv) and discovered_paths and not _has_explicit_pytest_target(argv, run_cwd):
         argv = [*argv, *discovered_paths]
     cache_key = compute_mutation_cache_key(_sha256_text(original_text), test_entries, max_mutants, " ".join(argv), target_lines=norm_lines)
@@ -206,7 +268,8 @@ def run_isolated_mutation_trial(
     )
     py_prefix_dirs = (str(exe_p.parent), *(str(exe_p.parent / s) for s in ("Scripts", "bin") if (exe_p.parent / s).is_dir())) if safe_exe else ()
     base_env["PATH"] = sanitize_env_path(run_cwd, prepend_dirs=py_prefix_dirs)
-    if disable_plugin_autoload or (_is_pytest_argv(argv) and should_disable_pytest_autoload(selected_tests)):
+    autoload_sources = collect_sources_covered_by_targets(discovered_paths, selected_tests) if discovered_paths else list(selected_tests.values())
+    if disable_plugin_autoload or (_is_pytest_argv(argv) and should_disable_pytest_autoload(autoload_sources)):
         base_env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     effective_runner, target_names = runner or run_silent, derive_target_module_names(target_path, run_cwd)
     pass_env, early_stop, stop_event, orig_py_path = _runner_accepts_env(effective_runner), bool(fast or stop_on_first_survivor), threading.Event(), base_env.get("PYTHONPATH", "")

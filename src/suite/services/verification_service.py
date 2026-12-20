@@ -7,6 +7,7 @@ from typing import Any
 from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.project_scale_config_adapter import load_project_scale_config, resolve_workspace_relative_path
 from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
@@ -38,6 +39,19 @@ def _rel(path: str, ws_base: str | None, repo_root: str = "") -> str:
     return relativize_to_workspace(rel, repo_root) if repo_root else rel
 
 
+def _load_exempt_globs(ws_base: Any, repo_root: str = "") -> tuple[str, ...]:
+    checked: set[str] = set()
+    for cand in (ws_base, repo_root):
+        key = str(cand or "").strip()
+        if not key or key in checked:
+            continue
+        checked.add(key)
+        globs = load_project_scale_config(key).hygiene_exempt_globs
+        if globs:
+            return globs
+    return ()
+
+
 def on_pre_invocation_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> None:
     """Desarma espera reativa apenas na abertura real de um novo turno (invocationNum <= 1)."""
     raw_inv = payload.get("invocationNum", 1)
@@ -52,15 +66,31 @@ def on_pre_invocation_gate(payload: dict[str, Any], store: PresenceStoreAdapter 
         vstore.set_async_wait(conv_id, armed=False)
 
 
-def check_file_gates(file_path: str, content: str | None = None, is_new_file: bool | None = None) -> dict[str, Any]:
+def check_file_gates(
+    file_path: str,
+    content: str | None = None,
+    is_new_file: bool | None = None,
+    workspace: Any = None,
+) -> dict[str, Any]:
     """Valida sob demanda um arquivo de código contra Gate U7 e AST Guards."""
-    exists, disk_text = read_target_file_snapshot(file_path)
+    ws_str = str(workspace).strip() if workspace is not None else ""
+    disk_target = resolve_workspace_relative_path(ws_str, file_path) if ws_str else file_path
+    exists, disk_text = read_target_file_snapshot(disk_target)
     effective_text = disk_text if content is None else content
     new_flag = (not exists) if is_new_file is None else is_new_file
-    syntax_summary = summarize_polyglot_syntax(file_path, effective_text)
-    old_syn = summarize_polyglot_syntax(file_path, disk_text) if exists and disk_text else None
+    if ws_str:
+        repo_root, ws_canon = resolve_repo_root([ws_str])
+        rel_path = _rel(file_path, ws_canon, repo_root)
+        exempt_globs = _load_exempt_globs(ws_str, repo_root)
+    else:
+        repo_root, _ = resolve_repo_root([file_path])
+        rel_path = _rel(file_path, None, repo_root)
+        exempt_globs = _load_exempt_globs(repo_root)
+    syntax_summary = summarize_polyglot_syntax(rel_path, effective_text)
+    old_syn = summarize_polyglot_syntax(rel_path, disk_text) if exists and disk_text else None
     violations = validate_code_hygiene(
-        file_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "", syntax_summary=syntax_summary, existing_syntax_summary=old_syn
+        rel_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "",
+        syntax_summary=syntax_summary, existing_syntax_summary=old_syn, exempt_globs=exempt_globs,
     )
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations}
 
@@ -131,9 +161,10 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
         proposed_content = simulate_proposed_edit(existing_text, args)
         syntax_summary = summarize_polyglot_syntax(rel_path, proposed_content)
         old_syn = summarize_polyglot_syntax(rel_path, existing_text) if file_exists and existing_text else None
+        exempt_globs = _load_exempt_globs(ws_base, repo_root)
         violations = validate_code_hygiene(
             rel_path, proposed_content, is_new_file=is_new, existing_content=existing_text if file_exists else "",
-            syntax_summary=syntax_summary, existing_syntax_summary=old_syn,
+            syntax_summary=syntax_summary, existing_syntax_summary=old_syn, exempt_globs=exempt_globs,
         )
         if violations:
             return {"decision": "deny", "reason": "BLOQUEIO DO HARNESS (Agent Engineering Suite - Gate U7/AST):\n- " + "\n- ".join(violations)}
@@ -170,14 +201,19 @@ def process_post_tool_gate(
     post_violations: list[str] = []
     git_dirty = {str(p) for p in inspect_git_modified_code_files(repo_root)} if (not tstate["dirty_code"] and tstate["touched_files"] and repo_root) else None
     changed = False
+    post_exempt_globs: tuple[str, ...] | None = None
     for fpath, fhash in post_entries:
         if pre_map.get(fpath) != fhash and not vstore.is_recent_peer_write(root_id, repo_root, fpath):
             is_new_sh = fpath not in pre_map
             vstore.mark_tree_dirty(conv_id, fpath, is_new_file=is_new_sh, repo_root=repo_root, git_dirty_paths=git_dirty)
             git_dirty, changed, rel_fp = None, True, _rel(fpath, ws_base, repo_root)
             if extract_stem_and_suffix(rel_fp)[1] in CODE_EXTENSIONS:
+                if post_exempt_globs is None:
+                    post_exempt_globs = _load_exempt_globs(ws_base, repo_root)
                 _, sh_txt = read_target_file_snapshot(fpath)
-                post_violations.extend(validate_code_hygiene(rel_fp, sh_txt, is_new_file=is_new_sh, syntax_summary=summarize_polyglot_syntax(rel_fp, sh_txt)))
+                post_violations.extend(
+                    validate_code_hygiene(rel_fp, sh_txt, is_new_file=is_new_sh, syntax_summary=summarize_polyglot_syntax(rel_fp, sh_txt), exempt_globs=post_exempt_globs)
+                )
     if touched_signal is not None:
         touched_signal.append(changed)
     if post_violations:
@@ -207,9 +243,13 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
 
     code_candidates = [fp for fp in candidate_files if extract_stem_and_suffix(_rel(fp, ws_base, repo_root))[1] in CODE_EXTENSIONS]
     new_prod_set = set(tstate.get("new_prod_files") or [])
+    stop_exempt_globs = _load_exempt_globs(ws_base, repo_root) if code_candidates else ()
     disk_violations = group_disk_violations(
         code_candidates, new_prod_set,
-        lambda fp, txt, is_new_file: validate_code_hygiene(_rel(fp, ws_base, repo_root), txt, is_new_file=is_new_file, existing_content="", syntax_summary=summarize_polyglot_syntax(fp, txt)),
+        lambda fp, txt, is_new_file: validate_code_hygiene(
+            _rel(fp, ws_base, repo_root), txt, is_new_file=is_new_file, existing_content="",
+            syntax_summary=summarize_polyglot_syntax(fp, txt), exempt_globs=stop_exempt_globs,
+        ),
     )
     if disk_violations:
         return {"decision": "continue", "reason": "[SUITE STOP GATE — VIOLAÇÃO NO DISCO]\n- " + "\n- ".join(disk_violations)}

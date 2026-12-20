@@ -12,11 +12,10 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from suite.adapters import gate_telemetry_adapter as gta
-from suite.adapters.git_checkpoint_adapter import save_checkpoint_ref
 from suite.adapters.plugin_data_paths import updater_log_path
 from suite.adapters.presence_store_adapter import PRESENCE_SCHEMA_VERSION, PresenceStoreAdapter
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
-from suite.adapters.repo_root_adapter import resolve_repo_root
+from suite.adapters.repo_root_adapter import read_git_ref_fast, resolve_repo_root
 from suite.policies.agent_gate_policy import is_background_workflow_launch, is_workflow_child_payload
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL
 from suite.policies.efficacy_telemetry_policy import STATIC_AND_RIGOR_RULE_CODES, summarize_efficacy_telemetry
@@ -335,9 +334,13 @@ def test_workspace_doctor_automation_metrics_v12_fallback_and_no_agents_creation
         conn.commit()
         _assert_sqlite_ok(conn)
     ProjectDbCoreAdapter.export_deterministic_sql(fast_git_repo)
-    assert save_checkpoint_ref(str(fast_git_repo), "sess-doc-1", AUTO_SESSION_LABEL)["ok"] is True
-    assert save_checkpoint_ref(str(fast_git_repo), "sess-doc-2", AUTO_SESSION_LABEL)["ok"] is True
-    assert save_checkpoint_ref(str(fast_git_repo), "sess-doc-1", "manual-snap")["ok"] is True
+    head_sha = read_git_ref_fast(fast_git_repo, "HEAD") or ""
+    for sid, lbl in (("sess-doc-1", AUTO_SESSION_LABEL), ("sess-doc-2", AUTO_SESSION_LABEL), ("sess-doc-1", "manual-snap")):
+        rf = fast_git_repo / ".git" / "refs" / "suite-checkpoints" / sid / lbl
+        rf.parent.mkdir(parents=True, exist_ok=True); rf.write_text(head_sha + "\n", encoding="utf-8")
+        assert read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/{sid}/{lbl}") == head_sha
+    assert head_sha and (fast_git_repo / ".git" / "refs" / "suite-checkpoints" / "sess-doc-2" / AUTO_SESSION_LABEL).is_file()
+    assert (fast_git_repo / ".git" / "refs" / "suite-checkpoints" / "sess-doc-1" / "manual-snap").is_file()
 
     doc_pop = workspace_doctor(str(fast_git_repo))
     assert doc_pop["efficacy_telemetry"]["automation_metrics"] == {
