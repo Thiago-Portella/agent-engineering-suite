@@ -236,7 +236,9 @@ def test_c5_requires_independent_reviews_git_diff_stats_and_light_mode(tmp_path:
     project_upsert_spec(str(ws), spec_id="0002-wip", title="Rascunho", status="draft")
     project_upsert_criterion(str(ws), criterion_id="wip-c1", spec_id="0002-wip", given_when_then="G W T", status="pending")
     ok_draft, errs_draft = evaluate_project_stop_gate(str(ws), active_spec_id=None)
-    assert ok_draft is False and len(errs_draft) >= 1
+    assert ok_draft is True and errs_draft == []
+    ok_draft_explicit, errs_draft_explicit = evaluate_project_stop_gate(str(ws), active_spec_id="0002-wip")
+    assert ok_draft_explicit is False and any("0002-wip" in err and "draft" in err for err in errs_draft_explicit)
     project_upsert_spec(str(ws), spec_id="0002-wip", title="Ativa", status="active")
     ok_active, errs_active = evaluate_project_stop_gate(str(ws), active_spec_id=None)
     assert ok_active is False and any("spec_vision_links" in err or "0002-wip" in err for err in errs_active)

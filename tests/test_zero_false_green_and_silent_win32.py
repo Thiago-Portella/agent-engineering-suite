@@ -87,6 +87,7 @@ def test_scenario_7_post_tool_use_blocks_failed_tests_without_3_strike_escape(tm
 
     monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
     monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", _fake_verify_run)
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_repo_static_checks", lambda *_a, **_kw: {"ok": True, "error": ""})
     assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "c7-root"})["ok"] is True
     assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "c7-root"})["dirty_code"] is False
     needs_rev = dispatch_hook_event("stop", {"conversationId": "c7-root", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})
@@ -118,6 +119,7 @@ def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(t
     assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "orch-1"})["dirty_code"] is True
     monkeypatch.setattr("suite.adapters.verification_state_adapter.resolve_real_python_executable", lambda: sys.executable)
     monkeypatch.setattr("suite.adapters.verification_state_adapter.run_silent", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, stdout="1 passed in 0.01s\n", stderr=""))
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_repo_static_checks", lambda *_a, **_kw: {"ok": True, "error": ""})
     assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "sub-tester"})["ok"] is True
     assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "orch-1"})["dirty_code"] is False
 
@@ -146,9 +148,16 @@ def test_scenario_8_and_9_tree_sync_cryptographic_reviews_and_readonly_sandbox(t
     assert dispatch_hook_event("stop", {"conversationId": "orch-1", "workspacePaths": [str(ws)], "terminationReason": "NO_TOOL_CALL"})["decision"] == "continue"
 
 
-def test_scenario_10_shell_write_detection_and_verify_full_suite_auto_mutation(tmp_path: Path) -> None:
+def test_scenario_10_shell_write_detection_and_verify_full_suite_auto_mutation(tmp_path: Path, monkeypatch) -> None:
     from suite.controllers.mcp_server import dispatch_mcp_tool
     from suite.services.lifecycle_service import dispatch_hook_event
+
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_repo_static_checks", lambda *_a, **_kw: {"ok": True, "error": ""})
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.execute_isolated_smoke_probe", lambda *_a, **_kw: {"ok": True, "command": "smoke", "error": ""})
+    monkeypatch.setattr(
+        "suite.adapters.verification_state_adapter.measure_python_diff_coverage",
+        lambda *_a, **_kw: {"ok": True, "available": False, "ratio": 1.0, "min_ratio": 0.8, "covered_lines": 0, "total_lines": 0, "uncovered_by_file": {}},
+    )
 
     ws = tmp_path / "mut_repo"
     (ws / "src" / "pkg").mkdir(parents=True)
@@ -199,7 +208,7 @@ def test_scenario_11_venv_self_heal_no_windowsapps_and_zero_console_window_ast(t
     for py_file in (ROOT / "src" / "suite").rglob("*.py"):
         src = py_file.read_text(encoding="utf-8")
         assert "DETACHED_PROCESS" not in src, f"Proibido DETACHED_PROCESS em {py_file.name}"
-        if py_file.name != "silent_subprocess_adapter.py":
+        if py_file.name != "silent_subprocess_adapter.py" and "subprocess" in src:
             tree = ast.parse(src)
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):

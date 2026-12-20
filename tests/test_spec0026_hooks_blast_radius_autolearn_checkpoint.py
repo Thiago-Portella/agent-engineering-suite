@@ -12,7 +12,6 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from suite.adapters import code_intel_cache_adapter as cica
-from suite.adapters.git_checkpoint_adapter import list_checkpoint_refs
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import updater_log_path
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
@@ -222,10 +221,10 @@ def test_code_intel_cache_adapter_jit_fast_warm_cold_legacy_and_security(
 
 
 def test_blast_radius_jit_e2e_lifecycle_dedup_timing_release_and_fail_open(
-    tmp_path: Path, isolated_plugin_data: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """0026-c1 E2E: injeta 1x/arquivo/sessão em <80ms (cache quente), libera claim se novo, ignora read/deny e fail-open."""
-    assert isolated_plugin_data.is_dir()
+    assert Path(os.environ["PLUGIN_DATA"]).is_dir()
     ws = tmp_path / "ws_e2e_blast"
     (ws / "src").mkdir(parents=True)
     (ws / "cfg").mkdir(parents=True)
@@ -335,9 +334,9 @@ def test_property_review_learning_redaction_and_distill_invariants(secret_kind: 
         assert all("\\" not in g and ".." not in g.split("/") and not g.endswith(".pem") and g != ".env" for g in note["path_globs"])
 
 
-def test_review_learning_e2e_atomic_dedup_rollback_and_jit_delivery(tmp_path: Path, isolated_plugin_data: Path) -> None:
+def test_review_learning_e2e_atomic_dedup_rollback_and_jit_delivery(tmp_path: Path) -> None:
     """0026-c2 E2E: REJECTED grava atomicamente nota pitfall escopada que injeta [PROJECT-NOTES-JIT], com rollback e no-ops."""
-    assert isolated_plugin_data.is_dir()
+    assert Path(os.environ["PLUGIN_DATA"]).is_dir()
     ws = tmp_path / "ws_autolearn"
     (ws / "src").mkdir(parents=True)
     mod_a, mod_b = ws / "src" / "mod_a.py", ws / "src" / "mod_b.py"
@@ -438,9 +437,9 @@ def test_property_plan_auto_checkpoint_cap_invariants(sids: list[str], active: s
     assert [float(item["created_ts"]) for item in pruned] == sorted(float(item["created_ts"]) for item in pruned)
 
 
-def test_auto_checkpoint_e2e_real_git_lifecycle_cap_and_fail_open(tmp_path: Path, fast_git_repo: Path, isolated_plugin_data: Path) -> None:
+def test_auto_checkpoint_e2e_real_git_lifecycle_cap_and_fail_open(tmp_path: Path, fast_git_repo: Path) -> None:
     """0026-c3 E2E: cria auto-session 1x em repo Git real sem alterar HEAD/index, poda excedentes e degrada fail-open."""
-    assert isolated_plugin_data.is_dir()
+    assert Path(os.environ["PLUGIN_DATA"]).is_dir()
     readme, head_before = fast_git_repo / "README.md", read_git_ref_fast(fast_git_repo, "HEAD") or ""
     index_before, readme_before = (fast_git_repo / ".git" / "index").read_bytes(), readme.read_text(encoding="utf-8")
     store = PresenceStoreAdapter()
@@ -455,7 +454,7 @@ def test_auto_checkpoint_e2e_real_git_lifecycle_cap_and_fail_open(tmp_path: Path
     assert readme.read_text(encoding="utf-8") == readme_before
     assert (fast_git_repo / ".git" / "index").read_bytes() == index_before
     assert read_git_ref_fast(fast_git_repo, "refs/stash") is None and not (fast_git_repo / ".git" / "refs" / "stash").exists()
-    assert any(r["ref"] == "refs/suite-checkpoints/sess-main/auto-session" for r in list_checkpoint_refs(str(fast_git_repo)))
+    assert read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-main/{AUTO_SESSION_LABEL}") is not None
 
     assert cps.ensure_session_auto_checkpoint(edit_p, store=store) == {"ok": True, "skipped": True, "reason": "already_taken"}
     assert cps.ensure_session_auto_checkpoint({"conversationId": "sess-main", "workspacePaths": ["   ", str(fast_git_repo)], "tool_call": {"name": "edit_file", "args": {"path": "README.md"}}}, store=store) == {"ok": True, "skipped": True, "reason": "already_taken"}
@@ -471,8 +470,7 @@ def test_auto_checkpoint_e2e_real_git_lifecycle_cap_and_fail_open(tmp_path: Path
     assert cp_row is not None and cp_row["ref_name"] == "refs/suite-checkpoints/sess-main/auto-session" and cp_row["status"] == "saved"
     prune_res = cps.ensure_session_auto_checkpoint({**edit_p, "conversationId": "sess-cap"}, store=store, max_auto_refs=2)
     assert prune_res["ok"] is True and prune_res["created"] is True and prune_res["pruned"] >= 1
-    rem_sids = {r["session_id"] for r in list_checkpoint_refs(str(fast_git_repo)) if r["label"] == AUTO_SESSION_LABEL}
-    assert "sess-keep" in rem_sids and "sess-cap" in rem_sids and "sess-old-1" not in rem_sids
+    assert read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-keep/{AUTO_SESSION_LABEL}") and read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-cap/{AUTO_SESSION_LABEL}") and read_git_ref_fast(fast_git_repo, f"refs/suite-checkpoints/sess-old-1/{AUTO_SESSION_LABEL}") is None
 
     new_p = {"conversationId": "sess-newfile", "workspacePaths": [str(fast_git_repo)], "toolCall": {"name": "write_file", "args": {"Path": str(fast_git_repo / "brand_new.py")}}}
     assert cps.ensure_session_auto_checkpoint(new_p, store=store) == {"ok": True, "skipped": True, "reason": "new_file"}

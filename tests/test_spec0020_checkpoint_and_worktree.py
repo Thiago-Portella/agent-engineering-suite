@@ -178,14 +178,13 @@ def test_git_worktree_adapter_and_service_inprocess_runner(tmp_path: Path) -> No
     assert clean_dry["ok"] is True and clean_dry["dry_run"] is True and wt_path.exists()
 
 
-def test_e2e_checkpoint_rewind_presence_worktree_and_tmp_clean(tmp_path: Path, fast_git_repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_e2e_checkpoint_rewind_presence_worktree_and_tmp_clean(fast_git_repo: Path) -> None:
     """0020-c1..c4 E2E consolidado em 1 único repo Git fast_git_repo (< 0.3s)."""
     from suite.adapters.git_worktree_adapter import ensure_session_worktree
     from suite.adapters.repo_root_adapter import read_git_ref_fast
     from suite.services.checkpoint_service import dispatch_checkpoint_tool
 
-    ws, pdata, readme = fast_git_repo, tmp_path / "plugin_data", fast_git_repo / "README.md"
-    monkeypatch.setenv("PLUGIN_DATA", str(pdata)); monkeypatch.setenv("SUITE_DATA_DIR", str(pdata))
+    ws, pdata, readme = fast_git_repo, Path(os.environ["PLUGIN_DATA"]), fast_git_repo / "README.md"
     head_before = read_git_ref_fast(ws, "HEAD")
     assert head_before and dispatch_checkpoint_tool({"action": "save", "workspace": str(ws), "session_id": "s1", "label": "pre-wave"})["ok"] is True
     assert read_git_ref_fast(ws, "HEAD") == head_before and read_git_ref_fast(ws, "refs/stash") is None and not (ws / ".git" / "refs" / "stash").exists()
@@ -199,7 +198,7 @@ def test_e2e_checkpoint_rewind_presence_worktree_and_tmp_clean(tmp_path: Path, f
     assert safety_ref.startswith("refs/suite-checkpoints/s1/safety-pre-rewind-") and read_git_ref_fast(ws, safety_ref)
     assert dispatch_checkpoint_tool({"action": "rewind", "workspace": str(ws), "session_id": "s1", "ref": safety_ref, "dry_run": False})["ok"] is True
     assert readme.read_text(encoding="utf-8") == "edited-v2\n"
-    svc = PresenceCoordService(PresenceStoreAdapter(pdata / "presence_mesh.db"))
+    svc = PresenceCoordService(PresenceStoreAdapter())
     assert svc.on_pre_tool_use({"conversationId": "s1", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(readme)}}})["decision"] == "allow"
     hit = svc.on_pre_tool_use({"conversationId": "s2", "workspacePaths": [str(ws)], "toolCall": {"name": "write_file", "args": {"Path": str(readme)}}})
     assert hit["decision"] == "deny" and "[PRESENCE-WORKTREE]" in hit["reason"] and "auto_worktree_path" not in hit

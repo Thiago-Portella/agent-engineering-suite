@@ -6,12 +6,16 @@ Schema esperado em ``args``:
 - ``goal`` (str): objetivo da auditoria/inspeção.
 - ``partitions`` (list[str | dict]): arquivos, diretórios ou partições a inspecionar em paralelo.
 - ``model`` (str, opcional): modelo dos scouts (default: ``"flash"``).
+- ``max_concurrency`` (int, opcional): concorrência máxima por lote (default: ``8``, teto: ``12``).
 """
 
 from __future__ import annotations
 
 import json
 from typing import Any
+
+DEFAULT_MAX_CONCURRENCY = 8
+MAX_CONCURRENCY_CEILING = 12  # Teto seguro abaixo de _MAX_CONCURRENT_CONNS (16) do servidor IPC de hooks.
 
 AUDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -34,6 +38,14 @@ AUDIT_SCHEMA: dict[str, Any] = {
     },
     "required": ["has_findings", "findings"],
 }
+
+
+def _resolve_max_concurrency(raw: Any) -> int:
+    if raw is None:
+        return DEFAULT_MAX_CONCURRENCY
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise ValueError(f"args['max_concurrency'] deve ser um inteiro positivo, recebido: {raw!r}")
+    return min(raw, MAX_CONCURRENCY_CEILING)
 
 
 def _normalize_output(raw: Any) -> dict[str, Any]:
@@ -89,6 +101,8 @@ elif isinstance(_raw_model, str) and _raw_model.strip():
 else:
     raise ValueError("args['model'] deve ser uma string não vazia quando informado.")
 
+_max_concurrency = _resolve_max_concurrency(_raw_args.get("max_concurrency"))
+
 
 async def _audit_partition(partition: Any) -> dict[str, Any]:
     label = _partition_label(partition)
@@ -121,7 +135,10 @@ async def _audit_partition(partition: Any) -> dict[str, Any]:
 
 
 phase("Audit Fan-Out")
-_outcomes = await parallel(_partitions, _audit_partition)
+_outcomes: list[dict[str, Any]] = []
+for _i in range(0, len(_partitions), _max_concurrency):
+    _chunk = _partitions[_i : _i + _max_concurrency]
+    _outcomes.extend(await parallel(_chunk, _audit_partition))
 
 _findings: list[Any] = []
 _errors: list[dict[str, str]] = []
@@ -134,6 +151,7 @@ for _item in _outcomes:
 result: dict[str, Any] = {
     "workspace": _workspace,
     "model": _selected_model,
+    "max_concurrency": _max_concurrency,
     "partitions_audited": len(_partitions),
     "findings": _findings,
     "errors": _errors,

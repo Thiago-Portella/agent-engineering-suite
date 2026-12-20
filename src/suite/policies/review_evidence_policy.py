@@ -158,10 +158,17 @@ def evaluate_project_math_gates(
     disk_modules: set[str],
     db_modules: set[str],
     spec_vision_links_by_spec: dict[str, set[str] | list[str]] | None = None,
+    target_spec_id: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Avalia lacunas bloqueantes, rigor de specs ativas, critérios e sincronia de módulos."""
     failures: list[str] = []
-    live_open_gaps = [g for g in open_gaps if isinstance(g, dict) and _clean_str(g.get("status")).lower() == "open"]
+    clean_target = _clean_str(target_spec_id)
+    live_open_gaps = [
+        g for g in open_gaps
+        if isinstance(g, dict)
+        and _clean_str(g.get("status")).lower() == "open"
+        and (not clean_target or str(g.get("spec_id") or "").strip() in ("", clean_target))
+    ]
     blocking_gaps = [
         g for g in live_open_gaps
         if g.get("blocking") is True or (isinstance(g.get("blocking"), int) and g.get("blocking") == 1)
@@ -176,6 +183,8 @@ def evaluate_project_math_gates(
         if not isinstance(spec, dict) or _clean_str(spec.get("status")).lower() != "active":
             continue
         spec_id = _clean_str(spec.get("id") or spec.get("spec_id"))
+        if clean_target and spec_id != clean_target:
+            continue
         if spec_id:
             active_scope_by_id[spec_id] = _clean_str(spec.get("scope_kind")).lower() or "user_facing"
             active_specs_by_id[spec_id] = spec

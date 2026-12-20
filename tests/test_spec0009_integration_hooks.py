@@ -41,24 +41,27 @@ def _write_verified_test(repo: Path, conv_id: str, rel_name: str = "test_sample.
 
 
 def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_stop(
-    fast_git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import suite.services.review_certification_service as rcs
     import suite.services.verification_service as vs
 
+    repo = tmp_path / "repo_ws"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='s1'\n", encoding="utf-8")
     monkeypatch.setattr(sls, "has_uncommitted_git_changes", lambda _ws: False)
     git_mod_files: list[Path] = []
     monkeypatch.setattr(vs, "inspect_git_modified_code_files", lambda _r: list(git_mod_files))
     monkeypatch.setattr(rcs, "inspect_git_modified_code_files", lambda _r: list(git_mod_files))
-    ws_l, sessions_dir, adapter = [str(fast_git_repo)], fast_git_repo / ".tmp" / "sessions", SessionRuntimeStateAdapter()
-    (fast_git_repo / ".agents" / "context").mkdir(parents=True)
+    ws_l, sessions_dir, adapter = [str(repo)], repo / ".tmp" / "sessions", SessionRuntimeStateAdapter()
+    (repo / ".agents" / "context").mkdir(parents=True)
 
     # SessionStart não cria .tmp/sessions/
     dispatch_hook_event("session-start", {"conversationId": "s1-root", "workspacePaths": ws_l, "lastUserInput": "Iniciar"})
     assert not sessions_dir.exists()
 
     # [B2] Negação por Gate U7/AST (sem # Role:) não cria .tmp/sessions/ e mantém has_direct_edit=False
-    bad_prod = fast_git_repo / "src" / "bad_mod.py"
+    bad_prod = repo / "src" / "bad_mod.py"
     bad_prod.parent.mkdir(exist_ok=True)
     denied_u7 = dispatch_hook_event(
         "pre-tool",
@@ -95,10 +98,10 @@ def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_st
     assert adapter.get_flags("s1-root")["session_manifest_initialized"] is True
 
     # Edições repetidas + edição via PostToolUse(run_command) deduplicam files sem perder histórico
-    t1 = _write_verified_test(fast_git_repo, "s1-root", "test_one.py")
-    _write_verified_test(fast_git_repo, "s1-root", "test_one.py")
+    t1 = _write_verified_test(repo, "s1-root", "test_one.py")
+    _write_verified_test(repo, "s1-root", "test_one.py")
     assert dispatch_hook_event("pre-tool", {"conversationId": "s1-root", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "python -c pass"}}})["decision"] == "allow"
-    t2 = fast_git_repo / "tests" / "test_two.py"
+    t2 = repo / "tests" / "test_two.py"
     t2.write_text("# Role: adapter\ndef test_two() -> None:\n    assert True is not False\n", encoding="utf-8")
     git_mod_files.append(t2)
     dispatch_hook_event("post-tool", {"conversationId": "s1-root", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "python -c pass"}}})
@@ -108,7 +111,7 @@ def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_st
     assert t1.is_file()
 
     # Stop fecha para completed e 2º Stop (ou sessão inexistente) é estritamente idempotente
-    digest = get_tree_gate_status(str(fast_git_repo), "s1-root")["files_digest"]
+    digest = get_tree_gate_status(str(repo), "s1-root")["files_digest"]
     VerificationStoreAdapter().mark_tree_verified("s1-root", "pytest", digest)
     dispatch_hook_event("pre-invocation", {"conversationId": "s1-root", "workspacePaths": ws_l, "invocationNum": 1})
     stop_pl = {"conversationId": "s1-root", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
@@ -127,8 +130,10 @@ def test_scenario1_and_b2_lazy_session_denied_writes_post_tool_and_idempotent_st
     assert not (loose / ".tmp").exists()
 
 
-def test_scenario2_and_b1_all_17_allowed_tools_and_resource_blocks(fast_git_repo: Path) -> None:
-    ws_l = [str(fast_git_repo)]
+def test_scenario2_and_b1_all_17_allowed_tools_and_resource_blocks(tmp_path: Path) -> None:
+    ws_dir = tmp_path / "s2_ws"
+    ws_dir.mkdir()
+    ws_l = [str(ws_dir)]
     dispatch_hook_event("session-start", {"conversationId": "s2-orch", "agentName": "orchestrator", "workspacePaths": ws_l, "lastUserInput": "Governança"})
 
     assert len(ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS) == 29 and "project_query" in ORCHESTRATOR_ALLOWED_SUITE_MCP_TOOLS
@@ -156,9 +161,12 @@ def test_scenario2_and_b1_all_17_allowed_tools_and_resource_blocks(fast_git_repo
         assert "ORCHESTRATOR MCP GUARD" in str(res.get("reason", ""))
 
 
-def test_scenario3_inferred_orchestrator_vs_free_main_and_hybrid_main(fast_git_repo: Path, tmp_path: Path) -> None:
-    ws_l = [str(fast_git_repo)]
-    (fast_git_repo / ".agents" / "context").mkdir(parents=True)
+def test_scenario3_inferred_orchestrator_vs_free_main_and_hybrid_main(tmp_path: Path) -> None:
+    repo = tmp_path / "s3_ws"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='s3'\n", encoding="utf-8")
+    ws_l = [str(repo)]
+    (repo / ".agents" / "context").mkdir(parents=True)
 
     # 1) main livre: MCP externo e list_resources liberados
     dispatch_hook_event("session-start", {"conversationId": "s3-free", "workspacePaths": ws_l, "lastUserInput": "Livre"})

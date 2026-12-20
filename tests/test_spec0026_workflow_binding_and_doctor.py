@@ -121,10 +121,10 @@ def test_property_is_workflow_child_payload_strict_invariants(prompt: str, wrap_
 
 
 def test_workflow_background_launch_preserves_spawns_and_async_wait_and_sync_clears(
-    tmp_path: Path, isolated_plugin_data: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """0026-c4 E2E: launch background mantém subagent_spawns e async_wait; launch síncrono limpa; mata mutante And->Or."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     ws = tmp_path / "ws_wf_bg"
     ws.mkdir()
     parent_id = "orch-bg-1"
@@ -180,10 +180,10 @@ def test_workflow_background_launch_preserves_spawns_and_async_wait_and_sync_cle
 
 
 def test_workflow_child_binding_isolation_typed_slots_late_update_and_schema_v4(
-    tmp_path: Path, isolated_plugin_data: Path,
+    tmp_path: Path,
 ) -> None:
     """0026-c4 E2E: filhos vinculam ao pai sem falso peer e sem consumir slots tipados; chat humano e orchestrator isolados."""
-    assert isolated_plugin_data.is_dir() and PRESENCE_SCHEMA_VERSION == 4
+    assert tmp_path.is_dir() and PRESENCE_SCHEMA_VERSION == 4
     ws = tmp_path / "ws_wf_bind"
     ws.mkdir()
     store = PresenceStoreAdapter()

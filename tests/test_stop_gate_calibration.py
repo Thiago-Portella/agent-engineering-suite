@@ -166,15 +166,18 @@ def test_scenario_18_overwrite_existing_file_and_quoted_readonly_executables(tmp
     assert validate_code_hygiene("src/small.py", "# Role: policy\nX = 1\n", is_new_file=True) == []
 
 
-def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_children_and_batch_reset(fast_git_repo: Path, monkeypatch) -> None:
+def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_children_and_batch_reset(tmp_path: Path, monkeypatch) -> None:
     import suite.services.review_certification_service as rcs, suite.services.verification_service as vs
     from suite.adapters.verification_store_adapter import VerificationStoreAdapter
     from suite.services.lifecycle_service import dispatch_hook_event
     from suite.services.review_certification_service import get_tree_gate_status
 
-    ws, ws_l = str(fast_git_repo), [str(fast_git_repo)]
-    (fast_git_repo / "src").mkdir(exist_ok=True)
-    m1, m2 = fast_git_repo / "src" / "m1_policy.py", fast_git_repo / "src" / "m2_policy.py"
+    repo = tmp_path / "ws_r19"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='r19'\n", encoding="utf-8")
+    ws, ws_l = str(repo), [str(repo)]
+    (repo / "src").mkdir(exist_ok=True)
+    m1, m2 = repo / "src" / "m1_policy.py", repo / "src" / "m2_policy.py"
     body, dirty_paths = "# Role: policy\ndef calc(v: int) -> int:\n    return v + 1\n", []
     monkeypatch.setattr(vs, "inspect_git_modified_code_files", lambda _r: list(dirty_paths))
     monkeypatch.setattr(rcs, "inspect_git_modified_code_files", lambda _r: list(dirty_paths))
@@ -202,7 +205,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False}) == {"decision": "allow"}
     assert dispatch_hook_event("stop", {"conversationId": "r19", "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True})["decision"] == "continue"
     dispatch_hook_event("session-start", {"conversationId": "peer-top", "workspacePaths": ws_l, "lastUserInput": "Peer"})
-    peer_py = fast_git_repo / "src" / "peer_mod_policy.py"
+    peer_py = repo / "src" / "peer_mod_policy.py"
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest -q"}}})
     peer_py.write_text(body, encoding="utf-8")
     dirty_paths.append(peer_py)
@@ -224,7 +227,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     dirty_paths.clear()
     assert dirty_paths == []
     assert m1.exists() and m2.exists()
-    tfile, t_body = fast_git_repo / "tests" / "test_only.py", "def test_one():\n    x = 2\n    assert x == 2\n"
+    tfile, t_body = repo / "tests" / "test_only.py", "def test_one():\n    x = 2\n    assert x == 2\n"
     tfile.parent.mkdir(exist_ok=True)
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "send_message", "args": {"Recipient": "peer-top", "Message": "Oi peer-top, alinhado"}}})
     assert dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "write_file", "args": {"Path": str(tfile), "Content": t_body}}})["decision"] == "allow"
@@ -238,7 +241,7 @@ def test_scenarios_19_20_21_real_antigravity_lifecycle_fully_idle_active_childre
     vstore.mark_tree_verified("r19", "pytest", get_tree_gate_status(ws, "r19")["files_digest"])
     dirty_paths.clear()
     assert dirty_paths == [] and tfile.exists()
-    sh_file = fast_git_repo / "tests" / "test_shell_wave2.py"
+    sh_file = repo / "tests" / "test_shell_wave2.py"
     dispatch_hook_event("pre-tool", {"conversationId": "r19", "workspacePaths": ws_l, "toolCall": {"name": "run_command", "args": {"CommandLine": "echo w2"}}})
     sh_file.write_text("def test_w2():\n    y = 2\n    assert y == 2\n", encoding="utf-8")
     dirty_paths.append(sh_file)

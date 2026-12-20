@@ -62,14 +62,17 @@ def _extract_parsed_refs_and_triples(normalized_rows: list[dict[str, str]]) -> t
     return parsed, triples
 
 def _resolve_verification_spec_id(core: ProjectDbCoreAdapter, workspace: str, snapshot: dict[str, Any], spec_id: str | None) -> tuple[str | None, str | None, bool]:
-    """Resolve spec_id cadastrada/ativa; bloqueia desvio para spec inativa quando há spec ativa."""
+    """Resolve spec_id cadastrada/ativa; bloqueia desvio para spec inativa ou rascunho."""
     clean_sid = str(spec_id or "").strip()
     active_ids = [sid for s in (snapshot.get("active_specs") or []) if isinstance(s, dict) and (sid := str(s.get("id") or "").strip())]
     if clean_sid:
-        if not core.execute_readonly_query(workspace, "SELECT id FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows"):
+        rows = core.execute_readonly_query(workspace, "SELECT id, status FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows")
+        if not rows:
             return None, f"Spec '{clean_sid}' não encontrada em specs.", True
         if active_ids and clean_sid not in active_ids:
             return None, f"Spec '{clean_sid}' não está ativa; aprove uma spec ativa.", True
+        if str(rows[0].get("status") or "").strip().lower() == "draft":
+            return None, f"Spec '{clean_sid}' está em rascunho ('draft'); ative a spec antes de aprovar.", True
         return clean_sid, None, True
     if len(active_ids) == 1: return active_ids[0], None, True
     if len(active_ids) > 1: return None, f"Múltiplas specs ativas ({', '.join(active_ids)}): informe spec_id explícito na revisão.", True
@@ -190,18 +193,25 @@ def validate_and_record_project_review(
         norm_role, norm_verdict = str(reviewer_role or "").strip().lower(), str(verdict or "").strip().upper()
         verified_rows, target_spec_id = [], None
         if has_store and norm_role == "spec-reviewer" and norm_verdict == "APPROVED":
+            target_spec_id, resolve_err, has_any_spec = _resolve_verification_spec_id(core, workspace, snapshot, spec_id)
+            if resolve_err:
+                return False, resolve_err, {"verification_failures": [resolve_err]}
             disk_modules, active_specs = {str(item["path"]) for item in scan_disk_modules(workspace)}, snapshot.get("active_specs") or []
-            combined_gaps = _merge_candidate_gaps(snapshot.get("open_gaps") or [], gaps, spec_id, forbid_blocking_downgrade=True)
+            combined_gaps = _merge_candidate_gaps(snapshot.get("open_gaps") or [], gaps, target_spec_id or spec_id, forbid_blocking_downgrade=True)
+            scoped_active_specs = (
+                [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == target_spec_id]
+                if target_spec_id
+                else active_specs
+            )
             math_ok, failures = evaluate_project_math_gates(
                 active_specs=active_specs, criteria=snapshot.get("criteria") or [],
                 open_gaps=combined_gaps, disk_modules=disk_modules, db_modules=set(snapshot.get("db_modules") or set()),
                 spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
+                target_spec_id=target_spec_id,
             )
-            target_spec_id, resolve_err, has_any_spec = _resolve_verification_spec_id(core, workspace, snapshot, spec_id)
-            failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs, target_spec_id))
+            failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, scoped_active_specs, target_spec_id))
             if not math_ok or failures:
                 return False, "Aprovação de spec-reviewer bloqueada pelos portões matemáticos do projeto:\n- " + "\n- ".join(failures), {"math_failures": failures}
-            if resolve_err: return False, resolve_err, {"verification_failures": [resolve_err]}
             if has_any_spec or target_spec_id is not None or verifications is not None:
                 verified_rows, v_failures = _validate_line_verifications(workspace, target_spec_id, verifications, gaps)
                 if v_failures:
@@ -242,6 +252,19 @@ def read_project_sensitive_paths(workspace: str) -> list[str] | None:
         return None
 
 
+def read_project_spec_status(workspace: str, spec_id: str) -> tuple[bool, str | None]:
+    """Lê (has_project_store, status) da spec em modo RO; retorna (False, None) sem banco."""
+    clean_sid = str(spec_id or "").strip()
+    if not workspace or not clean_sid or not ProjectDbCoreAdapter.has_project_store(workspace):
+        return False, None
+    try:
+        rows = ProjectDbCoreAdapter.execute_readonly_query(workspace, "SELECT status FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows") or []
+        return True, (str(rows[0].get("status") or "").strip().lower() or None) if rows else None
+    except (SchemaDowngradeError, ValueError, OSError) as exc:
+        _LOGGER.warning("Falha ao ler status da spec '%s' em '%s': %s", clean_sid, workspace, exc)
+        return True, None
+
+
 def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = None, check_active_specs: bool = True) -> tuple[bool, list[str]]:
     """Avalia sincronia de módulos e, quando aplicável, portões matemáticos e verifications da spec ativa."""
     core = ProjectDbCoreAdapter()
@@ -254,17 +277,28 @@ def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = N
             return not failures, failures
         clean_sid = str(active_spec_id or "").strip()
         active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
-        if clean_sid and (matched_specs := [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == clean_sid]):
-            active_specs = matched_specs
-            criteria = [c for c in criteria if isinstance(c, dict) and str(c.get("spec_id") or "").strip() == clean_sid]
-            open_gaps = [g for g in open_gaps if isinstance(g, dict) and str(g.get("spec_id") or "").strip() in ("", clean_sid)]
+        eval_target_id: str | None = None
+        explicit_spec_err: str | None = None
+        if clean_sid:
+            if matched_specs := [s for s in active_specs if isinstance(s, dict) and str(s.get("id") or "").strip() == clean_sid]:
+                active_specs, eval_target_id = matched_specs, clean_sid
+            else:
+                spec_rows = core.execute_readonly_query(workspace, "SELECT id, status FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows") or []
+                if spec_rows:
+                    spec_st = str(spec_rows[0].get("status") or "").strip().lower() or "desconhecido"
+                    if spec_st == "draft":
+                        explicit_spec_err = f"Spec '{clean_sid}' está em rascunho (status='draft'); ative a spec antes de encerrar."
+                    elif spec_st not in {"completed", "archived"}:
+                        explicit_spec_err = f"Spec '{clean_sid}' não está ativa (status='{spec_st}'); informe uma spec ativa ou ative-a."
+                else:
+                    explicit_spec_err = f"Spec '{clean_sid}' não encontrada em specs."
         _, failures = evaluate_project_math_gates(
             active_specs=active_specs, criteria=criteria, open_gaps=open_gaps,
             disk_modules=disk_modules, db_modules=db_modules, spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
+            target_spec_id=eval_target_id,
         )
-        if not active_specs and (draft_rows := core.execute_readonly_query(workspace, "SELECT id FROM specs WHERE status = 'draft' ORDER BY id", limit=5).get("rows")):
-            draft_ids = ", ".join(str(r.get("id") or "") for r in draft_rows)
-            failures.append(f"Existem specs em rascunho ({draft_ids}) sem spec ativa: informe spec_id explícito ou ative a spec.")
+        if explicit_spec_err:
+            failures.append(explicit_spec_err)
         failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, active_specs))
         require_all_active = _has_any_approved_audit_or_verif(core, workspace)
         for spec in active_specs:

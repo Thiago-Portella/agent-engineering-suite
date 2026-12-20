@@ -106,10 +106,10 @@ def test_r2_warm_cache_case_mismatch_canonical_target_and_no_self_leak(
 
 
 def test_r2_blast_radius_policy_case_insensitive_nan_inf_and_relative_artifact(
-    tmp_path: Path, isolated_plugin_data: Path,
+    tmp_path: Path,
 ) -> None:
     """0026-c1 (R2): case_insensitive=True, line=NaN/+-Inf em _safe_line e is_artifact_path com caminho relativo."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     blast = {
         "code_references": [
             {"file": "SRC/MOD.PY", "line": 10, "symbol": "self_upper"},
@@ -165,10 +165,10 @@ def test_r2_review_learning_redacts_hyphen_keys_basic_auth_and_url_creds() -> No
 
 
 def test_r2_background_workflow_terminal_short_circuit_and_stop_gate_no_bypass(
-    tmp_path: Path, isolated_plugin_data: Path,
+    tmp_path: Path,
 ) -> None:
     """0026-c4 (R2): status terminal/sync=False bloqueia falso background mesmo com texto longo/aninhado e mantém Stop Gate."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     # Short-circuit terminal/async=False/background=False sobre status=running aninhado ou relatório longo
     for terminal_payload in (
         {"status": "completed", "toolResult": {"status": "running"}},
@@ -216,10 +216,10 @@ def test_r2_background_workflow_terminal_short_circuit_and_stop_gate_no_bypass(
 
 
 def test_r2_stat_only_regular_file_guard_and_zero_stat_second_edit_short_circuit(
-    tmp_path: Path, fast_git_repo: Path, isolated_plugin_data: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, fast_git_repo: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """0026-c3 (R2): is_existing_regular_file_within_root lê 0 bytes, bloqueia links/escapes e 2ª edição faz curto-circuito RO."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     readme = fast_git_repo / "README.md"
     outside = tmp_path / "outside_dir"
     outside.mkdir()
@@ -261,23 +261,34 @@ def test_r2_stat_only_regular_file_guard_and_zero_stat_second_edit_short_circuit
     assert jit_state.has_auto_checkpoint("sess-r2-cp", "") is False
     assert jit_state.has_auto_checkpoint("sess-r2-cp", repo_key) is False
 
+    import subprocess
+
+    def _fast_git_runner(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        sub = argv[1] if len(argv) > 1 else ""
+        if sub == "rev-parse":
+            out = f"{fast_git_repo}\n" if "--show-toplevel" in argv else ("1" * 40 + "\n")
+            return subprocess.CompletedProcess(argv, 0, out, "")
+        if sub in {"write-tree", "commit-tree"}:
+            return subprocess.CompletedProcess(argv, 0, ("2" if sub == "write-tree" else "3") * 40 + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
     payload = {"conversationId": "sess-r2-cp", "workspacePaths": [str(fast_git_repo)], "toolCall": {"name": "edit_file", "args": {"Path": str(readme)}}}
-    first = cps.ensure_session_auto_checkpoint(payload, store=store)
+    first = cps.ensure_session_auto_checkpoint(payload, store=store, runner=_fast_git_runner)
     assert first["ok"] is True and first.get("created") is True
     assert jit_state.has_auto_checkpoint("sess-r2-cp", repo_key) is True
 
     monkeypatch.setattr(cps, "is_existing_regular_file_within_root", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("stat proibido na 2a edicao")))
-    second = cps.ensure_session_auto_checkpoint(payload, store=store)
+    second = cps.ensure_session_auto_checkpoint(payload, store=store, runner=_fast_git_runner)
     assert second == {"ok": True, "skipped": True, "reason": "already_taken"}
     with closing(store.connect()) as conn:
         assert [r[0] for r in conn.execute("PRAGMA integrity_check;").fetchall()] == ["ok"] and conn.execute("PRAGMA foreign_key_check;").fetchall() == []
 
 
 def test_r3_background_workflow_envelope_boundaries_mcp_content_and_stop_gate_e2e(
-    tmp_path: Path, isolated_plugin_data: Path,
+    tmp_path: Path,
 ) -> None:
     """0026-c4 (R3): dados de domínio sem status no topo nunca viram background; valida MCP content, depth=1..3, precedência terminal e Stop Gate."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     # Dados de domínio sem status terminal no topo NÃO disparam falso background
     for domain_payload in (
         {"toolResponse": {"findings": [{"status": "running"}]}},

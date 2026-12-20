@@ -141,16 +141,11 @@ def test_schema_v12_to_v13_migration_and_upsert_note_path_globs_non_clobber(tmp_
         assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
 
 
-def test_pre_tool_hook_jit_memory_injection_dedup_and_hooks_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pre_tool_hook_jit_memory_injection_dedup_and_hooks_json(tmp_path: Path) -> None:
     """0018-c6: hooks.json inclui read_file e PreToolUse injeta [PROJECT-NOTES-JIT] 1x por (sessão, note_id)."""
     hooks_cfg = json.loads((REPO_ROOT / "hooks.json").read_text(encoding="utf-8"))
     matcher_tokens = set(str(hooks_cfg["agent-engineering-suite"]["PreToolUse"][0]["matcher"]).split("|"))
     assert {"read_file", "edit_file", "write_file"}.issubset(matcher_tokens)
-
-    pdata = tmp_path / "suite_data"
-    pdata.mkdir()
-    monkeypatch.setenv("SUITE_DATA_DIR", str(pdata))
-    monkeypatch.setenv("PLUGIN_DATA", str(pdata))
 
     ws = tmp_path / "ws_jit"
     (ws / "android").mkdir(parents=True)

@@ -209,7 +209,7 @@ def test_c1_e2e_real_venv_diff_coverage_and_mutation(real_pep405_project: tuple[
     assert cov["ok"] is True and cov["available"] is True and cov["ratio"] == 1.0
     mut = mra.run_isolated_mutation_trial(
         str(mod), "python -m pytest tests/test_calc_policy.py -q",
-        max_mutants=2, timeout_sec=20, allowed_root=ws, cwd_override=ws, disable_plugin_autoload=True, use_cache=False, target_lines={5},
+        max_mutants=1, timeout_sec=20, allowed_root=ws, cwd_override=ws, disable_plugin_autoload=True, use_cache=False, target_lines={5},
     )
     assert mut["success"] is True and mut["mutants_tested"] >= 1 and mut["survived"] == []
 

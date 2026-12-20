@@ -26,6 +26,7 @@ from suite.services.jit_memory_service import (
     drain_pre_invocation_jit_blocks,
 )
 from suite.services.presence_service import PresenceCoordService
+from suite.services.project_gate_service import read_project_spec_status
 from suite.services.runtime_env_service import on_session_start_background_maintenance
 from suite.services.session_lifecycle_service import (
     enforce_pre_tool_orchestrator_mcp_guard,
@@ -100,8 +101,22 @@ def _record_hook_block(payload: dict[str, Any], gate_stage: str, result: dict[st
 _SPEC_BINDING_TOOLS = frozenset({"project_upsert_spec", "project_upsert_criterion", "project_upsert_gap", "record_review_verdict"})
 
 
+def _spec_allowed_for_active_binding(payload: dict[str, Any], eff_args: dict[str, Any], spec_id: str) -> bool:
+    """Retorna True se spec_id está 'active' no banco do projeto (ou se não há .agents/project.db)."""
+    raw_ws = str(eff_args.get("workspace") or "").strip()
+    candidates = ([raw_ws] if raw_ws else []) + _resolve_telemetry_workspaces(payload)
+    saw_store = False
+    for ws in candidates:
+        has_store, status = read_project_spec_status(ws, spec_id)
+        if has_store:
+            saw_store = True
+            if status == "active":
+                return True
+    return not saw_store
+
+
 def _capture_active_spec_from_pre_tool(payload: dict[str, Any], store: PresenceStoreAdapter) -> None:
-    """Auto-vincula active_spec_id na árvore da sessão quando uma ferramenta de spec/revisão é aprovada."""
+    """Auto-vincula ou limpa active_spec_id na árvore da sessão quando uma ferramenta de spec/revisão é aprovada."""
     conv_id = str(payload.get("conversationId") or "").strip()
     if not conv_id:
         return
@@ -117,14 +132,27 @@ def _capture_active_spec_from_pre_tool(payload: dict[str, Any], store: PresenceS
             eff_args = nested if isinstance(nested, dict) else {}
     if target_tool not in _SPEC_BINDING_TOOLS:
         return
-    if target_tool == "project_upsert_spec":
-        raw_status = str(eff_args.get("status") or "").strip().lower()
-        if raw_status and raw_status != "active":
-            return
     raw_spec = eff_args.get("spec_id") or (eff_args.get("id") if target_tool == "project_upsert_spec" else "")
     spec_id = str(raw_spec or "").strip()
-    if spec_id:
-        VerificationStoreAdapter(store).set_active_spec(conv_id, spec_id)
+    if not spec_id:
+        return
+    vstore = VerificationStoreAdapter(store)
+    if target_tool == "project_upsert_spec":
+        raw_status = str(eff_args.get("status") or "").strip().lower()
+        if raw_status in {"completed", "archived"}:
+            root_id, _ = store.get_session_identity(conv_id)
+            tree_root = root_id or conv_id
+            if str(vstore.get_tree_state(tree_root).get("active_spec_id") or "").strip() == spec_id:
+                vstore.set_active_spec(tree_root, "")
+            return
+        if raw_status and raw_status != "active":
+            return
+        if not raw_status and not _spec_allowed_for_active_binding(payload, eff_args, spec_id):
+            return
+    elif target_tool in {"project_upsert_criterion", "project_upsert_gap"}:
+        if not _spec_allowed_for_active_binding(payload, eff_args, spec_id):
+            return
+    vstore.set_active_spec(conv_id, spec_id)
 
 
 def _disarm_parent_async_wait_if_no_active_children(

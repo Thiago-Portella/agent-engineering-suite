@@ -90,10 +90,10 @@ def test_code_intel_compute_blast_radius_filters_private_dunder_and_generic_nois
 
 
 def test_blast_radius_jit_skips_test_files_without_dedup_and_filters_noise_in_prod(
-    tmp_path: Path, isolated_plugin_data: Path,
+    tmp_path: Path,
 ) -> None:
     """0031-c1: _collect_blast_radius_jit_block pula testes sem gravar dedup e filtra ruído em produção."""
-    assert isolated_plugin_data.is_dir()
+    assert tmp_path.is_dir()
     ws = tmp_path / "ws_spec0031_jit"
     (ws / "src").mkdir(parents=True)
     (ws / "tests").mkdir(parents=True)

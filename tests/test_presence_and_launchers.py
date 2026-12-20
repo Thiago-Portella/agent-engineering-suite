@@ -158,6 +158,7 @@ def test_scenario_3_peer_handshake_file_collision_subagent_tree_and_stop_notice(
         "suite.adapters.verification_state_adapter.run_silent",
         lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="1 passed in 0.01s\n", stderr=""),
     )
+    monkeypatch.setattr("suite.adapters.verification_state_adapter.run_repo_static_checks", lambda *_a, **_kw: {"ok": True, "error": ""})
     assert dispatch_mcp_tool("verify_full_suite", {"workspace": str(ws), "conv_id": "chat-A"})["ok"] is True
     assert dispatch_mcp_tool("gate_status", {"workspace": str(ws), "conv_id": "chat-A"})["dirty_code"] is False
     spec_ev = {"reachability": ["src/order_policy.py -> pytest"], "orphans_checked": True, "vision_alignment": "no_vision_doc", "e2e_evidence": "pytest full workspace pass"}

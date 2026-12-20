@@ -131,6 +131,7 @@ def _check_target_criteria_status(
     """Revalida critérios da target_spec_id mesmo que ainda não esteja com status='active'."""
     if str(target_row.get("status") or "").strip().lower() == "active":
         return []
+    target_sid = str(target_row.get("id") or "").strip() or None
     _, errs = evaluate_project_math_gates(
         active_specs=[{**target_row, "status": "active"}],
         criteria=target_criteria,
@@ -138,6 +139,7 @@ def _check_target_criteria_status(
         disk_modules=set(),
         db_modules=set(),
         spec_vision_links_by_spec=spec_vision_links_by_spec,
+        target_spec_id=target_sid,
     )
     return errs
 
@@ -154,6 +156,8 @@ def recheck_spec_approval_tx(
     target_row = conn.execute("SELECT id, scope_kind, domain_scope, rejected_alternatives, status FROM specs WHERE id = ?;", (target_spec_id,)).fetchone()
     if target_row is None:
         raise ValueError(f"Spec '{target_spec_id}' não encontrada em specs.")
+    if str(target_row["status"] or "").strip().lower() == "draft":
+        raise ValueError(f"Spec '{target_spec_id}' está em rascunho ('draft') e não pode ser aprovada.")
     active_specs = [dict(r) for r in conn.execute("SELECT id, scope_kind, domain_scope, rejected_alternatives, status FROM specs WHERE status = 'active' ORDER BY id;").fetchall()]
     active_ids = {str(s["id"]).strip() for s in active_specs if str(s.get("id") or "").strip()}
     if active_ids and target_spec_id not in active_ids:
@@ -166,6 +170,7 @@ def recheck_spec_approval_tx(
     _, failures = evaluate_project_math_gates(
         active_specs=active_specs, criteria=all_criteria, open_gaps=live_open_gaps,
         disk_modules=set(), db_modules=set(), spec_vision_links_by_spec=vision_links_by_spec,
+        target_spec_id=target_spec_id,
     )
     counts_by_spec: dict[str, int] = {}
     for crit in all_criteria:
@@ -173,8 +178,9 @@ def recheck_spec_approval_tx(
             counts_by_spec[sid] = counts_by_spec.get(sid, 0) + 1
     active_overrides: set[str] = set()
     checked_ids: set[str] = set()
-    domain_specs: list[dict[str, Any]] = list(active_specs)
-    for spec in active_specs:
+    scoped_active_specs = [s for s in active_specs if str(s["id"]).strip() == target_spec_id]
+    domain_specs: list[dict[str, Any]] = list(scoped_active_specs)
+    for spec in scoped_active_specs:
         sid = str(spec["id"]).strip()
         checked_ids.add(sid)
         has_ovr = any(matches_cohesion_override(sid, d) for d in dec_rows)
