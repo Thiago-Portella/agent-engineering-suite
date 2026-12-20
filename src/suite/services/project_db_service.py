@@ -141,9 +141,38 @@ def project_upsert_gap(
     return _WRITER.upsert_gap(workspace, gap_id=gap_id, title=title, detail=detail, spec_id=spec_id, criterion_id=criterion_id, vision_item_id=vision_item_id, blocking=blocking, target_milestone=target_milestone, status=status)
 
 
-def project_sync_modules(workspace: str = ".", *, summaries: dict[str, str] | None = None) -> dict[str, Any]:
+def _parse_module_summaries(raw: Any) -> dict[str, str] | None:
+    """Aceita dict ou JSON string de objeto para summaries em project_sync_modules."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        if not raw.strip():
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Campo 'summaries' deve ser um objeto JSON {path: resumo}.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("Campo 'summaries' deve ser um objeto JSON {path: resumo}.")
+        mapping = parsed
+    elif isinstance(raw, dict):
+        mapping = raw
+    else:
+        raise ValueError("Campo 'summaries' deve ser um objeto {path: resumo} ou JSON string de objeto.")
+    result: dict[str, str] = {}
+    for key, val in mapping.items():
+        if val is None:
+            continue
+        if isinstance(val, (bool, dict, list, tuple, set)):
+            raise ValueError(f"Resumo inválido para '{key}' em 'summaries': esperado texto escalar, recebido {type(val).__name__}.")
+        result[str(key)] = str(val)
+    return result
+
+
+def project_sync_modules(workspace: str = ".", *, summaries: dict[str, str] | str | None = None) -> dict[str, Any]:
     """Sincroniza módulos reais encontrados no disco com a tabela modules e exporta project.sql."""
-    return _WRITER.sync_modules(workspace, scan_disk_modules(workspace), summaries=summaries)
+    parsed_summaries = _parse_module_summaries(summaries)
+    return _WRITER.sync_modules(workspace, scan_disk_modules(workspace), summaries=parsed_summaries)
 
 
 def project_upsert_note(

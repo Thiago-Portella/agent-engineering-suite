@@ -2,6 +2,7 @@
 """Instrumento de voo único do repositório agent-engineering-suite (doctor e check)."""
 
 import argparse, json, os, re, sqlite3, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -192,21 +193,68 @@ def check_clean_tree_and_sqlite(snapshot: dict[str, Any] | None = None) -> list[
     return errors
 
 
+def _run_test_shard(idx: int, shard_files: list[str], run_tmp: Path) -> Any:
+    wdir, data_dir = run_tmp / f"shard_{idx}", run_tmp / f"shard_{idx}" / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    env = {
+        **os.environ, "SUITE_DATA_DIR": str(data_dir), "PLUGIN_DATA": str(data_dir),
+        "HYPOTHESIS_STORAGE_DIRECTORY": str(wdir / "hypothesis_storage"),
+        "PYTHONPYCACHEPREFIX": str(wdir / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1",
+    }
+    cmd = [
+        sys.executable, "-B", "-m", "pytest", "-p", "hypothesis.extra.pytestplugin",
+        "-p", "no:cacheprovider", "--basetemp", str(wdir / "pytest_tmp"), "-q", "--durations=10",
+        *(str(ROOT / rel) for rel in shard_files),
+    ]
+    return run_silent(cmd, cwd=wdir, env=env, timeout=300.0)
+
+
+def _estimate_test_weight(rel: str) -> int:
+    text = (ROOT / rel).read_text(encoding="utf-8", errors="ignore")
+    heavy_hits = sum(text.count(tok) for tok in ("subprocess", "run_silent", "fast_git_repo", "EnvBuilder", "run_isolated_mutation_trial"))
+    return len(text) + heavy_hits * 25000
+
+
 def run_all_tests() -> int:
+    test_files = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("test_*.py"))
+    if not test_files:
+        print("[CHECK FAIL] Nenhum arquivo tests/test_*.py encontrado.")
+        return 1
     run_tmp = Path(os.environ.get("SUITE_DATA_DIR") or tempfile.gettempdir()) / "suite_test_runner"
     run_tmp.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "HYPOTHESIS_STORAGE_DIRECTORY": str(run_tmp / "hypothesis_storage"), "PYTHONPYCACHEPREFIX": str(run_tmp / "pycache"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"}
+    n_workers = min(2, max(1, os.cpu_count() or 2), len(test_files))
+    weighted = sorted(((_estimate_test_weight(rel), rel) for rel in test_files), key=lambda item: (-item[0], item[1]))
+    shards: list[list[str]] = [[] for _ in range(n_workers)]
+    loads = [0] * n_workers
+    for weight, rel in weighted:
+        tgt = min(range(n_workers), key=loads.__getitem__)
+        shards[tgt].append(rel)
+        loads[tgt] += weight
+    for shard in shards:
+        shard.sort()
     t0 = time.time()
-    cmd = [sys.executable, "-B", "-m", "pytest", "-p", "hypothesis.extra.pytestplugin", "-p", "no:cacheprovider", str(ROOT / "tests"), "-q", "--durations=5"]
-    proc = run_silent(cmd, cwd=run_tmp, env=env, timeout=300.0)
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        results = [fut.result() for fut in [pool.submit(_run_test_shard, idx, shard, run_tmp) for idx, shard in enumerate(shards)]]
     elapsed = time.time() - t0
-    if proc.stdout:
-        print(proc.stdout, end="")
-    if proc.stderr and proc.returncode != 0:
-        print(proc.stderr, file=sys.stderr, end="")
-    if proc.returncode != 0:
-        return proc.returncode
-    speed_errs = evaluate_pytest_durations_output(proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=40.0, elapsed_sec=elapsed)
+    first_rc, total_passed = 0, 0
+    for idx, proc in enumerate(results):
+        print(f"--- shard {idx} ({len(shards[idx])} arquivos) ---")
+        if proc.stdout:
+            print(proc.stdout, end="")
+            if matches := re.findall(r"(\d+)\s+passed\b", proc.stdout):
+                total_passed += int(matches[-1])
+        if proc.stderr and proc.returncode != 0:
+            print(proc.stderr, file=sys.stderr, end="")
+        if proc.returncode != 0 and first_rc == 0:
+            first_rc = proc.returncode
+    if first_rc != 0:
+        return first_rc
+    speed_errs: list[str] = []
+    for proc in results:
+        speed_errs.extend(evaluate_pytest_durations_output(proc.stdout, max_single_test_sec=4.0, max_total_suite_sec=40.0, elapsed_sec=elapsed))
+    if elapsed > 40.0 and not any("Suíte completa levou" in e for e in speed_errs):
+        speed_errs.extend(evaluate_pytest_durations_output("", max_single_test_sec=4.0, max_total_suite_sec=40.0, elapsed_sec=elapsed))
+    print(f"[PARALLEL PYTEST] {total_passed} passed em {n_workers} shards concluídos em {elapsed:.2f}s")
     for serr in speed_errs:
         print(serr)
     return 1 if speed_errs else 0

@@ -345,14 +345,21 @@ def test_c2_mcp_plugin_root_guard_mutating_vs_readonly(tmp_path: Path, monkeypat
         ("record_review_verdict", {"reviewer_role": "spec-reviewer", "verdict": "APPROVED"}, "workspace"),
         ("verify_full_suite", {}, "workspace"), ("telemetry_migrate_jsonl", {}, "project_dir"),
     ]
-    for bad_ws in (None, "", ".", "./", ".\\"):
-        for tool_name, base_args, key in mutating_cases:
+    ro_cases: list[tuple[str, dict[str, Any], str]] = [
+        ("project_query", {"sql": "SELECT 1"}, "workspace"), ("gate_status", {"conv_id": None}, "workspace"), ("presence_status", {"conv_id": None}, "workspace"),
+        ("tasks_ready", {"feature": "f"}, "workspace"), ("tasks_status", {"feature": "f"}, "workspace"), ("tmp_clean", {"dry_run": True}, "workspace"),
+        ("session_bundle", {"action": "read", "session_id": "s"}, "workspace"), ("workspace_checkpoint", {"action": "list"}, "workspace"),
+        ("workspace_checkpoint", {"action": None}, "workspace"), ("workspace_doctor", {}, "workspace"), ("telemetry_scan", {}, "project_dir"),
+        ("telemetry_verify", {}, "project_dir"), ("code_intel", {"mode": "repo_map"}, "workspace"),
+        ("run_mutation_check", {"target_file": "src/mod.py", "test_command": "pytest"}, "workspace"),
+    ]
+    for bad_ws in (None, "", ".", "./", ".\\", "./.", ".\\."):
+        for tool_name, base_args, key in (*mutating_cases, *ro_cases):
             with pytest.raises(ValueError, match=f"exige '{key}' explícito"):
                 mcp_server.dispatch_mcp_tool(tool_name, dict(base_args) if bad_ws is None else {**base_args, key: bad_ws})
             if bad_ws is None:
                 with pytest.raises(ValueError, match=f"exige '{key}' explícito"):
                     mcp_server.dispatch_mcp_tool(tool_name, {**base_args, key: None})
-
     cap: list[tuple[str, Any]] = []
     for attr, fn in (
         ("dispatch_project_tool", lambda n, a: (cap.append((n, a["workspace"])), {"ok": True})[1]),
@@ -368,36 +375,31 @@ def test_c2_mcp_plugin_root_guard_mutating_vs_readonly(tmp_path: Path, monkeypat
         ("submit_review_verdict", lambda ws, cid, *a, **kw: (cap.append(("record_review_verdict", (ws, cid))), {"ok": True})[1]),
         ("tasks_complete", lambda ws, *a, **kw: (cap.append(("tasks_complete", ws)), {"ok": True})[1]),
         ("telemetry_migrate", lambda p, purge: (cap.append(("telemetry_migrate_jsonl", p)), {"ok": True})[1]),
+        ("run_incremental_mutation_check", lambda tf, tc, max_mutants=12, fast=False, workspace="": (cap.append(("run_mutation_check", workspace)), {"ok": True})[1]),
     ):
         monkeypatch.setattr(mcp_server, attr, fn)
     monkeypatch.setattr(mcp_server.PresenceCoordService, "get_workspace_status", lambda self, ws, cid: (cap.append(("presence_status", (ws, cid))), {"ok": True})[1])
     monkeypatch.setattr(cks, "dispatch_checkpoint_tool", lambda a: (cap.append(("workspace_checkpoint", (a["workspace"], a.get("action")))), {"ok": True})[1])
     monkeypatch.setattr(cis, "run_code_intel", lambda ws, **kw: (cap.append(("code_intel", ws)), {"ok": True})[1])
-
     ext = str(tmp_path)
     for name, a in (
-        ("project_query", {"workspace": None, "sql": "SELECT 1"}),
-        ("gate_status", {"workspace": None, "conv_id": None}), ("gate_status", {"workspace": ".", "conv_id": "c-1"}),
-        ("presence_status", {"workspace": None, "conv_id": None}), ("presence_status", {"workspace": ".", "conv_id": "p-1"}),
-        ("tasks_ready", {"workspace": None, "feature": "f"}), ("tasks_status", {"workspace": None, "feature": "f"}),
-        ("tmp_clean", {"workspace": None, "dry_run": True}), ("session_bundle", {"workspace": None, "action": "read", "session_id": "s"}),
-        ("workspace_checkpoint", {"workspace": None, "action": "list"}), ("workspace_checkpoint", {"workspace": None, "action": None}),
-        ("workspace_doctor", {"workspace": None}), ("telemetry_scan", {"project_dir": None}), ("telemetry_verify", {"project_dir": None}),
-        ("code_intel", {"workspace": None, "mode": "repo_map"}),
-        ("project_init", {"workspace": ext}), ("verify_full_suite", {"workspace": ext, "conv_id": None}),
-        ("verify_full_suite", {"workspace": ext, "conv_id": "v-1"}),
+        *((n, {**b, k: ext}) for n, b, k in ro_cases), ("project_init", {"workspace": ext}),
+        ("verify_full_suite", {"workspace": ext, "conv_id": None}), ("verify_full_suite", {"workspace": ext, "conv_id": "v-1"}),
         ("record_review_verdict", {"workspace": ext, "conv_id": None, "reviewer_role": "spec-reviewer", "verdict": "APPROVED"}),
         ("record_review_verdict", {"workspace": ext, "conv_id": "r-1", "reviewer_role": "spec-reviewer", "verdict": "APPROVED"}),
-        ("tasks_complete", {"workspace": ext, "feature": "f", "subtask_id": "s1"}),
-        ("tmp_clean", {"workspace": ext, "dry_run": False}), ("session_bundle", {"workspace": ext, "action": "init", "session_id": "s1"}),
-        ("workspace_checkpoint", {"workspace": ext, "action": "save"}), ("telemetry_migrate_jsonl", {"project_dir": ext}),
+        ("tasks_complete", {"workspace": ext, "feature": "f", "subtask_id": "s1"}), ("tmp_clean", {"workspace": ext, "dry_run": False}),
+        ("session_bundle", {"workspace": ext, "action": "init", "session_id": "s1"}), ("workspace_checkpoint", {"workspace": ext, "action": "save"}),
+        ("telemetry_migrate_jsonl", {"project_dir": ext}),
     ):
         assert mcp_server.dispatch_mcp_tool(name, a)["ok"] is True
-
-    assert ("project_query", ".") in cap and ("presence_status", (".", "")) in cap and ("presence_status", (".", "p-1")) in cap
-    assert ("gate_status", (".", "default")) in cap and ("gate_status", (".", "c-1")) in cap
+    assert ("project_query", ext) in cap and ("presence_status", (ext, "")) in cap and ("gate_status", (ext, "default")) in cap and ("run_mutation_check", ext) in cap
     assert ("verify_full_suite", (ext, "default")) in cap and ("verify_full_suite", (ext, "v-1")) in cap
     assert ("record_review_verdict", (ext, "")) in cap and ("record_review_verdict", (ext, "r-1")) in cap
+    monkeypatch.chdir(tmp_path)
+    for name, a in (*((n, {**b, k: None}) for n, b, k in ro_cases), ("gate_status", {"workspace": ".", "conv_id": "c-1"}), ("presence_status", {"workspace": ".", "conv_id": "p-1"})):
+        assert mcp_server.dispatch_mcp_tool(name, a)["ok"] is True
+    assert ("project_query", ".") in cap and ("presence_status", (".", "")) in cap and ("presence_status", (".", "p-1")) in cap and ("run_mutation_check", "") in cap
+    assert ("gate_status", (".", "default")) in cap and ("gate_status", (".", "c-1")) in cap
 
 
 def test_c2_mutation_check_workspace_cli_and_tmp_adapter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -430,6 +432,7 @@ def test_c2_mutation_check_workspace_cli_and_tmp_adapter(tmp_path: Path, monkeyp
         mcp_calls.append({"target_file": target_file, "fast": fast, "workspace": workspace})
         return {"success": True}
     monkeypatch.setattr(mcp_server, "run_incremental_mutation_check", _spy_inc)
+    monkeypatch.chdir(ws)
     mcp_server.dispatch_mcp_tool("run_mutation_check", {"target_file": "src/mod.py", "test_command": "pytest", "fast": True, "workspace": str(ws)})
     mcp_server.dispatch_mcp_tool("run_mutation_check", {"target_file": "src/mod.py", "test_command": "pytest", "workspace": None})
     mcp_server.dispatch_mcp_tool("run_mutation_check", {"target_file": "src/mod.py", "test_command": "pytest", "workspace": "   "})

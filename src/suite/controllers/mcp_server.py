@@ -47,16 +47,23 @@ def _resolve_mcp_workspace(
     key: str = "workspace",
     mutating: bool = False,
 ) -> str:
-    """Saneia workspace=None e bloqueia fail-closed escrita MCP acidental em $PLUGIN_ROOT."""
+    """Saneia workspace=None e bloqueia fail-closed acesso MCP acidental em $PLUGIN_ROOT."""
     raw_val = args.get(key)
     raw = "" if raw_val is None else str(raw_val).strip()
-    if mutating and (not raw or raw in {".", "./", ".\\"}):
+    norm_raw = raw.replace("\\", "/")
+    is_dot = not raw or (not Path(norm_raw).is_absolute() and Path(norm_raw).as_posix() == ".")
+    if is_dot:
         cwd_res = Path.cwd().resolve()
         plugin_root_res = Path(__file__).resolve().parents[3]
         if cwd_res.is_relative_to(plugin_root_res):
+            if mutating:
+                raise ValueError(
+                    f"Ferramenta MCP mutável '{tool_name}' exige '{key}' explícito (caminho absoluto do projeto alvo); "
+                    f"default '.' apontaria para o diretório do plugin ('{plugin_root_res}') e quebraria o auto-updater."
+                )
             raise ValueError(
-                f"Ferramenta MCP mutável '{tool_name}' exige '{key}' explícito (caminho absoluto do projeto alvo); "
-                f"default '.' apontaria para o diretório do plugin ('{plugin_root_res}') e quebraria o auto-updater."
+                f"Ferramenta MCP '{tool_name}' exige '{key}' explícito (caminho absoluto do projeto alvo); "
+                f"default '.' apontaria para o diretório do plugin ('{plugin_root_res}') e vazaria contexto do próprio plugin."
             )
     return raw or "."
 
@@ -65,7 +72,8 @@ def dispatch_code_intel(args: dict[str, Any]) -> dict[str, Any]:
     """Despacha argumentos unificados de code_intel (MCP e CLI) para code_intel_service."""
     from suite.services.code_intel_service import run_code_intel
 
-    workspace = _resolve_mcp_workspace("code_intel", args, mutating=False)
+    raw_ws = args.get("workspace")
+    workspace = "." if raw_ws is None else (str(raw_ws).strip() or ".")
     mode_raw = "repo_map" if args.get("mode") is None else str(args["mode"]).replace("-", "_")
     symbol = "" if args.get("symbol") is None else str(args["symbol"])
     file_path = "" if args.get("file_path") is None else str(args["file_path"]).strip()
@@ -119,13 +127,14 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ws = _resolve_mcp_workspace(name, args, mutating=False)
         return get_tree_gate_status(ws, str(args.get("conv_id") or "default"))
     if name == "run_mutation_check":
+        resolved_ws = _resolve_mcp_workspace(name, args, mutating=False)
         mut_kwargs: dict[str, Any] = {"max_mutants": int(args.get("max_mutants", 12))}
         sig_params = inspect.signature(run_incremental_mutation_check).parameters
         if "fast" in sig_params:
             mut_kwargs["fast"] = bool(args.get("fast", False))
         if "workspace" in sig_params:
             raw_ws = args.get("workspace")
-            mut_kwargs["workspace"] = _resolve_mcp_workspace(name, args, mutating=False) if (raw_ws is not None and str(raw_ws).strip()) else ""
+            mut_kwargs["workspace"] = resolved_ws if (raw_ws is not None and str(raw_ws).strip()) else ""
         return run_incremental_mutation_check(str(args["target_file"]), str(args["test_command"]), **mut_kwargs)
     if name == "telemetry_scan":
         return telemetry_scan(_resolve_mcp_workspace(name, args, key="project_dir", mutating=False))
@@ -180,7 +189,8 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             summary=args.get("summary"),
         )
     if name == "code_intel":
-        return dispatch_code_intel(args)
+        ws = _resolve_mcp_workspace(name, args, mutating=False)
+        return dispatch_code_intel({**args, "workspace": ws})
     if name == "workspace_checkpoint":
         from suite.services.checkpoint_service import dispatch_checkpoint_tool
         action = str(args.get("action") or "").strip().lower()
