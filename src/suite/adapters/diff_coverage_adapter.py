@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import json, os, tempfile
+import json, os, sqlite3, tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -174,61 +174,58 @@ def _norm_cov_path(raw: str | Path, root_res: Path) -> str:
     return str(resolved.resolve(strict=False)).replace("\\", "/").casefold()
 
 
+def _decode_cov_numbits(blob: Any) -> set[int] | None:
+    if not isinstance(blob, (bytes, bytearray, memoryview)): return None
+    return {ln for bi, bv in enumerate(bytes(blob)) if bv for bit in range(8) if (bv & (1 << bit)) and (ln := bi * 8 + bit) > 0}
+
+
 def _try_read_dot_coverage_lines(
-    ws_root: Path,
-    filtered_diff_exec: Mapping[str, set[int]],
-    suite_start_ts: float,
+    ws_root: Path, filtered_diff_exec: Mapping[str, set[int]], suite_start_ts: float
 ) -> dict[str, set[int]] | None:
-    """Lê linhas executadas de `.coverage` fresco se cobrir todos os arquivos elegíveis do diff."""
-    if not filtered_diff_exec:
-        return None
+    """Lê linhas executadas de `.coverage` SQLite fresco (stdlib) se cobrir todos os arquivos elegíveis do diff."""
+    if not filtered_diff_exec: return None
     root_res = Path(ws_root).resolve()
     cov_path = root_res / ".coverage"
     try:
-        if not cov_path.is_file() or not cov_path.resolve(strict=False).is_relative_to(root_res):
-            return None
-        if cov_path.stat().st_mtime < float(suite_start_ts):
+        if not cov_path.is_file() or not cov_path.resolve(strict=False).is_relative_to(root_res) or not (cov_path.stat().st_mtime >= float(suite_start_ts)):
             return None
     except OSError as exc:
         append_diagnostic_log("diff_coverage", f"Falha ao inspecionar .coverage '{cov_path}': {exc}")
         return None
+    conn: sqlite3.Connection | None = None
     try:
-        from coverage import CoverageData
-    except ImportError as exc:
-        append_diagnostic_log("diff_coverage", f"Pacote coverage indisponível para .coverage: {exc}")
-        return None
-    cov_data: Any = None
-    try:
-        cov_data = CoverageData(basename=str(cov_path))
-        cov_data.read()
-        measured_by_norm: dict[str, list[str]] = {}
-        for raw_mf in cov_data.measured_files() or ():
-            if raw_mf:
-                measured_by_norm.setdefault(_norm_cov_path(raw_mf, root_res), []).append(str(raw_mf))
-        executed_map: dict[str, set[int]] = {}
+        conn = sqlite3.connect(f"{cov_path.as_uri()}?mode=ro", uri=True, timeout=2.0)
+        measured_by_norm: dict[str, list[int]] = {}
+        for fid, raw_path in conn.execute("SELECT id, path FROM file"):
+            if isinstance(fid, int) and not isinstance(fid, bool) and raw_path:
+                measured_by_norm.setdefault(_norm_cov_path(str(raw_path), root_res), []).append(fid)
+        file_ids_by_rel: dict[str, list[int]] = {}
         for rel_posix in filtered_diff_exec:
-            matched_keys = measured_by_norm.get(_norm_cov_path(rel_posix, root_res))
-            if not matched_keys:
+            if not (matched_ids := measured_by_norm.get(_norm_cov_path(rel_posix, root_res))):
                 return None
-            hits, has_data = set(), False
-            for mkey in matched_keys:
-                if (raw_lines := cov_data.lines(mkey)) is None:
-                    continue
-                has_data = True
-                hits.update(int(x) for x in raw_lines if isinstance(x, int) and not isinstance(x, bool) and x > 0)
-            if not has_data:
-                return None
+            file_ids_by_rel[rel_posix] = matched_ids
+        meta_row = conn.execute("SELECT value FROM meta WHERE key = 'has_arcs'").fetchone()
+        has_arcs = bool(meta_row and str(meta_row[0]).strip() == "1")
+        executed_map: dict[str, set[int]] = {}
+        for rel_posix, file_ids in file_ids_by_rel.items():
+            ph = ",".join("?" * len(file_ids))
+            hits: set[int] = set()
+            if has_arcs:
+                for fno, tno in conn.execute(f"SELECT fromno, tono FROM arc WHERE file_id IN ({ph})", file_ids):
+                    hits.update(ln for ln in (fno, tno) if isinstance(ln, int) and not isinstance(ln, bool) and ln > 0)
+            else:
+                for (blob,) in conn.execute(f"SELECT numbits FROM line_bits WHERE file_id IN ({ph})", file_ids):
+                    if (decoded := _decode_cov_numbits(blob)) is None: return None
+                    hits.update(decoded)
             executed_map[rel_posix] = hits
         return executed_map
-    except Exception as exc:
+    except (sqlite3.Error, OSError, ValueError) as exc:
         append_diagnostic_log("diff_coverage", f"Falha ao ler .coverage '{cov_path}': {exc}")
         return None
     finally:
-        if cov_data is not None and hasattr(cov_data, "close"):
-            try:
-                cov_data.close()
-            except Exception as exc:
-                append_diagnostic_log("diff_coverage", f"Falha ao fechar .coverage '{cov_path}': {exc}")
+        if conn is not None:
+            try: conn.close()
+            except sqlite3.Error as exc: append_diagnostic_log("diff_coverage", f"Falha ao fechar .coverage '{cov_path}': {exc}")
 
 
 def measure_python_diff_coverage(
@@ -305,6 +302,7 @@ def measure_python_diff_coverage(
             env["PATH"] = sanitize_env_path(root_res, prepend_dirs=_python_prefix_dirs(py_exe, root_res))
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["HYPOTHESIS_STORAGE_DIRECTORY"] = str(tmp_root / "hyp")
+            env["COVERAGE_FILE"] = str(tmp_root / ".coverage")
             if should_disable_pytest_autoload(covered_sources): env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
             else: env.pop("PYTEST_DISABLE_PLUGIN_AUTOLOAD", None)
             orig_py_path = env.get("PYTHONPATH", "")

@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-import importlib
-import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-import types
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -31,50 +30,47 @@ def _completed(rc: int = 0, out: str = "2 passed in 0.01s\n", err: str = "") -> 
     return subprocess.CompletedProcess(args=["pytest"], returncode=rc, stdout=out, stderr=err)
 
 
-class _FileBackedCoverageData:
-    _MAGIC = b"SUITE_COV_V1\n"
-
-    def __init__(self, basename: str) -> None:
-        self._path = Path(basename)
-        self._lines: dict[str, list[int]] = {}
-
-    def add_lines(self, lines: dict[str, list[int]]) -> None:
-        for k, vals in lines.items():
-            self._lines.setdefault(k, []).extend(vals)
-
-    def write(self) -> None:
-        self._path.write_bytes(self._MAGIC + json.dumps(self._lines).encode("utf-8"))
-
-    def read(self) -> None:
-        raw = self._path.read_bytes()
-        if not raw.startswith(self._MAGIC):
-            raise ValueError("invalid coverage file")
-        self._lines = json.loads(raw[len(self._MAGIC) :].decode("utf-8"))
-
-    def measured_files(self) -> set[str]:
-        return set(self._lines.keys())
-
-    def lines(self, filename: str) -> list[int] | None:
-        return list(self._lines[filename]) if filename in self._lines else None
-
-    def close(self) -> None:
-        return None
+def _nums_to_numbits(nums: list[int]) -> bytes:
+    if not nums:
+        return b""
+    buf = bytearray((max(nums) // 8) + 1)
+    for ln in nums:
+        if ln >= 0:
+            buf[ln // 8] |= 1 << (ln % 8)
+    return bytes(buf)
 
 
-def _ensure_coverage_module(monkeypatch: pytest.MonkeyPatch) -> Any:
-    try:
-        return importlib.import_module("coverage")
-    except ImportError:
-        mod = types.SimpleNamespace(CoverageData=_FileBackedCoverageData)
-        monkeypatch.setitem(sys.modules, "coverage", mod)
-        return mod
-
-
-def _write_dot_coverage(cov_path: Path, lines_by_file: dict[str, list[int]], *, mtime: float, cov_mod: Any) -> None:
-    data = cov_mod.CoverageData(basename=str(cov_path))
-    data.add_lines(lines_by_file)
-    data.write()
-    data.close()
+def _write_dot_coverage(
+    cov_path: Path,
+    lines_by_file: dict[str, list[int]],
+    *,
+    mtime: float,
+    arcs_by_file: dict[str, list[tuple[int, int]]] | None = None,
+) -> None:
+    if cov_path.exists():
+        cov_path.unlink()
+    has_arcs = arcs_by_file is not None
+    with closing(sqlite3.connect(str(cov_path))) as conn:
+        conn.executescript(
+            "CREATE TABLE coverage_schema (version integer);"
+            "CREATE TABLE meta (key text, value text, unique (key));"
+            "CREATE TABLE file (id integer primary key, path text, unique (path));"
+            "CREATE TABLE context (id integer primary key, context text, unique (context));"
+            "CREATE TABLE line_bits (file_id integer, context_id integer, numbits blob, unique (file_id, context_id));"
+            "CREATE TABLE arc (file_id integer, context_id integer, fromno integer, tono integer, unique (file_id, context_id, fromno, tono));"
+        )
+        conn.execute("INSERT INTO coverage_schema (version) VALUES (7)")
+        conn.execute("INSERT INTO meta (key, value) VALUES ('has_arcs', ?)", ("1" if has_arcs else "0",))
+        conn.execute("INSERT INTO context (id, context) VALUES (1, '')")
+        source_keys = list(arcs_by_file.keys()) if has_arcs and arcs_by_file is not None else list(lines_by_file.keys())
+        for fid, fpath in enumerate(source_keys, start=1):
+            conn.execute("INSERT INTO file (id, path) VALUES (?, ?)", (fid, fpath))
+            if has_arcs and arcs_by_file is not None:
+                for fno, tno in arcs_by_file[fpath]:
+                    conn.execute("INSERT INTO arc (file_id, context_id, fromno, tono) VALUES (?, 1, ?, ?)", (fid, fno, tno))
+            elif lines_by_file[fpath]:
+                conn.execute("INSERT INTO line_bits (file_id, context_id, numbits) VALUES (?, 1, ?)", (fid, _nums_to_numbits(lines_by_file[fpath])))
+        conn.commit()
     os.utime(cov_path, (mtime, mtime))
 
 
@@ -110,15 +106,17 @@ def test_c0035_02_reuse_fresh_dot_coverage_without_subprocess_and_exact_mtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws, alpha, beta, test_f = _seed_two_file_ws(tmp_path, "cov_fresh")
-    cov_mod = _ensure_coverage_module(monkeypatch)
     tsrc = test_f.read_text(encoding="utf-8")
     rel_src, rel_map = {"tests/test_pkg.py": tsrc}, {"tests/test_pkg.py": test_f}
     diff_map = {"src/pkg/alpha_policy.py": {3, 4}, "src/pkg/beta_policy.py": {3, 4}}
     t0 = 1_700_000_500.0
 
-    # Mistura caminho absoluto em maiúsculas/barras invertidas e caminho relativo para validar normalização Windows.
+    # Bloqueia pacote 'coverage' para provar leitura 100% stdlib sqlite3 mesmo no .venv sem coverage instalado.
+    monkeypatch.setitem(sys.modules, "coverage", None)
+
+    # Mistura caminho absoluto em maiúsculas/barras invertidas e caminho relativo para validar normalização Windows + bit 0 ignorado.
     alpha_alt = str(alpha.resolve()).upper().replace("/", "\\")
-    _write_dot_coverage(ws / ".coverage", {alpha_alt: [2, 3, 4], "src/pkg/beta_policy.py": [2, 3, 4]}, mtime=t0 + 2.0, cov_mod=cov_mod)
+    _write_dot_coverage(ws / ".coverage", {alpha_alt: [0, 2, 3, 4, 17], "src/pkg/beta_policy.py": [2, 3, 4]}, mtime=t0 + 2.0)
 
     monkeypatch.setattr(dca, "run_silent", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no subprocess")))
     res = measure_python_diff_coverage(
@@ -127,6 +125,10 @@ def test_c0035_02_reuse_fresh_dot_coverage_without_subprocess_and_exact_mtime(
     assert res["ok"] is True and res["available"] is True and res["ratio"] == 1.0
     assert res["source"] == "dot_coverage" and res["covered_lines"] == 4 and res["total_lines"] == 4
     assert res["uncovered_by_file"] == {}
+    assert _try_read_dot_coverage_lines(ws, diff_map, t0) == {
+        "src/pkg/alpha_policy.py": {2, 3, 4, 17},
+        "src/pkg/beta_policy.py": {2, 3, 4},
+    }
 
     # Fronteira exata mtime == suite_start_ts deve aceitar .coverage (mtime >= suite_start_ts).
     os.utime(ws / ".coverage", (t0, t0))
@@ -141,8 +143,24 @@ def test_c0035_02_reuse_fresh_dot_coverage_without_subprocess_and_exact_mtime(
     )
     assert res_zero_ts["ok"] is True and res_zero_ts["source"] == "dot_coverage"
 
+    # Modo branch coverage (has_arcs='1' + tabela arc) ignora endpoints <= 0 e coleta linhas positivas.
+    _write_dot_coverage(
+        ws / ".coverage",
+        {},
+        mtime=t0 + 3.0,
+        arcs_by_file={str(alpha.resolve()): [(-1, 3), (3, 4), (4, -4)], "src/pkg/beta_policy.py": [(-1, 3), (3, 4)]},
+    )
+    res_arcs = measure_python_diff_coverage(
+        ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0
+    )
+    assert res_arcs["ok"] is True and res_arcs["source"] == "dot_coverage" and res_arcs["covered_lines"] == 4
+    assert _try_read_dot_coverage_lines(ws, diff_map, t0) == {
+        "src/pkg/alpha_policy.py": {3, 4},
+        "src/pkg/beta_policy.py": {3, 4},
+    }
+
     # Cobertura insuficiente registrada em .coverage fresco deve falhar ok=False sem rodar 2º pytest.
-    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3], str(beta.resolve()): []}, mtime=t0 + 5.0, cov_mod=cov_mod)
+    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3], str(beta.resolve()): []}, mtime=t0 + 5.0)
     res_low = measure_python_diff_coverage(
         ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0
     )
@@ -155,7 +173,6 @@ def test_c0035_02_fail_closed_fallback_when_stale_partial_corrupt_no_ts_or_custo
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws, alpha, beta, test_f = _seed_two_file_ws(tmp_path, "cov_fallback")
-    cov_mod = _ensure_coverage_module(monkeypatch)
     tsrc = test_f.read_text(encoding="utf-8")
     rel_src, rel_map = {"tests/test_pkg.py": tsrc}, {"tests/test_pkg.py": test_f}
     diff_map = {"src/pkg/alpha_policy.py": {3, 4}, "src/pkg/beta_policy.py": {3, 4}}
@@ -178,23 +195,23 @@ def test_c0035_02_fail_closed_fallback_when_stale_partial_corrupt_no_ts_or_custo
     assert r_missing["ok"] is True and "source" not in r_missing and len(subproc_calls) == 1
 
     # 2. Antigo (mtime < suite_start_ts)
-    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4], str(beta.resolve()): [3, 4]}, mtime=t0 - 1.0, cov_mod=cov_mod)
+    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4], str(beta.resolve()): [3, 4]}, mtime=t0 - 1.0)
     r_stale = measure_python_diff_coverage(ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0)
     assert r_stale["ok"] is True and "source" not in r_stale and len(subproc_calls) == 2
 
     # 3. Parcial (falta beta_policy.py)
-    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4]}, mtime=t0 + 1.0, cov_mod=cov_mod)
+    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4]}, mtime=t0 + 1.0)
     r_partial = measure_python_diff_coverage(ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0)
     assert r_partial["ok"] is True and "source" not in r_partial and len(subproc_calls) == 3
 
-    # 4. Corrompido
+    # 4. Corrompido (não-SQLite)
     (ws / ".coverage").write_bytes(b"corrupt-non-sqlite-header")
     os.utime(ws / ".coverage", (t0 + 2.0, t0 + 2.0))
     r_corrupt = measure_python_diff_coverage(ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0)
     assert r_corrupt["ok"] is True and "source" not in r_corrupt and len(subproc_calls) == 4
 
     # 5. Fresco e completo, mas suite_start_ts=None -> não reutiliza .coverage
-    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4], str(beta.resolve()): [3, 4]}, mtime=t0 + 3.0, cov_mod=cov_mod)
+    _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [3, 4], str(beta.resolve()): [3, 4]}, mtime=t0 + 3.0)
     r_no_ts = measure_python_diff_coverage(ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=None)
     assert r_no_ts["ok"] is True and "source" not in r_no_ts and len(subproc_calls) == 5
 
@@ -210,46 +227,41 @@ def test_c0035_02_fail_closed_fallback_when_stale_partial_corrupt_no_ts_or_custo
     )
     assert r_runner["ok"] is True and "source" not in r_runner and explicit_calls == [1]
 
-    # 7. Pacote coverage ausente (ImportError) -> degrada para subprocesso
-    with monkeypatch.context() as mc:
-        mc.setitem(sys.modules, "coverage", None)
-        r_no_pkg = measure_python_diff_coverage(ws, diff_map, rel_src, rel_map, py_exe=sys.executable, suite_start_ts=t0)
-    assert r_no_pkg["ok"] is True and "source" not in r_no_pkg and len(subproc_calls) == 7
+    # 7. SQLite sem tabela file e line_bits com numbits inválido (não-blob) -> fail-closed
+    cov_path = ws / ".coverage"
+    cov_path.unlink()
+    with closing(sqlite3.connect(str(cov_path))) as conn:
+        conn.execute("CREATE TABLE unrelated (x integer)")
+        conn.commit()
+    os.utime(cov_path, (t0 + 4.0, t0 + 4.0))
+    assert _try_read_dot_coverage_lines(ws, {"src/pkg/alpha_policy.py": {3, 4}}, t0) is None
 
-    # 8. Helper direto com diff vazio, stub com lines=None/valores inválidos/close erro e OSError em stat
+    _write_dot_coverage(cov_path, {str(alpha.resolve()): [3, 4]}, mtime=t0 + 5.0)
+    with closing(sqlite3.connect(str(cov_path))) as conn:
+        conn.execute("UPDATE line_bits SET numbits = 'not-a-blob' WHERE file_id = 1")
+        conn.commit()
+    os.utime(cov_path, (t0 + 5.0, t0 + 5.0))
+    assert _try_read_dot_coverage_lines(ws, {"src/pkg/alpha_policy.py": {3, 4}}, t0) is None
+
+    # 8. Helper direto com diff vazio, erro em close() e OSError em stat()
     assert _try_read_dot_coverage_lines(ws, {}, t0) is None
+    _write_dot_coverage(cov_path, {str(alpha.resolve()): [3, 4]}, mtime=t0 + 6.0)
+    real_connect = sqlite3.connect
 
-    class _StubCovData:
-        def __init__(self, basename: str, *, mode: str = "filter") -> None:
-            self._mode = mode
-            self.closed = False
+    class _CloseErrConn:
+        def __init__(self, inner: sqlite3.Connection) -> None:
+            self._inner = inner
 
-        def read(self) -> None:
-            return None
-
-        def measured_files(self) -> set[str]:
-            return {"", str(alpha.resolve())}
-
-        def lines(self, filename: str) -> list[Any] | None:
-            if self._mode == "none":
-                return None
-            return [True, False, 0, -3, 3, 4]
+        def execute(self, *a: Any, **kw: Any) -> sqlite3.Cursor:
+            return self._inner.execute(*a, **kw)
 
         def close(self) -> None:
-            self.closed = True
-            if self._mode == "close_err":
-                raise OSError("close failed")
+            self._inner.close()
+            raise sqlite3.OperationalError("close failed")
 
-    stub_none = types.SimpleNamespace(CoverageData=lambda basename: _StubCovData(basename, mode="none"))
     with monkeypatch.context() as mc:
-        mc.setitem(sys.modules, "coverage", stub_none)
-        assert _try_read_dot_coverage_lines(ws, {"src/pkg/alpha_policy.py": {3, 4}}, t0) is None
-
-    stub_filter = types.SimpleNamespace(CoverageData=lambda basename: _StubCovData(basename, mode="close_err"))
-    with monkeypatch.context() as mc:
-        mc.setitem(sys.modules, "coverage", stub_filter)
-        got = _try_read_dot_coverage_lines(ws, {"src/pkg/alpha_policy.py": {3, 4}}, t0)
-    assert got == {"src/pkg/alpha_policy.py": {3, 4}}
+        mc.setattr(dca.sqlite3, "connect", lambda *a, **kw: _CloseErrConn(real_connect(*a, **kw)))
+        assert _try_read_dot_coverage_lines(ws, {"src/pkg/alpha_policy.py": {3, 4}}, t0) == {"src/pkg/alpha_policy.py": {3, 4}}
 
     orig_stat = Path.stat
     with monkeypatch.context() as mc:
@@ -261,7 +273,6 @@ def test_c0035_02_verify_passes_suite_start_ts_and_reuses_phase1_dot_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     ws, alpha, _, _ = _seed_two_file_ws(tmp_path, "verify_dotcov_e2e")
-    cov_mod = _ensure_coverage_module(monkeypatch)
     fixed_start = 1_700_100_000.0
     events: list[str] = []
 
@@ -271,7 +282,7 @@ def test_c0035_02_verify_passes_suite_start_ts_and_reuses_phase1_dot_coverage(
 
     def _fake_plain_suite(*_a: Any, **_kw: Any) -> subprocess.CompletedProcess[str]:
         events.append("phase1_suite")
-        _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [2, 3, 4]}, mtime=fixed_start + 1.0, cov_mod=cov_mod)
+        _write_dot_coverage(ws / ".coverage", {str(alpha.resolve()): [2, 3, 4]}, mtime=fixed_start + 1.0)
         return _completed(0, "2 passed in 0.01s\n")
 
     monkeypatch.setattr(vsa.time, "time", _fake_time)

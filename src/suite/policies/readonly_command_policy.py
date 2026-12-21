@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 
 from suite.policies.smoke_execution_policy import SAFE_PY_INIT_FLAGS, tokenize_smoke_cmd, validate_pytest_readonly_args, validate_smoke_cmd_tokens
 
@@ -70,6 +71,28 @@ def _is_safe_git_dir_arg(dir_arg: str) -> bool:
     return not (":" in dir_arg and (dir_arg.count(":") != 1 or not _WIN_DRIVE_PREFIX_RE.match(dir_arg)))
 
 
+def _norm_abs_workspace(raw: str) -> str:
+    norm = raw.strip().replace("\\", "/")
+    if norm.startswith("//"): return ""
+    if _WIN_DRIVE_PREFIX_RE.match(norm): canon = norm.lower()
+    elif norm.startswith("/"): canon = norm
+    else: return ""
+    parts = [p for p in canon.split("/") if p]
+    if not parts or (len(parts) == 1 and parts[0].endswith(":")) or any(p.strip() in {".", ".."} for p in parts): return ""
+    return ("/" + "/".join(parts)) if canon.startswith("/") else "/".join(parts)
+
+
+def _is_safe_smoke_workspace(val: str, allowed_workspaces: tuple[str, ...] = ()) -> bool:
+    if _is_safe_rel_workspace(val): return True
+    if not allowed_workspaces or not _is_safe_git_dir_arg(val) or any(c in val for c in "%*?"): return False
+    norm_val = _norm_abs_workspace(val)
+    if not norm_val: return False
+    return any(
+        bool(norm_aw := _norm_abs_workspace(aw)) and (norm_val == norm_aw or norm_val.startswith(norm_aw + "/"))
+        for aw in allowed_workspaces
+    )
+
+
 def _parse_suite_or_python_head(tokens: list[str]) -> tuple[str, list[str], int]:
     idx = 1 if (tokens and tokens[0].startswith("PYTHONPATH=") and _is_safe_rel_workspace(tokens[0][11:])) else 0
     if not tokens[idx:]: return "", [], 0
@@ -92,7 +115,7 @@ def _parse_suite_or_python_head(tokens: list[str]) -> tuple[str, list[str], int]
     return "", [], 0
 
 
-def _smoke_probe_cmd_safe(args: list[str]) -> bool:
+def _smoke_probe_cmd_safe(args: list[str], allowed_workspaces: tuple[str, ...] = ()) -> bool:
     i = 0
     while i < len(args):
         flag, eq, inline_val = args[i].partition("="); low_flag = flag.lower()
@@ -101,7 +124,7 @@ def _smoke_probe_cmd_safe(args: list[str]) -> bool:
             i += 1; continue
         if low_flag not in _SMOKE_PROBE_VALUE_FLAGS: return False
         has_inline = bool(eq); val = inline_val if has_inline else (args[i + 1] if i + 1 < len(args) else ""); i += 1 if has_inline else 2
-        if not val or i > len(args) or (not has_inline and val.startswith("--")) or (low_flag == "--workspace" and not _is_safe_rel_workspace(val)): return False
+        if not val or i > len(args) or (not has_inline and val.startswith("--")) or (low_flag == "--workspace" and not _is_safe_smoke_workspace(val, allowed_workspaces)): return False
         if low_flag == "--timeout" and not _SAFE_TIMEOUT_RE.fullmatch(val): return False
         if low_flag == "--cmd" and not ((ct := tokenize_smoke_cmd(val)) and validate_smoke_cmd_tokens(ct)[0]): return False
     return True
@@ -220,7 +243,7 @@ def _is_safe_ps_pipe_stage(stage: str) -> bool:
     return True
 
 
-def _is_safe_single_readonly_command(norm: str) -> bool:
+def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, ...] = ()) -> bool:
     scanned = _scan_readonly_cmd(norm)
     if scanned is None: return False
     token_pairs, quoted_literals = scanned
@@ -239,7 +262,7 @@ def _is_safe_single_readonly_command(norm: str) -> bool:
     if _is_unsafe_batch_cmd(head_tok, norm, quoted_literals, matched): return False
     if is_git_c_head: return not _has_forbidden_unquoted_token(token_pairs[3:], allow_data_args=False, allow_quoted_literals=True)
     if head_kind == "suite-cli":
-        if not matched or (matched == "smoke-probe" and not _smoke_probe_cmd_safe(head_tail[1:])): return False
+        if not matched or (matched == "smoke-probe" and not _smoke_probe_cmd_safe(head_tail[1:], allowed_workspaces)): return False
         return not _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=(matched in {"review-verdict", "project query"}), allow_quoted_literals=False)
     if len(tokens) >= 2 and (pair := (tokens[0].lower(), tokens[1].lower())) in _RUNNER_ALLOWLIST: return _validate_runner_readonly_args(pair, tokens[2:])
     if _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=False, allow_quoted_literals=True): return False
@@ -250,7 +273,7 @@ def _is_safe_single_readonly_command(norm: str) -> bool:
     return any(clean_low == pref.strip() or clean_low.startswith(pref.rstrip() + " ") for pref in SAFE_READONLY_PREFIXES)
 
 
-def is_safe_readonly_command(cmd_line: str) -> bool:
+def is_safe_readonly_command(cmd_line: str, *, allowed_workspaces: Collection[str] | None = None) -> bool:
     """Valida de forma pura se um comando (ou pipeline PowerShell RO estrito) é seguro para agentes somente-leitura."""
     raw = cmd_line or ""
     if '\\"' in raw or "\\'" in raw or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or (c.isspace() and c != " ") or c in _UNSAFE_UNICODE_PUNCT for c in raw): return False
@@ -259,7 +282,8 @@ def is_safe_readonly_command(cmd_line: str) -> bool:
     if BACKTICK_OR_SUBSHELL_RE.search(norm): return False
     stages = _split_unquoted_pipe_stages(norm)
     if stages is None: return False
-    if not _is_safe_single_readonly_command(stages[0]): return False
+    ws_tuple = tuple(str(w) for w in (allowed_workspaces or ()) if str(w).strip())
+    if not _is_safe_single_readonly_command(stages[0], ws_tuple): return False
     return all(_is_safe_ps_pipe_stage(st) for st in stages[1:])
 
 
@@ -278,11 +302,11 @@ def _extract_head_token(norm: str) -> str:
     return ""
 
 
-def diagnose_readonly_command_block(cmd_line: str) -> str:
+def diagnose_readonly_command_block(cmd_line: str, *, allowed_workspaces: Collection[str] | None = None) -> str:
     """Retorna dica acionável curta quando comando bloqueado usa launcher .cmd/.bat do suite-cli com meta batch."""
     raw = cmd_line or ""
     norm = " ".join(raw.strip().split())
-    if not norm or is_safe_readonly_command(raw): return ""
+    if not norm or is_safe_readonly_command(raw, allowed_workspaces=allowed_workspaces): return ""
     head = _extract_head_token(norm)
     base = head.replace("\\", "/").rsplit("/", 1)[-1].rstrip(". ").lower()
     return _BATCH_BLOCK_HINT if base in {"suite-cli.cmd", "suite-cli.bat"} and _BATCH_HINT_META_RE.search(norm) else ""

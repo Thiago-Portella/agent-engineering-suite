@@ -119,8 +119,9 @@ def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter |
             return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: agente '{agent_role}' é proibido de chamar '{tool_name}'."}
         if tool_name == "run_command":
             cmd_line = str(args.get("CommandLine") or args.get("command") or "")
-            if not is_safe_readonly_command(cmd_line):
-                hint = diagnose_readonly_command_block(cmd_line)
+            allowed_ws = tuple(dict.fromkeys(p for p in (*workspaces, ws_canon) if p)) if workspaces else ()
+            if not is_safe_readonly_command(cmd_line, allowed_workspaces=allowed_ws):
+                hint = diagnose_readonly_command_block(cmd_line, allowed_workspaces=allowed_ws)
                 return {"decision": "deny", "reason": f"SANDBOX SOMENTE-LEITURA: comando mutável/destrutivo bloqueado para '{agent_role}'.{hint}"}
         if tool_name == "call_mcp_tool" or tool_name.startswith("mcp_"):
             extracted = extract_mcp_server_and_tool(tool_name, args)

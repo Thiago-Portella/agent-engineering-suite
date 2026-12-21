@@ -284,7 +284,7 @@ def run_isolated_mutation_trial(
             hyp_dir.mkdir(parents=True, exist_ok=True)
             mut_file.write_text(mutant["mutated_code"], encoding="utf-8")
             (tmp_root / "sitecustomize.py").write_text(build_sitecustomize_source(target_names, mut_file), encoding="utf-8")
-            mut_env = {**base_env, "HYPOTHESIS_STORAGE_DIRECTORY": str(hyp_dir), "PYTHONPATH": f"{tmp_root}{os.pathsep}{orig_py_path}" if orig_py_path else str(tmp_root)}
+            mut_env = {**base_env, "COVERAGE_FILE": str(tmp_root / ".coverage"), "HYPOTHESIS_STORAGE_DIRECTORY": str(hyp_dir), "PYTHONPATH": f"{tmp_root}{os.pathsep}{orig_py_path}" if orig_py_path else str(tmp_root)}
             try:
                 proc = effective_runner(argv, cwd=run_cwd, env=mut_env, timeout=float(timeout_sec)) if pass_env else effective_runner(argv, cwd=run_cwd, timeout=float(timeout_sec))
             except OSError as exc:

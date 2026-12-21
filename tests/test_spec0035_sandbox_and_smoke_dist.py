@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,9 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.repo_root_adapter import resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable
 from suite.adapters.smoke_probe_adapter import _resolve_workspace_tokens, execute_isolated_smoke_probe
 from suite.policies.readonly_command_policy import (
@@ -21,10 +25,14 @@ from suite.policies.readonly_command_policy import (
     SAFE_READONLY_PREFIXES,
     _has_forbidden_unquoted_token,
     _is_safe_ps_pipe_stage,
+    _is_safe_smoke_workspace,
+    _norm_abs_workspace,
     _split_unquoted_pipe_stages,
+    diagnose_readonly_command_block,
     is_safe_readonly_command,
 )
 from suite.policies.smoke_execution_policy import is_safe_dist_executable_token, validate_smoke_cmd_tokens
+from suite.services.verification_service import process_pre_tool_gate
 
 
 def _make_recorder() -> tuple[list[dict[str, Any]], Any]:
@@ -335,6 +343,82 @@ def test_smoke_probe_dist_adapter_physical_containment_and_real_execution(tmp_pa
 
 
 _SAFE_SEG = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789_-", min_size=1, max_size=10)
+
+
+def test_smoke_probe_absolute_workspace_containment_and_pre_tool_gate(tmp_path: Path) -> None:
+    allowed_win = (r"t:\codigos\exploramapa",)
+    allowed_posix = ("/tmp/repo",)
+
+    for cmd, ws_allow in (
+        (r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa" --cmd "python -m exploramapa.cli --help" --json', allowed_win),
+        (r'bin/suite-cli.cmd smoke-probe --workspace="T:/codigos/ExploraMapa/" --cmd "python -m exploramapa.cli --help" --json', allowed_win),
+        (r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa\sub" --cmd "python -m exploramapa.cli --help" --json', allowed_win),
+        ('bin/suite-cli smoke-probe --workspace /tmp/repo --cmd "python -m app.cli --help" --json', allowed_posix),
+        ('bin/suite-cli smoke-probe --workspace /tmp/repo/sub --cmd "python -m app.cli --help" --json', allowed_posix),
+    ):
+        assert is_safe_readonly_command(cmd, allowed_workspaces=ws_allow) is True, cmd
+        assert diagnose_readonly_command_block(cmd, allowed_workspaces=ws_allow) == "", cmd
+        # Sem allowed_workspaces explícito, caminhos absolutos continuam bloqueados (preserva contrato R3).
+        assert is_safe_readonly_command(cmd) is False, cmd
+
+    rejected = (
+        r'suite-cli.cmd smoke-probe --workspace "\\evil\share" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "//evil/share" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "../escape" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "t:\repo;rm -rf /" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa2" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa\..\outro" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa\.\sub" --cmd "python -m exploramapa.cli --help" --json',
+        r'suite-cli.cmd smoke-probe --workspace "t:\codigos\exploramapa:ads" --cmd "python -m exploramapa.cli --help" --json',
+        r'bin/suite-cli smoke-probe --workspace "t:\codigos\exploramapa\%TEMP%" --cmd "python -m exploramapa.cli --help" --json',
+        r'bin/suite-cli smoke-probe --workspace "t:\codigos\exploramapa\*" --cmd "python -m exploramapa.cli --help" --json',
+        r'bin/suite-cli smoke-probe --workspace "t:\codigos\exploramapa\?" --cmd "python -m exploramapa.cli --help" --json',
+        r'bin/suite-cli smoke-probe --workspace "/outro/dir" --cmd "python -m exploramapa.cli --help" --json',
+    )
+    for cmd in rejected:
+        assert is_safe_readonly_command(cmd, allowed_workspaces=allowed_win) is False, cmd
+
+    assert _norm_abs_workspace(r"\\evil\share") == ""
+    assert _norm_abs_workspace("/") == ""
+    assert _norm_abs_workspace("C:\\") == ""
+    assert _norm_abs_workspace("rel/dir") == ""
+    assert _norm_abs_workspace(r"T:\Codigos\ExploraMapa/") == "t:/codigos/exploramapa"
+    assert _norm_abs_workspace("/tmp/repo/") == "/tmp/repo"
+    assert _is_safe_smoke_workspace("C:\\Windows", ("C:\\",)) is False
+    assert _is_safe_smoke_workspace("/tmp/repo", ("/",)) is False
+    assert _is_safe_smoke_workspace("rel/dir", allowed_win) is True
+
+    # Fluxo real PreToolUse do spec-reviewer com workspacePaths absoluto (aceita próprio workspace, bloqueia externo/vazio).
+    ws = tmp_path / "exploramapa"
+    outside = tmp_path / "outro_repo"
+    ws.mkdir()
+    outside.mkdir()
+    repo_root, ws_canon = resolve_repo_root([str(ws)])
+    store = PresenceStoreAdapter()
+    now = time.time()
+    store.upsert_session("root-sp", repo_root, ws_canon, "m", "t", "ACTIVE", now, explicit_role="orchestrator")
+    PresenceGraphAdapter(store).record_subagent_spawn("root-sp", repo_root, now, agent_role="spec-reviewer")
+    store.upsert_session("rev-sp", repo_root, ws_canon, "m", "audit", "ACTIVE", now, explicit_role="spec-reviewer")
+
+    ok_cmd = f'suite-cli.cmd smoke-probe --workspace "{ws}" --cmd "python -m exploramapa.cli --help" --json'
+    out_cmd = f'suite-cli.cmd smoke-probe --workspace "{outside}" --cmd "python -m exploramapa.cli --help" --json'
+    res_allow = process_pre_tool_gate(
+        {"conversationId": "rev-sp", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}},
+        store=store,
+    )
+    assert res_allow.get("decision") != "deny", res_allow
+
+    res_deny_out = process_pre_tool_gate(
+        {"conversationId": "rev-sp", "workspacePaths": [str(ws)], "toolCall": {"name": "run_command", "args": {"CommandLine": out_cmd}}},
+        store=store,
+    )
+    assert res_deny_out["decision"] == "deny"
+
+    res_deny_empty = process_pre_tool_gate(
+        {"conversationId": "rev-sp", "workspacePaths": [], "toolCall": {"name": "run_command", "args": {"CommandLine": ok_cmd}}},
+        store=store,
+    )
+    assert res_deny_empty["decision"] == "deny"
 
 
 @settings(max_examples=20, deadline=None, database=None)
