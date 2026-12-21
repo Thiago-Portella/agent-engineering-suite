@@ -11,7 +11,8 @@ from suite.adapters.project_scale_config_adapter import load_project_scale_confi
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.verify_command_adapter import _PYTHON_NAMES, _is_symlink_or_reparse, _normalize_executable, guard_executable_not_in_workspace, is_trusted_project_venv_python, resolve_project_smoke_command, resolve_project_venv_python, sanitize_env_path, split_command_tokens
-from suite.policies.smoke_execution_policy import PYTEST_VALUE_FLAGS, _PYTEST_NODEID_RE, is_safe_dist_executable_token, plan_auto_smoke_command, validate_smoke_cmd_tokens
+from suite.policies.smoke_execution_policy import PYTEST_VALUE_FLAGS, _FORBIDDEN_PROJECT_CLI_FLAGS, _PYTEST_NODEID_RE, is_safe_dist_executable_token, plan_auto_smoke_command, validate_smoke_cmd_tokens
+from suite.policies.workspace_path_scope_policy import is_abs_path_candidate, is_path_within_allowed_workspaces
 _PYTHON_CLI_CANDIDATES, _NODE_CLI_CANDIDATES = ("app.py", "cli.py", "main.py"), ("bin/cli.js", "bin/index.js", "cli.js", "src/cli.js")
 _NODE_SCRIPT_EXTS, _FLAG_PATH_CHARS = frozenset({".js", ".mjs", ".cjs"}), ("..", "/", "\\", ":", '"', "'", "@")
 _KNOWN_VALUE_FLAGS = PYTEST_VALUE_FLAGS | frozenset({"-p", "-W", "-w", "-C", "-o", "-tags", "--package", "--bin", "--example", "--test", "--features", "--target", "--manifest-path", "--target-dir", "--message-format", "--workspace", "--cmd", "--timeout", "--sql"})
@@ -71,11 +72,22 @@ def _detect_node_cli_script(root: Path) -> str:
     return next((f for rel in _NODE_CLI_CANDIDATES if (f := _safe_rel_file(root, rel, allowed_exts=_NODE_SCRIPT_EXTS))), "")
 def _error_result(command: str, error: str, *, executed: bool = False, exit_code: int = 1, duration_ms: float = 0.0, isolated_cwd: str = "", stdout_excerpt: str = "", stderr_excerpt: str = "") -> dict[str, Any]:
     return {"ok": False, "executed": executed, "exit_code": exit_code, "command": command, "stdout_excerpt": stdout_excerpt, "stderr_excerpt": stderr_excerpt, "duration_ms": duration_ms, "isolated_cwd": isolated_cwd, "error": error}
-def _validate_flag_value(raw_val: str, *, tok_for_err: str) -> str:
+def _resolve_contained_abs_arg(raw_val: str, root: Path, tok_for_err: str) -> Path:
+    if not is_path_within_allowed_workspaces(raw_val, (str(root),)):
+        raise ValueError(f"smoke_cmd rejeitado: caminho absoluto fora do workspace ou inseguro ('{tok_for_err}').")
+    cand = _resolve_contained_path(Path(raw_val), root, tok_for_err)
+    if ":" in cand.name: raise ValueError(f"smoke_cmd rejeitado: ':' / NTFS ADS não permitido no nome ('{tok_for_err}').")
+    return cand
+
+def _validate_flag_value(raw_val: str, *, tok_for_err: str, root: Path | None = None, allow_contained_abs: bool = False) -> str:
     if not raw_val: return raw_val
     if raw_val.lstrip().startswith("@"): raise ValueError(f"smoke_cmd rejeitado: prefixo '@' não permitido em flag ('{tok_for_err}').")
     if '"' in raw_val or "'" in raw_val: raise ValueError(f"smoke_cmd rejeitado: aspas não permitidas em flag ('{tok_for_err}').")
-    if _has_trav(raw_val) or _is_abs(Path(raw_val.lstrip())): raise ValueError(f"smoke_cmd rejeitado: traversal '..' ou caminho absoluto não permitido em flag ('{tok_for_err}').")
+    if _has_trav(raw_val): raise ValueError(f"smoke_cmd rejeitado: traversal '..' não permitido em flag ('{tok_for_err}').")
+    if _is_abs(Path(raw_val.lstrip())) or is_abs_path_candidate(raw_val):
+        if not allow_contained_abs or root is None:
+            raise ValueError(f"smoke_cmd rejeitado: caminho absoluto não permitido em flag ('{tok_for_err}').")
+        return str(_resolve_contained_abs_arg(raw_val, root, tok_for_err))
     return raw_val
 def _special_flag_kind(flag: str, *, cargo_chk: bool, go_bld: bool, cli_ro: bool) -> str:
     if cargo_chk and flag == "--manifest-path": return "manifest"
@@ -99,22 +111,26 @@ def _resolve_special_flag(kind: str, val: str, root_res: Path, iso_res: Path, to
         raise ValueError(f"smoke_cmd rejeitado: --workspace deve apontar para '.' / raiz ('{tok}').")
     return str(root_res)
 
-def _resolve_positional_token(raw_val: str, root: Path, *, tok_for_err: str, allow_resolve_file: bool, is_pytest: bool = False) -> tuple[str, Path | None]:
+def _resolve_positional_token(
+    raw_val: str, root: Path, *, tok_for_err: str, allow_resolve_file: bool,
+    is_pytest: bool = False, allow_contained_abs: bool = False,
+) -> tuple[str, Path | None]:
     if not raw_val: return raw_val, None
     if raw_val.lstrip().startswith("@"): raise ValueError(f"smoke_cmd rejeitado: prefixo '@' não permitido em argumento ('{tok_for_err}').")
     if '"' in raw_val or "'" in raw_val: raise ValueError(f"smoke_cmd rejeitado: aspas não permitidas em argumento ('{tok_for_err}').")
+    if _has_trav(raw_val): raise ValueError(f"smoke_cmd rejeitado: traversal '..' não é permitido ('{tok_for_err}').")
+    if is_abs_path_candidate(raw_val) or _is_abs(Path(raw_val.lstrip())):
+        if allow_contained_abs: return str(_resolve_contained_abs_arg(raw_val, root, tok_for_err)), None
+        raise ValueError(f"smoke_cmd rejeitado: caminho absoluto não permitido neste argumento ('{tok_for_err}').")
     path_part, node_suffix = raw_val, ""
     if ":" in raw_val:
         if is_pytest and "::" in raw_val and "$" not in raw_val and _PYTEST_NODEID_RE.fullmatch(raw_val):
             path_part, node_suffix = raw_val.split("::", 1)
         else: raise ValueError(f"smoke_cmd rejeitado: ':' / NTFS ADS não permitido em argumento ('{tok_for_err}').")
-    if _has_trav(path_part): raise ValueError(f"smoke_cmd rejeitado: traversal '..' não é permitido ('{tok_for_err}').")
-    p_tok = Path(path_part); is_abs = _is_abs(Path(path_part.lstrip()))
-    cand = _resolve_contained_path(p_tok if is_abs else (root / p_tok), root, tok_for_err)
+    cand = _resolve_contained_path(root / Path(path_part), root, tok_for_err)
     if ":" in cand.name: raise ValueError(f"smoke_cmd rejeitado: ':' / NTFS ADS não permitido no nome ('{tok_for_err}').")
     if allow_resolve_file and cand.is_dir(): raise ValueError(f"smoke_cmd rejeitado: diretório do workspace não permitido ('{tok_for_err}').")
     is_reg = cand.is_file()
-    if is_abs and (not allow_resolve_file or not is_reg): raise ValueError(f"smoke_cmd rejeitado: caminho absoluto não permitido neste argumento ('{tok_for_err}').")
     return (f"{cand}::{node_suffix}" if node_suffix else str(cand), cand) if (allow_resolve_file and is_reg) else (raw_val, None)
 
 def _resolve_contained_dist_executable(raw_exe: str, root_res: Path) -> Path:
@@ -171,6 +187,7 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
     resolved, exp_sp, exp_fv, pend_flag, go_has_o, seen_pkg = [head], "", False, "", False, False
     for idx, raw_tok in enumerate(normalized[1:], start=1):
         tok = raw_tok.strip()
+        allow_abs_data = entry_done and (is_dist_exe or (is_py and not is_pytest and not cli_ro))
         if (cargo_chk or go_bld) and idx == 1: resolved.append(tok); continue
         if exp_sp:
             resolved.append(_resolve_special_flag(exp_sp, tok, root_res, iso_res, tok))
@@ -181,10 +198,12 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
             if go_bld and tok.startswith("--"): raise ValueError(f"smoke_cmd rejeitado: flag '--' não permitida em go build ('{tok}').")
             if "=" in tok:
                 flag, val = tok.split("=", 1)
+                if allow_abs_data and flag.lower() in _FORBIDDEN_PROJECT_CLI_FLAGS: raise ValueError(f"smoke_cmd rejeitado: flag mutável '{flag}' não é permitida.")
                 if any(ch in flag for ch in _FLAG_PATH_CHARS): raise ValueError(f"smoke_cmd rejeitado: flag inválida ('{tok}').")
                 kind = _special_flag_kind(flag, cargo_chk=cargo_chk, go_bld=go_bld, cli_ro=cli_ro)
                 if kind in {"go_c", "go_o"}: raise ValueError(f"smoke_cmd rejeitado: flag go build '{tok}' não aceita '='.")
-                resolved.append(f"{flag}={_resolve_special_flag(kind, val, root_res, iso_res, tok)}" if kind else f"{flag}={_validate_flag_value(val, tok_for_err=tok)}"); continue
+                resolved.append(f"{flag}={_resolve_special_flag(kind, val, root_res, iso_res, tok)}" if kind else f"{flag}={_validate_flag_value(val, tok_for_err=tok, root=root_res, allow_contained_abs=allow_abs_data)}"); continue
+            if allow_abs_data and tok.lower() in _FORBIDDEN_PROJECT_CLI_FLAGS: raise ValueError(f"smoke_cmd rejeitado: flag mutável '{tok}' não é permitida.")
             if any(ch in tok for ch in _FLAG_PATH_CHARS): raise ValueError(f"smoke_cmd rejeitado: flag com caminho embutido não é permitida ('{tok}').")
             resolved.append(tok)
             kind = _special_flag_kind(tok, cargo_chk=cargo_chk, go_bld=go_bld, cli_ro=cli_ro)
@@ -193,7 +212,7 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
             elif tok in _KNOWN_VALUE_FLAGS: exp_fv, pend_flag = True, tok
             continue
         if exp_fv:
-            val = _validate_flag_value(tok, tok_for_err=tok)
+            val = _validate_flag_value(tok, tok_for_err=tok, root=root_res, allow_contained_abs=(allow_abs_data and pend_flag != "-m"))
             if is_py and not is_pytest and not entry_done and pend_flag == "-m":
                 mod_low = val.strip().lower()
                 if mod_low == "pytest": is_pytest = True
@@ -203,7 +222,7 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
         if go_bld:
             _validate_flag_value(tok, tok_for_err=tok); _resolve_contained_path(root_res / tok, root_res, tok)
             seen_pkg = True; resolved.append(tok); continue
-        r_tok, r_file = _resolve_positional_token(tok, root_res, tok_for_err=tok, allow_resolve_file=(not entry_done or is_pytest), is_pytest=is_pytest)
+        r_tok, r_file = _resolve_positional_token(tok, root_res, tok_for_err=tok, allow_resolve_file=(not entry_done or is_pytest), is_pytest=is_pytest, allow_contained_abs=allow_abs_data)
         if r_file is not None:
             if _is_suite_cli_file(r_file, root_suite_cli): _assert_suite_cli_ro(normalized[idx + 1 :]); cli_ro = True
             entry_done = entry_done or (not is_pytest)
@@ -246,7 +265,7 @@ def _resolve_smoke_tokens(root: Path, cmd_override: str, stack_id: str | None) -
     if override_clean:
         try: raw_tokens = split_command_tokens(override_clean)
         except ValueError as exc: return None, override_clean, f"smoke_cmd inválido (erro de aspas/sintaxe): {exc}"
-        ok, reason = validate_smoke_cmd_tokens(raw_tokens)
+        ok, reason = validate_smoke_cmd_tokens(raw_tokens, allowed_workspaces=(str(Path(root).resolve()),))
         return (raw_tokens, " ".join(raw_tokens), "") if ok else (None, " ".join(raw_tokens) or override_clean, reason)
     meta_tokens, meta_err = resolve_project_smoke_command(root)
     if meta_err: return None, "", meta_err

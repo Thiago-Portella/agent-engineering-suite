@@ -2,6 +2,7 @@
 """Política pura de geração incremental de mutantes AST e auditoria de rigor de testes."""
 
 import ast
+import math
 import re
 from typing import Any, Iterable
 
@@ -34,6 +35,26 @@ BOOLOP_SWAPS: dict[type[ast.boolop], type[ast.boolop]] = {
     ast.Or: ast.And,
 }
 
+EPSILON_MAX_ABS: float = 1e-9
+
+EPSILON_ORDER_OPS: frozenset[type[ast.cmpop]] = frozenset({ast.Lt, ast.LtE, ast.Gt, ast.GtE})
+
+
+def _is_tiny_float_epsilon_node(node: ast.AST) -> bool:
+    """Retorna True se o nó AST for literal float finito (com +/- opcional) em (0.0, 1e-9]."""
+    val: Any
+    if isinstance(node, ast.Constant):
+        val = node.value
+    elif (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, (ast.UAdd, ast.USub))
+        and isinstance(node.operand, ast.Constant)
+    ):
+        val = node.operand.value
+    else:
+        return False
+    return type(val) is float and math.isfinite(val) and 0.0 < abs(val) <= EPSILON_MAX_ABS
+
 
 class _SingleMutantInjector(ast.NodeTransformer):
     def __init__(self, target_index: int, target_lines: frozenset[int] | None = None) -> None:
@@ -64,9 +85,15 @@ class _SingleMutantInjector(ast.NodeTransformer):
         self.generic_visit(node)
         for idx, op in enumerate(node.ops):
             op_type = type(op)
-            if op_type in CMPOP_SWAPS and self._hit(
-                node.lineno, f"{op_type.__name__} -> {CMPOP_SWAPS[op_type].__name__}"
+            if op_type not in CMPOP_SWAPS:
+                continue
+            lhs = node.left if idx == 0 else node.comparators[idx - 1]
+            rhs = node.comparators[idx]
+            if op_type in EPSILON_ORDER_OPS and (
+                _is_tiny_float_epsilon_node(lhs) or _is_tiny_float_epsilon_node(rhs)
             ):
+                continue
+            if self._hit(node.lineno, f"{op_type.__name__} -> {CMPOP_SWAPS[op_type].__name__}"):
                 node.ops[idx] = CMPOP_SWAPS[op_type]()
                 break
         return node

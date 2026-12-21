@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from suite.policies.verify_command_policy import _BLOCKED_SHELL_EXECUTABLES, _SHELL_METACHAR_SUBSTRINGS, _is_forbidden_inline_flag, _normalize_runner_basename, validate_verify_cmd_tokens
+from suite.policies.workspace_path_scope_policy import has_path_traversal, is_abs_path_candidate, is_path_within_allowed_workspaces
 
 _SMOKE_ALLOWED_RUNNERS = frozenset({"python", "python3", "py", "node", "cargo", "go", "nvgt", "suite-cli", "pytest"})
 _PYTHON_RUNNERS = frozenset({"python", "python3", "py"})
@@ -104,8 +105,18 @@ def _is_suite_cli_readonly(cli_args: list[str]) -> bool:
     return bool(cli_args) and (cli_args[0] in _SUITE_CLI_RO_SINGLE or (len(cli_args) >= 2 and (cli_args[0], cli_args[1]) in _SUITE_CLI_RO_PAIRS))
 def _is_unsafe_rel_path(tok: str) -> bool:
     return tok.lstrip().startswith(("/", "\\", "@")) or any(seg.strip() == ".." for seg in re.split(r"[/\\]", tok.partition("::")[0]))
-def _has_unsafe_smoke_args(args: list[str]) -> bool:
-    return any(any(c in t for c in ":\"'") or (t.startswith("-") and any(s in t.partition("=")[0] for s in ("..", "/", "\\", "@"))) or any(_is_unsafe_rel_path(p) for p in (t, t.partition("=")[2])) for t in args)
+def _is_unsafe_arg_part(part: str, allowed_workspaces: tuple[str, ...]) -> bool:
+    if is_abs_path_candidate(part): return not is_path_within_allowed_workspaces(part, allowed_workspaces)
+    return ":" in part or _is_unsafe_rel_path(part)
+def _has_unsafe_smoke_args(args: list[str], allowed_workspaces: tuple[str, ...] = ()) -> bool:
+    for t in args:
+        if '"' in t or "'" in t: return True
+        if t.startswith("-"):
+            flag, eq, val = t.partition("=")
+            if any(s in flag for s in ("..", "/", "\\", "@", ":")) or (allowed_workspaces and flag.lower() in _FORBIDDEN_PROJECT_CLI_FLAGS): return True
+            if eq and _is_unsafe_arg_part(val, allowed_workspaces): return True
+        elif _is_unsafe_arg_part(t, allowed_workspaces) or ("=" in t and _is_unsafe_arg_part(t.partition("=")[2], allowed_workspaces)): return True
+    return False
 
 
 def _validate_suite_cli_args(cli_args: list[str]) -> tuple[bool, str]:
@@ -205,24 +216,32 @@ def _is_safe_project_cli_module(mod_name: str) -> bool:
     )
 
 
-def _validate_project_cli_args(rest: list[str]) -> tuple[bool, str]:
-    for tok in rest:
-        if not tok or tok != tok.strip():
-            return False, "smoke_cmd rejeitado: argumento vazio ou com espaços externos em CLI Python."
-        if any(ch in _FORBIDDEN_PROJECT_CLI_CHARS for ch in tok):
-            return False, f"smoke_cmd rejeitado: caractere inseguro em argumento CLI '{tok}'."
-        parts_to_check = (tok, tok.split("=", 1)[1]) if "=" in tok else (tok,)
-        for part in parts_to_check:
-            if part.lstrip().startswith(("/", "\\")) or any(seg.strip() == ".." for seg in part.replace("\\", "/").split("/")):
-                return False, f"smoke_cmd rejeitado: caminho absoluto ou traversal '..' proibido em '{tok}'."
-        if tok.startswith("-"):
-            flag = tok.split("=", 1)[0].lower()
-            if flag in _FORBIDDEN_PROJECT_CLI_FLAGS:
-                return False, f"smoke_cmd rejeitado: flag mutável '{flag}' proibida em smoke-probe."
+def _validate_project_cli_val(val: str, tok: str, allowed_workspaces: tuple[str, ...]) -> tuple[bool, str]:
+    if any(ch != ":" and ch in _FORBIDDEN_PROJECT_CLI_CHARS for ch in val): return False, f"smoke_cmd rejeitado: caractere inseguro em argumento CLI '{tok}'."
+    if is_abs_path_candidate(val): return (True, "") if is_path_within_allowed_workspaces(val, allowed_workspaces) else (False, f"smoke_cmd rejeitado: caminho absoluto fora do workspace ou inseguro em '{tok}'.")
+    if ":" in val: return False, f"smoke_cmd rejeitado: caractere inseguro em argumento CLI '{tok}'."
+    if has_path_traversal(val): return False, f"smoke_cmd rejeitado: caminho absoluto ou traversal '..' proibido em '{tok}'."
     return True, ""
 
+def _validate_project_cli_args(rest: list[str], allowed_workspaces: tuple[str, ...] = ()) -> tuple[bool, str]:
+    for tok in rest:
+        if not tok or tok != tok.strip(): return False, "smoke_cmd rejeitado: argumento vazio ou com espaços externos em CLI Python."
+        if tok.startswith("-"):
+            flag, eq, val = tok.partition("=")
+            if flag.lower() in _FORBIDDEN_PROJECT_CLI_FLAGS: return False, f"smoke_cmd rejeitado: flag mutável '{flag.lower()}' proibida em smoke-probe."
+            if any(ch in _FORBIDDEN_PROJECT_CLI_CHARS for ch in flag) or any(s in flag for s in ("..", "/", "\\")): return False, f"smoke_cmd rejeitado: flag inválida em argumento CLI '{tok}'."
+            if eq:
+                ok, reason = _validate_project_cli_val(val, tok, allowed_workspaces)
+                if not ok: return False, reason
+        else:
+            ok, reason = _validate_project_cli_val(tok, tok, allowed_workspaces)
+            if not ok: return False, reason
+            if "=" in tok and not is_abs_path_candidate(tok):
+                ok_rhs, reason_rhs = _validate_project_cli_val(tok.split("=", 1)[1], tok, allowed_workspaces)
+                if not ok_rhs: return False, reason_rhs
+    return True, ""
 
-def _validate_python_smoke_args(normalized: list[str]) -> tuple[bool, str]:
+def _validate_python_smoke_args(normalized: list[str], allowed_workspaces: tuple[str, ...] = ()) -> tuple[bool, str]:
     raw_args = list(normalized[1:])
     args, idx = [t.strip() for t in raw_args], 0
     while idx < len(args) and args[idx].startswith("-"):
@@ -231,81 +250,67 @@ def _validate_python_smoke_args(normalized: list[str]) -> tuple[bool, str]:
             raw_mod = raw_args[idx + 1] if idx + 1 < len(raw_args) else ""
             mod = args[idx + 1].lower() if idx + 1 < len(args) else ""
             mod_args = args[idx + 2 :]
-            if mod in _SAFE_PY_SMOKE_MODULES:
-                return validate_pytest_readonly_args(mod_args) if mod == "pytest" else _validate_suite_cli_args([t.lower() for t in mod_args])
-            if _is_safe_project_cli_module(raw_mod):
-                return _validate_project_cli_args(raw_args[idx + 2 :])
+            if mod in _SAFE_PY_SMOKE_MODULES: return validate_pytest_readonly_args(mod_args) if mod == "pytest" else _validate_suite_cli_args([t.lower() for t in mod_args])
+            if _is_safe_project_cli_module(raw_mod): return _validate_project_cli_args(raw_args[idx + 2 :], allowed_workspaces)
             return False, f"smoke_cmd rejeitado: módulo Python '{mod or '(vazio)'}' fora da allowlist segura."
         if tok not in SAFE_PY_INIT_FLAGS: return False, f"smoke_cmd rejeitado: flag Python '{tok}' antes do script/módulo não é permitida."
         idx += 1
     if idx >= len(args): return False, "smoke_cmd rejeitado: Python exige script ou módulo permitido."
     target, rest = args[idx], args[idx + 1 :]
     if _has_unsafe_smoke_args([target]): return False, f"smoke_cmd rejeitado: script Python '{target}' deve ser caminho relativo seguro."
-    if _has_unsafe_smoke_args(rest): return False, "smoke_cmd rejeitado: caminho inseguro, ':' ou aspas não permitidas em argumentos Python."
+    if _has_unsafe_smoke_args(rest, allowed_workspaces): return False, "smoke_cmd rejeitado: caminho inseguro, ':' ou aspas não permitidas em argumentos Python."
     if any(_is_suite_cli_script_token(t) for t in rest): return False, "smoke_cmd rejeitado: referência ambígua a 'suite_cli.py' nos argumentos Python."
     return _validate_suite_cli_args([t.lower() for t in rest]) if _is_suite_cli_script_token(target) else (True, "")
 
-
-def _validate_runner_allowlist(normalized: list[str], runner_base: str) -> tuple[bool, str]:
+def _validate_runner_allowlist(normalized: list[str], runner_base: str, allowed_workspaces: tuple[str, ...] = ()) -> tuple[bool, str]:
     args = [t.strip() for t in normalized[1:]]
     args_low = [a.lower() for a in args]
     if runner_base == "pytest": return validate_pytest_readonly_args(args)
-    if runner_base in _PYTHON_RUNNERS: return _validate_python_smoke_args(normalized)
+    if runner_base in _PYTHON_RUNNERS: return _validate_python_smoke_args(normalized, allowed_workspaces)
     if runner_base == "cargo": return _validate_cargo_args(args)
     if runner_base == "go": return _validate_go_args(args)
-    if any(":" in a for a in args):
-        return False, f"smoke_cmd rejeitado: ':' / NTFS ADS não é permitido em argumentos de '{runner_base}'."
+    if any(":" in a for a in args): return False, f"smoke_cmd rejeitado: ':' / NTFS ADS não é permitido em argumentos de '{runner_base}'."
     if runner_base == "suite-cli": return _validate_suite_cli_args(args_low)
     if runner_base == "nvgt":
         fname = args_low[1].replace("\\", "/").rsplit("/", 1)[-1] if len(args) == 2 else ""
-        if args_low == ["--help"] or (len(args) == 2 and args[0] == "-c" and not _has_unsafe_smoke_args([args[1]]) and fname.endswith(".nvgt") and fname != ".nvgt"):
-            return True, ""
+        if args_low == ["--help"] or (len(args) == 2 and args[0] == "-c" and not _has_unsafe_smoke_args([args[1]]) and fname.endswith(".nvgt") and fname != ".nvgt"): return True, ""
         return False, "smoke_cmd rejeitado: nvgt exige exclusivamente 'nvgt -c <arquivo.nvgt>' ou 'nvgt --help'."
     if runner_base == "node": return _validate_node_smoke_args(args)
     return False, f"runner de smoke nao suportado: {runner_base}"
 
-
-def _validate_dist_smoke_tokens(normalized: list[str]) -> tuple[bool, str]:
+def _validate_dist_smoke_tokens(normalized: list[str], allowed_workspaces: tuple[str, ...] = ()) -> tuple[bool, str]:
     for idx, raw_tok in enumerate(normalized[1:], start=1):
-        if not isinstance(raw_tok, str):
-            return False, f"smoke_cmd rejeitado: argumento não-string na posição {idx}."
+        if not isinstance(raw_tok, str): return False, f"smoke_cmd rejeitado: argumento não-string na posição {idx}."
         low = raw_tok.strip().lower()
-        if any(m in raw_tok for m in _SHELL_METACHAR_SUBSTRINGS) or _is_forbidden_inline_flag(raw_tok, ""):
+        if any(m in raw_tok for m in _SHELL_METACHAR_SUBSTRINGS) or (not is_path_within_allowed_workspaces(raw_tok, allowed_workspaces) and _is_forbidden_inline_flag(raw_tok, "")):
             return False, f"smoke_cmd rejeitado: argumento inseguro '{raw_tok}' para executável em dist/."
-        if low in _BLOCKED_SMOKE_FLAGS_OR_SUBCMDS or low.startswith(_BLOCKED_SMOKE_PREFIXES):
-            return False, f"smoke_cmd rejeitado: flag/subcomando mutável '{raw_tok}' não é permitido."
-    return _validate_project_cli_args(normalized[1:])
+        if low in _BLOCKED_SMOKE_FLAGS_OR_SUBCMDS or low.startswith(_BLOCKED_SMOKE_PREFIXES): return False, f"smoke_cmd rejeitado: flag/subcomando mutável '{raw_tok}' não é permitido."
+    return _validate_project_cli_args(normalized[1:], allowed_workspaces)
 
-
-def validate_smoke_cmd_tokens(tokens: Sequence[str]) -> tuple[bool, str]:
+def validate_smoke_cmd_tokens(tokens: Sequence[str], allowed_workspaces: tuple[str, ...] = ()) -> tuple[bool, str]:
     """Valida tokens de smoke_cmd contra execução inline/shell, runners/subcomandos mutáveis e flags destrutivas."""
     normalized: Any = [] if isinstance(tokens, (str, bytes)) else (list(tokens) if isinstance(tokens, Sequence) else tokens)
     if isinstance(normalized, list) and normalized and isinstance(normalized[0], str) and is_safe_dist_executable_token(normalized[0]):
-        return _validate_dist_smoke_tokens(normalized)
-    ok, reason = validate_verify_cmd_tokens(normalized)
+        return _validate_dist_smoke_tokens(normalized, allowed_workspaces)
+    verify_tokens = [normalized[0], *("__ws_abs_path__" if isinstance(t, str) and is_path_within_allowed_workspaces(t, allowed_workspaces) else t for t in normalized[1:])] if isinstance(normalized, list) and len(normalized) > 1 and allowed_workspaces else normalized
+    ok, reason = validate_verify_cmd_tokens(verify_tokens)
     if not ok: return False, reason
     head_raw = normalized[0].strip()
-    if any(sep in head_raw for sep in ("/", "\\", ":", "..")):
-        return False, f"smoke_cmd rejeitado: executável '{normalized[0]}' deve ser nome nu sem caminho."
+    if any(sep in head_raw for sep in ("/", "\\", ":", "..")): return False, f"smoke_cmd rejeitado: executável '{normalized[0]}' deve ser nome nu sem caminho."
     runner_base = _normalize_runner_basename(head_raw)
-    if runner_base not in _SMOKE_ALLOWED_RUNNERS:
-        return False, f"smoke_cmd rejeitado: runner '{normalized[0]}' não é permitido no modo smoke somente-leitura."
+    if runner_base not in _SMOKE_ALLOWED_RUNNERS: return False, f"smoke_cmd rejeitado: runner '{normalized[0]}' não é permitido no modo smoke somente-leitura."
     in_py_init = runner_base in _PYTHON_RUNNERS
     for idx, raw_tok in enumerate(normalized[1:], start=1):
         tok = raw_tok.strip()
         low = tok.lower()
-        if _ENV_OR_ADS_RE.search(raw_tok):
-            return False, f"smoke_cmd rejeitado: expansão de ambiente ou NTFS ADS ('{raw_tok}') não é permitida."
+        if _ENV_OR_ADS_RE.search(raw_tok): return False, f"smoke_cmd rejeitado: expansão de ambiente ou NTFS ADS ('{raw_tok}') não é permitida."
         is_py_init_flag = in_py_init and tok in SAFE_PY_INIT_FLAGS
-        if not is_py_init_flag:
-            in_py_init = False
-        if not is_py_init_flag and (low in _BLOCKED_SMOKE_FLAGS_OR_SUBCMDS or low.startswith(_BLOCKED_SMOKE_PREFIXES)):
-            return False, f"smoke_cmd rejeitado: flag/subcomando mutável '{raw_tok}' não é permitido."
+        if not is_py_init_flag: in_py_init = False
+        if not is_py_init_flag and (low in _BLOCKED_SMOKE_FLAGS_OR_SUBCMDS or low.startswith(_BLOCKED_SMOKE_PREFIXES)): return False, f"smoke_cmd rejeitado: flag/subcomando mutável '{raw_tok}' não é permitido."
         if not is_py_init_flag and low == "-o":
             nxt = normalized[idx + 1].strip() if idx + 1 < len(normalized) else ""
-            if tok != "-o" or runner_base != "go" or nxt != "smoke_out":
-                return False, f"smoke_cmd rejeitado: flag de saída '{raw_tok}' não é permitida."
-    return _validate_runner_allowlist(normalized, runner_base)
+            if tok != "-o" or runner_base != "go" or nxt != "smoke_out": return False, f"smoke_cmd rejeitado: flag de saída '{raw_tok}' não é permitida."
+    return _validate_runner_allowlist(normalized, runner_base, allowed_workspaces)
 
 
 def plan_auto_smoke_command(

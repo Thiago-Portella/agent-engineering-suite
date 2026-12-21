@@ -7,6 +7,15 @@ import re
 from collections.abc import Collection
 
 from suite.policies.smoke_execution_policy import SAFE_PY_INIT_FLAGS, tokenize_smoke_cmd, validate_pytest_readonly_args, validate_smoke_cmd_tokens
+from suite.policies.workspace_path_scope_policy import (
+    WIN_DRIVE_PREFIX_RE as _WIN_DRIVE_PREFIX_RE,
+    is_safe_rel_workspace as _is_safe_rel_workspace,
+    is_safe_smoke_workspace as _is_safe_smoke_workspace,
+    normalize_abs_workspace_path,
+    resolve_smoke_cmd_scope,
+)
+
+_norm_abs_workspace = normalize_abs_workspace_path
 
 _FLAG_EQ_PREFIX_RE, _FLAG_EQ_UNSAFE_RE, _UNQUOTED_META_RE = re.compile(r"^--[A-Za-z0-9_-]+=$"), re.compile(r"""[\s;|&<>(){}$`"']"""), re.compile(r"[;|&(){}<>]")
 _SAFE_FLAG_EQ_PREFIXES = frozenset({"--format=", "--pretty=", "--regexp=", "--grep=", "--glob="})
@@ -34,14 +43,14 @@ _SAFE_PS_PIPE_FLAGS = frozenset({
     "-line", "-word", "-character", "-sum", "-average", "-maximum", "-minimum", "-allstats", "-ignorewhitespace", "-standarddeviation",
     "-descending", "-casesensitive", "-top", "-bottom", "-stable", "-culture",
 })
-_DATA_ARG_FLAGS, _GIT_DIR_META_RE, _WIN_DRIVE_PREFIX_RE = frozenset({"--summary", "--sql"}), re.compile(r"""[;|&<>(){}$`"'\x00]"""), re.compile(r"^[A-Za-z]:[/\\]")
+_DATA_ARG_FLAGS, _GIT_DIR_META_RE = frozenset({"--summary", "--sql"}), re.compile(r"""[;|&<>(){}$`"'\x00]""")
 _CARGO_RO = (frozenset({"--locked", "--offline", "--lib", "--bins", "--tests", "--all-targets", "--workspace", "--quiet", "-q", "--verbose", "-v", "--no-fail-fast", "--nocapture", "--"}), frozenset({"--package", "-p", "--bin", "--test", "--features"}))
 _JS_RO = (frozenset({"run", "--run", "--silent", "--bail", "--passWithNoTests", "--no-color", "--"}), frozenset({"--reporter", "-t", "--testNamePattern"}))
 _RUNNER_ALLOWLIST = {("go", "test"): (frozenset({"-v", "-race", "-short", "-json", "-failfast"}), frozenset({"-run", "-count", "-timeout", "-tags", "-parallel", "-mod"})), ("cargo", "check"): _CARGO_RO, ("cargo", "test"): _CARGO_RO, ("dotnet", "test"): (frozenset({"--no-build", "--no-restore", "--nologo"}), frozenset({"--filter", "--verbosity", "-v", "--configuration"})), ("npx", "vitest"): _JS_RO, ("npm", "test"): _JS_RO}
 _SAFE_REPORTERS = frozenset({"default", "basic", "verbose", "dot", "json", "junit", "tap", "tap-flat", "tree", "summary", "spec"})
 _RUNNER_VALS = {("go", "-mod"): frozenset({"readonly"}), ("npx", "--reporter"): _SAFE_REPORTERS, ("npm", "--reporter"): _SAFE_REPORTERS}
 _SMOKE_PROBE_VALUE_FLAGS = frozenset({"--workspace", "--cmd", "--timeout"})
-_PY_EXEC_RE, _SAFE_WS_RE, _SAFE_TIMEOUT_RE = re.compile(r"^(?:python[0-9.]*|py)(?:\.exe)?$", re.IGNORECASE), re.compile(r"^(?:\.|[A-Za-z0-9._-]+(?:[/\\][A-Za-z0-9._-]+)*)$"), re.compile(r"\A(?:0*[1-9]\d*(?:\.\d+)?|0+\.0*[1-9]\d*)\Z")
+_PY_EXEC_RE, _SAFE_TIMEOUT_RE = re.compile(r"^(?:python[0-9.]*|py)(?:\.exe)?$", re.IGNORECASE), re.compile(r"\A(?:0*[1-9]\d*(?:\.\d+)?|0+\.0*[1-9]\d*)\Z")
 _ABS_PATH_RE, _SUITE_CLI_PATHS, _SUITE_PY_PATHS = re.compile(r"^(?:[a-z]:/|/(?!/))"), frozenset({"suite-cli", "suite-cli.cmd", "bin/suite-cli", "./bin/suite-cli", "bin/suite-cli.cmd", "./bin/suite-cli.cmd"}), frozenset({"src/suite/controllers/suite_cli.py", "./src/suite/controllers/suite_cli.py"})
 
 
@@ -59,38 +68,12 @@ def _has_forbidden_unquoted_token(
     return False
 
 
-def _is_safe_rel_workspace(val: str) -> bool:
-    return bool(_SAFE_WS_RE.fullmatch(val)) and ".." not in val.replace("\\", "/").split("/")
-
-
 def _is_safe_git_dir_arg(dir_arg: str) -> bool:
     """Valida diretório para 'git -C <dir>' bloqueando flags, traversal, UNC, ADS e metacaracteres."""
     if not dir_arg or dir_arg != dir_arg.strip() or dir_arg.startswith("-") or _GIT_DIR_META_RE.search(dir_arg): return False
     norm = dir_arg.replace("\\", "/")
     if norm.startswith("//") or any(seg.strip() == ".." for seg in norm.split("/")): return False
     return not (":" in dir_arg and (dir_arg.count(":") != 1 or not _WIN_DRIVE_PREFIX_RE.match(dir_arg)))
-
-
-def _norm_abs_workspace(raw: str) -> str:
-    norm = raw.strip().replace("\\", "/")
-    if norm.startswith("//"): return ""
-    if _WIN_DRIVE_PREFIX_RE.match(norm): canon = norm.lower()
-    elif norm.startswith("/"): canon = norm
-    else: return ""
-    parts = [p for p in canon.split("/") if p]
-    if not parts or (len(parts) == 1 and parts[0].endswith(":")) or any(p.strip() in {".", ".."} for p in parts): return ""
-    return ("/" + "/".join(parts)) if canon.startswith("/") else "/".join(parts)
-
-
-def _is_safe_smoke_workspace(val: str, allowed_workspaces: tuple[str, ...] = ()) -> bool:
-    if _is_safe_rel_workspace(val): return True
-    if not allowed_workspaces or not _is_safe_git_dir_arg(val) or any(c in val for c in "%*?"): return False
-    norm_val = _norm_abs_workspace(val)
-    if not norm_val: return False
-    return any(
-        bool(norm_aw := _norm_abs_workspace(aw)) and (norm_val == norm_aw or norm_val.startswith(norm_aw + "/"))
-        for aw in allowed_workspaces
-    )
 
 
 def _parse_suite_or_python_head(tokens: list[str]) -> tuple[str, list[str], int]:
@@ -116,7 +99,7 @@ def _parse_suite_or_python_head(tokens: list[str]) -> tuple[str, list[str], int]
 
 
 def _smoke_probe_cmd_safe(args: list[str], allowed_workspaces: tuple[str, ...] = ()) -> bool:
-    i = 0
+    i, ws_vals, cmd_vals = 0, [], []
     while i < len(args):
         flag, eq, inline_val = args[i].partition("="); low_flag = flag.lower()
         if low_flag == "--json":
@@ -124,10 +107,17 @@ def _smoke_probe_cmd_safe(args: list[str], allowed_workspaces: tuple[str, ...] =
             i += 1; continue
         if low_flag not in _SMOKE_PROBE_VALUE_FLAGS: return False
         has_inline = bool(eq); val = inline_val if has_inline else (args[i + 1] if i + 1 < len(args) else ""); i += 1 if has_inline else 2
-        if not val or i > len(args) or (not has_inline and val.startswith("--")) or (low_flag == "--workspace" and not _is_safe_smoke_workspace(val, allowed_workspaces)): return False
-        if low_flag == "--timeout" and not _SAFE_TIMEOUT_RE.fullmatch(val): return False
-        if low_flag == "--cmd" and not ((ct := tokenize_smoke_cmd(val)) and validate_smoke_cmd_tokens(ct)[0]): return False
-    return True
+        if not val or i > len(args) or (not has_inline and val.startswith("--")): return False
+        if low_flag == "--workspace":
+            if not _is_safe_smoke_workspace(val, allowed_workspaces): return False
+            ws_vals.append(val)
+        elif low_flag == "--timeout":
+            if not _SAFE_TIMEOUT_RE.fullmatch(val): return False
+        elif low_flag == "--cmd":
+            cmd_vals.append(val)
+    if len(ws_vals) > 1: return False
+    cmd_scope = resolve_smoke_cmd_scope(ws_vals[0] if ws_vals else "", allowed_workspaces)
+    return all((ct := tokenize_smoke_cmd(cv)) and validate_smoke_cmd_tokens(ct, allowed_workspaces=cmd_scope)[0] for cv in cmd_vals)
 
 
 def _scan_readonly_cmd(norm: str) -> tuple[list[tuple[str, bool]], list[tuple[str, str, int]]] | None:
