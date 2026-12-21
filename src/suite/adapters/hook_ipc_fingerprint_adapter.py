@@ -20,26 +20,39 @@ def _norm_root(raw_root: str) -> str:
     return os.path.normcase(os.path.normpath(raw_root))
 
 
+def _scan_py_entries(dir_path: str, rel_prefix: str, entries: list[tuple[str, int, int]]) -> None:
+    try:
+        with os.scandir(dir_path) as it:
+            scanned = sorted(it, key=lambda item: item.name)
+    except OSError as exc:
+        _LOGGER.debug("Diretório '%s' ignorado durante cálculo de fingerprint IPC: %s", dir_path, exc)
+        return
+    for entry in scanned:
+        name = entry.name
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                if name == "__pycache__" or name.startswith("."):
+                    continue
+                sub_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                _scan_py_entries(entry.path, sub_prefix, entries)
+                continue
+            if not name.endswith(".py"):
+                continue
+            st = entry.stat()
+        except OSError as exc:
+            _LOGGER.debug("Entrada '%s' ignorada durante cálculo de fingerprint IPC: %s", name, exc)
+            continue
+        rel_posix = f"{rel_prefix}/{name}" if rel_prefix else name
+        entries.append((rel_posix, st.st_size, st.st_mtime_ns))
+
+
 def compute_suite_code_fingerprint(src_dir: Path | None = None) -> dict[str, Any]:
     """Calcula fingerprint SHA-256 determinístico dos módulos .py em src/suite + versão de schema."""
     root = (Path(src_dir) if src_dir is not None else Path(__file__).resolve().parents[2]).resolve()
     suite_dir = root / "suite"
     entries: list[tuple[str, int, int]] = []
     if suite_dir.is_dir():
-        base_str = str(suite_dir)
-        for cur_dir, dirnames, filenames in os.walk(base_str):
-            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
-            for name in filenames:
-                if not name.endswith(".py"):
-                    continue
-                full_path = os.path.join(cur_dir, name)
-                try:
-                    st = os.stat(full_path)
-                except OSError as exc:
-                    _LOGGER.debug("Arquivo '%s' ignorado durante cálculo de fingerprint IPC: %s", name, exc)
-                    continue
-                rel_posix = os.path.relpath(full_path, base_str).replace("\\", "/")
-                entries.append((rel_posix, st.st_size, st.st_mtime_ns))
+        _scan_py_entries(str(suite_dir), "", entries)
     entries.sort(key=lambda item: item[0])
     hasher = hashlib.sha256()
     for rel_posix, size, mtime_ns in entries:

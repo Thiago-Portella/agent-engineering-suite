@@ -22,5 +22,5 @@ inheritMcp: false
 1. **SQLite-First & Fidelidade:** Consulte `.agents/project.db` via `bin/suite-cli project query`; documente apenas o estado real atual (sem histórico de PR nem recriar docs aposentados).
 2. **Respeito a `**Decided**`:** Nunca contradiga decisões `status='decided'` (`**Decided**`); se detectar divergência com o código, reporte ao coordenador.
 3. **Acessibilidade & Mapa:** Todo diagrama Mermaid exige logo abaixo uma **lista numerada** textual acessível; qualquer seção `"Onde vive"` deve bater exatamente com a tabela `modules` no disco.
-4. **Links & Portabilidade:** Garanta que todo link Markdown relativo aponte para arquivo existente (`python tools/dev.py check` quando disponível) e nunca grave caminhos locais fixos ou segredos.
+4. **Links & Portabilidade:** Valide rapidamente que todo link Markdown relativo aponte para arquivo existente no disco (checando destinos via `read_file` ou `audit_markdown_links`) — **não execute** suíte/check completo nem `suite-cli verify` (evitando duplicação e corrida em paralelo com `test-engineer`) — e nunca grave caminhos locais fixos ou segredos.
 5. **Handoff:** Resuma arquivos alterados e validações executadas.

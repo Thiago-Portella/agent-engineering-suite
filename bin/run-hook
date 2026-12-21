@@ -1,14 +1,25 @@
 #!/bin/sh
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-PLUGIN_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+ORIG_PWD=$PWD
+case "$0" in
+  */*) SCRIPT_DIR=${0%/*}; SCRIPT_DIR=${SCRIPT_DIR:-/} ;;
+  *) SCRIPT_DIR=. ;;
+esac
+CDPATH= cd -- "$SCRIPT_DIR" && CDPATH= cd -- .. && PLUGIN_ROOT=$PWD
+if [ -n "$ORIG_PWD" ]; then CDPATH= cd -- "$ORIG_PWD" 2>/dev/null || :; fi
 export PLUGIN_ROOT
 if [ -n "${SUITE_DATA_DIR:-}" ]; then DATA_DIR="$SUITE_DATA_DIR"
 elif [ -n "${PLUGIN_DATA:-}" ]; then DATA_DIR="$PLUGIN_DATA"
 elif [ -d "$HOME/.gemini/antigravity/plugin_data" ]; then DATA_DIR="$HOME/.gemini/antigravity/plugin_data/agent-engineering-suite"
 else DATA_DIR="$HOME/.gemini/plugin-data/agent-engineering-suite"; fi
-REQ_SHA=$(tr -d ' \r\n' < "$PLUGIN_ROOT/requirements.sha256" 2>/dev/null || echo "")
-if [ -n "$REQ_SHA" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ]; then
-  READY_SHA=$(tr -d ' \r\n' < "$DATA_DIR/.venv/.ready_sha256" 2>/dev/null || echo "")
+REQ_SHA=""
+if [ -f "$PLUGIN_ROOT/requirements.sha256" ] && [ -r "$PLUGIN_ROOT/requirements.sha256" ]; then
+  read -r REQ_SHA < "$PLUGIN_ROOT/requirements.sha256" || :
+  REQ_SHA=${REQ_SHA%%[![:alnum:]]*}
+fi
+if [ -n "$REQ_SHA" ] && [ -f "$DATA_DIR/.venv/.ready_sha256" ] && [ -r "$DATA_DIR/.venv/.ready_sha256" ]; then
+  READY_SHA=""
+  read -r READY_SHA < "$DATA_DIR/.venv/.ready_sha256" || :
+  READY_SHA=${READY_SHA%%[![:alnum:]]*}
   if [ "$REQ_SHA" = "$READY_SHA" ]; then
     for vpy in "$DATA_DIR/.venv/bin/python" "$DATA_DIR/.venv/Scripts/python.exe"; do
       if [ -x "$vpy" ]; then

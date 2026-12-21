@@ -168,6 +168,69 @@ def _merge_executed_lines(out_dir: Path, legacy_json: Path) -> dict[str, set[int
     return merged if valid_count > 0 else None
 
 
+def _norm_cov_path(raw: str | Path, root_res: Path) -> str:
+    cand = Path(raw)
+    resolved = cand if cand.is_absolute() else (root_res / cand)
+    return str(resolved.resolve(strict=False)).replace("\\", "/").casefold()
+
+
+def _try_read_dot_coverage_lines(
+    ws_root: Path,
+    filtered_diff_exec: Mapping[str, set[int]],
+    suite_start_ts: float,
+) -> dict[str, set[int]] | None:
+    """Lê linhas executadas de `.coverage` fresco se cobrir todos os arquivos elegíveis do diff."""
+    if not filtered_diff_exec:
+        return None
+    root_res = Path(ws_root).resolve()
+    cov_path = root_res / ".coverage"
+    try:
+        if not cov_path.is_file() or not cov_path.resolve(strict=False).is_relative_to(root_res):
+            return None
+        if cov_path.stat().st_mtime < float(suite_start_ts):
+            return None
+    except OSError as exc:
+        append_diagnostic_log("diff_coverage", f"Falha ao inspecionar .coverage '{cov_path}': {exc}")
+        return None
+    try:
+        from coverage import CoverageData
+    except ImportError as exc:
+        append_diagnostic_log("diff_coverage", f"Pacote coverage indisponível para .coverage: {exc}")
+        return None
+    cov_data: Any = None
+    try:
+        cov_data = CoverageData(basename=str(cov_path))
+        cov_data.read()
+        measured_by_norm: dict[str, list[str]] = {}
+        for raw_mf in cov_data.measured_files() or ():
+            if raw_mf:
+                measured_by_norm.setdefault(_norm_cov_path(raw_mf, root_res), []).append(str(raw_mf))
+        executed_map: dict[str, set[int]] = {}
+        for rel_posix in filtered_diff_exec:
+            matched_keys = measured_by_norm.get(_norm_cov_path(rel_posix, root_res))
+            if not matched_keys:
+                return None
+            hits, has_data = set(), False
+            for mkey in matched_keys:
+                if (raw_lines := cov_data.lines(mkey)) is None:
+                    continue
+                has_data = True
+                hits.update(int(x) for x in raw_lines if isinstance(x, int) and not isinstance(x, bool) and x > 0)
+            if not has_data:
+                return None
+            executed_map[rel_posix] = hits
+        return executed_map
+    except Exception as exc:
+        append_diagnostic_log("diff_coverage", f"Falha ao ler .coverage '{cov_path}': {exc}")
+        return None
+    finally:
+        if cov_data is not None and hasattr(cov_data, "close"):
+            try:
+                cov_data.close()
+            except Exception as exc:
+                append_diagnostic_log("diff_coverage", f"Falha ao fechar .coverage '{cov_path}': {exc}")
+
+
 def measure_python_diff_coverage(
     ws_root: Path,
     diff_lines_by_file: Mapping[str, set[int]],
@@ -180,6 +243,7 @@ def measure_python_diff_coverage(
     runner: Callable[..., Any] | None = None,
     env_base: Mapping[str, str] | None = None,
     test_reference_index: TestReferenceIndex | None = None,
+    suite_start_ts: float | None = None,
 ) -> dict[str, Any]:
     """Mede cobertura de linhas executáveis alteradas no diff rodando apenas os testes AST-referenciadores."""
     root_res = Path(ws_root).resolve()
@@ -218,6 +282,12 @@ def measure_python_diff_coverage(
     if (runner is None or runner is _DEFAULT_RUN_SILENT) and (guard_err := guard_executable_not_in_workspace(py_exe, root_res, allow_node_bin=False, allow_project_venv=True)):
         append_diagnostic_log("diff_coverage", f"Executável bloqueado: {guard_err} root='{root_res}'")
         return {"ok": False, "available": False, "ratio": 0.0, "min_ratio": float(min_ratio), "covered_lines": 0, "total_lines": total_lines, "uncovered_by_file": {}, "error": guard_err}
+
+    if runner is None and suite_start_ts is not None:
+        if (dot_executed := _try_read_dot_coverage_lines(root_res, filtered_diff_exec, suite_start_ts)) is not None:
+            dot_res = evaluate_diff_coverage(filtered_diff_exec, dot_executed, min_ratio=min_ratio)
+            dot_res["source"] = "dot_coverage"
+            return dot_res
 
     compact_targets = select_pytest_argv_targets(selected_keys, ordered_exec_keys)
     autoload_map = rel_test_sources if rel_test_sources else ({k: v[2] for k, v in test_ref_index.items()} if test_ref_index else {})

@@ -216,9 +216,13 @@ def test_c1_verify_collects_all_survivors_across_multiple_files(tmp_path: Path, 
 
     monkeypatch.setattr(vsa, "execute_mutation_trial", _fake_mut)
     res = execute_full_workspace_verification(str(ws), [str(note), str(test_f), str(adap_no_diff), str(alpha), str(beta), str(adap_with_diff)], [])
-    assert res["ok"] is False and mutated_files == ["alpha_policy.py", "beta_policy.py", "live_adapter.py"]
+    assert res["ok"] is False and sorted(mutated_files) == ["alpha_policy.py", "beta_policy.py", "live_adapter.py"]
     assert res["mutants_survived"] == 3 and len(res["survived_details"]) == 3
-    assert {d["file"] for d in res["survived_details"]} == {"alpha_policy.py", "beta_policy.py"}
+    assert [(d["file"], d["description"]) for d in res["survived_details"]] == [
+        ("alpha_policy.py", "gt->gte"),
+        ("beta_policy.py", "add->sub"),
+        ("beta_policy.py", "gte->gt"),
+    ]
 
 
 def test_c1_verify_error_precedence_and_guard_err(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

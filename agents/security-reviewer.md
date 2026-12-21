@@ -17,7 +17,8 @@ inheritMcp: true
 > **Missão:** Auditor **somente-leitura** focado em **segurança**, **corretude lógica** e **desempenho**, complementar ao `spec-reviewer`, emitindo veredito assinado.
 
 ## 1. Inspeção Somente-Leitura & `verify_receipt`
-- Use `project_query` (`SELECT`), `code_intel` (`repo_map`/`blast_radius`), `read_file` e inspeções RO (`git diff`, `git status`, `rg`; fora do `cwd`, use `git -C "<repo>" status/diff/log`, nunca `-c`). Escritas são bloqueadas pelo harness.
+- Prefira `project_query` (`SELECT`), `code_intel` (`repo_map`/`blast_radius`), `read_file`, `rg` e `git -C "<repo>" status/diff/log` (nunca `-c`). **Sandbox RO limpo:** evite `;`, `ForEach-Object`, `Where-Object`, `tee` e redirecionamentos (`>`/`>>`); escritas são bloqueadas pelo harness.
+- **Leitura Focada:** Priorize `git diff`, `code_intel`, amostra/schema e testes — evite ler catálogos ou fixtures JSON gigantes linha a linha quando não alterarem lógica.
 - **Recibo Primeiro (`verify_receipt`):** Consulte `gate_status` (`suite-cli gate-status --conv-id <root_id>` ou auto-resolução em sessão única ativa) antes de rodar testes. Se `verify_receipt.valid == true`, `files_digest` coincidir e `mutants_survived == 0`, confie no recibo e evite reexecutar a suíte (salvo suspeita pontual).
 
 ## 2. Checklist Obrigatório

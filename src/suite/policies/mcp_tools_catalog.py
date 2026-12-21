@@ -44,7 +44,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "record_review_verdict",
-        "description": "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer) (params: reviewer_role, verdict, conv_id=<SEU_SUBAGENT_ID_NAO_RAIZ>, workspace, spec_id, summary, evidence, verifications, gaps).",
+        "description": "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer) (params: reviewer_role, verdict, conv_id=<SEU_SUBAGENT_ID_NAO_RAIZ>, workspace, spec_id, summary, evidence={reachability: list[str], orphans_checked: bool, vision_alignment: str, e2e_evidence: str}, verifications: list[dict], gaps: list[dict]).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,12 +110,12 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "telemetry_scan",
-        "description": "Inspeciona perfil de software, módulos candidatos e logs .jsonl para telemetria MCP.",
+        "description": "Inspeciona perfil de software, módulos candidatos e logs .jsonl para telemetria MCP (params: project_dir).",
         "inputSchema": {"type": "object", "properties": {"project_dir": {"type": "string", "default": "."}}},
     },
     {
         "name": "telemetry_migrate_jsonl",
-        "description": "Importa arquivos .jsonl legados para logs/telemetry.db (5 tabelas SQLite WAL).",
+        "description": "Importa arquivos .jsonl legados para logs/telemetry.db (5 tabelas SQLite WAL) (params: project_dir, purge_legacy).",
         "inputSchema": {
             "type": "object",
             "properties": {"project_dir": {"type": "string", "default": "."}, "purge_legacy": {"type": "boolean", "default": False}},
@@ -123,7 +123,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "telemetry_verify",
-        "description": "Valida inicialização fora da raiz e integridade SQLite de um servidor MCP de telemetria.",
+        "description": "Valida inicialização fora da raiz e integridade SQLite de um servidor MCP de telemetria (params: project_dir, server_rel).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -134,7 +134,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "telemetry_register_plugin",
-        "description": "Registra com proteção anti-traversal um servidor MCP de telemetria local como plugin.",
+        "description": "Registra com proteção anti-traversal um servidor MCP de telemetria local como plugin (params: name, display_name, server_path, description).",
         "inputSchema": {
             "type": "object",
             "properties": {

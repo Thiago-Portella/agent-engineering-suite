@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
-import atexit, hmac, json, os, secrets, socket, socketserver, threading
+import atexit, hmac, json, os, secrets, socket, socketserver, threading, time
 from pathlib import Path
 from typing import Any, Callable
 
+from suite.adapters import hook_ipc_fingerprint_adapter
 from suite.adapters.hook_ipc_fingerprint_adapter import compute_suite_code_fingerprint, is_ipc_descriptor_fresh
 from suite.adapters.plugin_data_paths import append_diagnostic_log, resolve_plugin_data_dir
 
 _MAX_LINE_BYTES = 4 * 1024 * 1024
 _SERVER_SOCKET_TIMEOUT_SEC = 2.0
 _MAX_CONCURRENT_CONNS = 16
+_IPC_FP_CHECK_TTL_S = 3.0
+_DEFAULT_COMPUTE_FP = hook_ipc_fingerprint_adapter.compute_suite_code_fingerprint
 
 
 def hook_ipc_descriptor_path() -> Path:
@@ -39,9 +42,28 @@ class _HookIpcTcpServer(socketserver.ThreadingTCPServer):
         self.boot_fingerprint = dict(boot_fingerprint)
         self.stopped = False
         self._stop_lock = threading.Lock()
+        self._fp_lock = threading.Lock()
+        self._last_fp_check_mono: float | None = None
+        self._last_fp_fresh: bool = False
         self._conn_sem = threading.BoundedSemaphore(_MAX_CONCURRENT_CONNS)
         self._thread: threading.Thread | None = None
         super().__init__(("127.0.0.1", 0), _HookIpcRequestHandler)
+
+
+def _is_server_fingerprint_fresh(srv: _HookIpcTcpServer) -> bool:
+    """Valida fingerprint do servidor com cache TTL curto (sem cache se monkeypatchado)."""
+    if hook_ipc_fingerprint_adapter.compute_suite_code_fingerprint is not _DEFAULT_COMPUTE_FP:
+        return is_ipc_descriptor_fresh(srv.boot_fingerprint)
+    now = time.monotonic()
+    with srv._fp_lock:
+        last_mono = srv._last_fp_check_mono
+        if last_mono is not None and srv._last_fp_fresh and (now - last_mono) < _IPC_FP_CHECK_TTL_S:
+            return True
+    fresh = is_ipc_descriptor_fresh(srv.boot_fingerprint)
+    with srv._fp_lock:
+        srv._last_fp_check_mono = now
+        srv._last_fp_fresh = fresh
+    return fresh
 
 
 class _HookIpcRequestHandler(socketserver.StreamRequestHandler):
@@ -79,7 +101,7 @@ class _HookIpcRequestHandler(socketserver.StreamRequestHandler):
         if not hmac.compare_digest(str(req.get("token") or ""), srv.auth_token):
             self._send_json({"ipc_ok": False, "error": "unauthorized"})
             return
-        if not is_ipc_descriptor_fresh(srv.boot_fingerprint):
+        if not _is_server_fingerprint_fresh(srv):
             append_diagnostic_log("hook_ipc_server", "Servidor IPC defasado em relação ao código em disco; encerrando.")
             self._send_json({"ipc_ok": False, "error": "stale_server"})
             threading.Thread(target=stop_hook_ipc_server, args=(srv,), daemon=True).start()

@@ -8,6 +8,8 @@ import re
 from suite.policies.smoke_execution_policy import SAFE_PY_INIT_FLAGS, tokenize_smoke_cmd, validate_pytest_readonly_args, validate_smoke_cmd_tokens
 
 _FLAG_EQ_PREFIX_RE, _FLAG_EQ_UNSAFE_RE, _UNQUOTED_META_RE = re.compile(r"^--[A-Za-z0-9_-]+=$"), re.compile(r"""[\s;|&<>(){}$`"']"""), re.compile(r"[;|&(){}<>]")
+_SAFE_FLAG_EQ_PREFIXES = frozenset({"--format=", "--pretty=", "--regexp=", "--grep=", "--glob="})
+_SAFE_FLAG_EQ_UNSAFE_RE = re.compile(r"""[;&<>{}$`"']""")
 BACKTICK_OR_SUBSHELL_RE = re.compile(r"(?:`|\$\(|@\()")
 _UNSAFE_UNICODE_PUNCT = frozenset("\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f\u2013\u2014\u2015")
 _MUT_CMDS = r"rm|del|erase|rmdir|mv|cp|tee|curl|wget|invoke-webrequest|remove-item|set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|clear-content|set-item|iex|ni|sc|ac|ri|mi|cpi|rni|clc|si|iwr|irm|saps|start-process|invoke-expression|invoke-restmethod"
@@ -16,11 +18,21 @@ _RV_JSON_FLAGS, _SQ_DQ_META_RE = (" --evidence-json", " --gaps-json", " --verifi
 _BATCH_ANY_META_RE, _BATCH_AMP_PIPE_RE, _BATCH_ANGLE_RE, _BATCH_PAREN_RE = re.compile(r"[%!^]"), re.compile(r"[&|]"), re.compile(r"[<>]"), re.compile(r"[()]")
 _BATCH_HINT_META_RE = re.compile(r"[%!^&|<>]")
 _BATCH_BLOCK_HINT = " Dica: no Windows .cmd, use 'b64:<base64_utf8>' em --sql/--summary/--*-json ou invoque via 'python -m suite.controllers.suite_cli ...'."
+_FORBIDDEN_FLAG_TOKEN_RE = re.compile(r"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output)(?:[=:].*)?)$|fsmonitor", re.IGNORECASE)
 FORBIDDEN_UNQUOTED_TOKEN_RE = re.compile(rf"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output)(?:[=:].*)?|{_MUT_CMDS})$|fsmonitor", re.IGNORECASE)
 SHELL_CHAIN_OR_INLINE_RE = re.compile(rf"(?:[;|&(){{}}]|>>|>|<|(?:^|\s)-(?:c|e|command|encodedcommand)(?:\s|['\"]|$)|\b(?:{_MUT_CMDS})\b|\bgit\s+(?:checkout|reset|clean|commit|merge|rebase|cherry-pick|stash|apply|am|push|pull)\b)", re.IGNORECASE)
 SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse"})
 SAFE_SUITE_CLI_SUBCOMMANDS = ("status", "doctor", "presence status", "check-gates", "gate-status", "review-verdict", "telemetry scan", "project query", "code-intel", "smoke-probe")
-SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "rg ", "grep ", "ls", "dir", "get-childitem", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
+SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "rg ", "grep ", "ls", "dir", "get-childitem", "get-item", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
+SAFE_PS_PIPE_STAGES = frozenset({"select-object", "format-table", "measure-object", "sort-object"})
+_PS_PIPE_STAGE_FORBIDDEN_RE = re.compile(r"[;|&<>(){}$@`]")
+_SAFE_PS_PIPE_ARG_RE = re.compile(r"^[A-Za-z0-9_.,*]+$")
+_SAFE_PS_PIPE_FLAGS = frozenset({
+    "-property", "-first", "-last", "-skip", "-skiplast", "-unique", "-expandproperty", "-excludeproperty", "-index",
+    "-autosize", "-wrap", "-hidetableheaders", "-groupby", "-repeatheader", "-view",
+    "-line", "-word", "-character", "-sum", "-average", "-maximum", "-minimum", "-allstats", "-ignorewhitespace", "-standarddeviation",
+    "-descending", "-casesensitive", "-top", "-bottom", "-stable", "-culture",
+})
 _DATA_ARG_FLAGS, _GIT_DIR_META_RE, _WIN_DRIVE_PREFIX_RE = frozenset({"--summary", "--sql"}), re.compile(r"""[;|&<>(){}$`"'\x00]"""), re.compile(r"^[A-Za-z]:[/\\]")
 _CARGO_RO = (frozenset({"--locked", "--offline", "--lib", "--bins", "--tests", "--all-targets", "--workspace", "--quiet", "-q", "--verbose", "-v", "--no-fail-fast", "--nocapture", "--"}), frozenset({"--package", "-p", "--bin", "--test", "--features"}))
 _JS_RO = (frozenset({"run", "--run", "--silent", "--bail", "--passWithNoTests", "--no-color", "--"}), frozenset({"--reporter", "-t", "--testNamePattern"}))
@@ -32,13 +44,17 @@ _PY_EXEC_RE, _SAFE_WS_RE, _SAFE_TIMEOUT_RE = re.compile(r"^(?:python[0-9.]*|py)(
 _ABS_PATH_RE, _SUITE_CLI_PATHS, _SUITE_PY_PATHS = re.compile(r"^(?:[a-z]:/|/(?!/))"), frozenset({"suite-cli", "suite-cli.cmd", "bin/suite-cli", "./bin/suite-cli", "bin/suite-cli.cmd", "./bin/suite-cli.cmd"}), frozenset({"src/suite/controllers/suite_cli.py", "./src/suite/controllers/suite_cli.py"})
 
 
-def _has_forbidden_unquoted_token(tokens: list[str], allow_data_args: bool = False) -> bool:
+def _has_forbidden_unquoted_token(
+    tokens: list[tuple[str, bool]] | list[str], allow_data_args: bool = False, *, allow_quoted_literals: bool = True,
+) -> bool:
     skip_next = False
-    for tok in tokens:
+    for idx, item in enumerate(tokens):
+        tok, is_quoted = item if isinstance(item, tuple) else (item, False)
         if skip_next: skip_next = False; continue
         low_tok = tok.lower()
         if allow_data_args and low_tok in _DATA_ARG_FLAGS: skip_next = True; continue
-        if FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok) or (low_tok.startswith("-c") and not low_tok.startswith(("--color", "-color"))): return True
+        if _FORBIDDEN_FLAG_TOKEN_RE.search(tok) or (low_tok.startswith("-c") and not low_tok.startswith(("--color", "-color"))): return True
+        if (idx == 0 or not is_quoted or not allow_quoted_literals) and FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok): return True
     return False
 
 
@@ -103,7 +119,8 @@ def _scan_readonly_cmd(norm: str) -> tuple[list[tuple[str, bool]], list[tuple[st
             if close_idx == -1: return None
             inner, nxt = norm[i + 1 : close_idx], close_idx + 1
             if nxt < n and not norm[nxt].isspace(): return None
-            if flag_eq_mode and _FLAG_EQ_UNSAFE_RE.search(inner): return None
+            unsafe_re = _SAFE_FLAG_EQ_UNSAFE_RE if prefix.lower() in _SAFE_FLAG_EQ_PREFIXES else _FLAG_EQ_UNSAFE_RE
+            if flag_eq_mode and unsafe_re.search(inner): return None
             tokens.append((prefix + inner, True)); quoted_literals.append((ch, inner, i)); cur, i = [], nxt
         elif ch.isspace():
             if cur: tokens.append(("".join(cur), False)); cur = []
@@ -168,12 +185,42 @@ def _strip_py_init_e(pairs: list[tuple[str, bool]], end: int) -> list[tuple[str,
     return [*[p for p in pairs[:end] if p != ("-E", False)], *pairs[end:]]
 
 
-def is_safe_readonly_command(cmd_line: str) -> bool:
-    """Valida de forma pura se um comando único sem encadeamento é seguro para agentes somente-leitura."""
-    raw = cmd_line or ""
-    if '\\"' in raw or "\\'" in raw or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or (c.isspace() and c != " ") or c in _UNSAFE_UNICODE_PUNCT for c in raw): return False
-    norm = " ".join(p for p in raw.strip(" ").split(" ") if p)
-    if not norm: return True
+def _split_unquoted_pipe_stages(norm: str) -> list[str] | None:
+    stages: list[str] = []; cur: list[str] = []; quote = ""
+    for ch in norm:
+        if quote:
+            cur.append(ch)
+            if ch == quote: quote = ""
+        elif ch in "'\"": quote = ch; cur.append(ch)
+        elif ch == "|":
+            stage = "".join(cur).strip(" ")
+            if not stage: return None
+            stages.append(stage); cur = []
+        else: cur.append(ch)
+    if quote: return None
+    tail = "".join(cur).strip(" ")
+    if not tail: return None
+    stages.append(tail)
+    return stages
+
+
+def _is_safe_ps_pipe_stage(stage: str) -> bool:
+    if not stage or _PS_PIPE_STAGE_FORBIDDEN_RE.search(stage): return False
+    scanned = _scan_readonly_cmd(stage)
+    if scanned is None: return False
+    token_pairs, quoted_literals = scanned
+    if any(q == "'" and '"' in v for q, v, _ in quoted_literals): return False
+    head_tok, head_quoted = token_pairs[0]
+    if head_quoted or head_tok.lower() not in SAFE_PS_PIPE_STAGES: return False
+    for tok, is_quoted in token_pairs[1:]:
+        if tok.startswith("-"):
+            if is_quoted or tok.lower() not in _SAFE_PS_PIPE_FLAGS: return False
+        elif not _SAFE_PS_PIPE_ARG_RE.fullmatch(tok) or (not is_quoted and FORBIDDEN_UNQUOTED_TOKEN_RE.search(tok)):
+            return False
+    return True
+
+
+def _is_safe_single_readonly_command(norm: str) -> bool:
     scanned = _scan_readonly_cmd(norm)
     if scanned is None: return False
     token_pairs, quoted_literals = scanned
@@ -184,24 +231,36 @@ def is_safe_readonly_command(cmd_line: str) -> bool:
     if is_git_c_head and (not _is_safe_git_dir_arg(tokens[2]) or tokens[3].lower() not in SAFE_GIT_READONLY_SUBCOMMANDS): return False
     stripped_pairs = [token_pairs[0], *token_pairs[3:]] if is_git_c_head else _strip_py_init_e(token_pairs, py_init_end)
     unquoted_check = " ".join(t for t, q in stripped_pairs if not q)
-    if BACKTICK_OR_SUBSHELL_RE.search(norm) or SHELL_CHAIN_OR_INLINE_RE.search(unquoted_check): return False
+    if SHELL_CHAIN_OR_INLINE_RE.search(unquoted_check): return False
     head_tok = next(iter(tokens[1:] if tokens[0].startswith("PYTHONPATH=") else tokens), "").rstrip(". ").lower()
     sub_lows = [t.lower() for t in head_tail] if head_kind == "suite-cli" else []
     matched = next((s for s in SAFE_SUITE_CLI_SUBCOMMANDS if (p := s.split()) and sub_lows[: len(p)] == p), "") if head_kind == "suite-cli" else ""
     if any(q == "'" and '"' in v and not (matched == "review-verdict" and norm[:o].rstrip(" ").endswith(_RV_JSON_FLAGS) and " " not in v and v.count('"') % 2 == 0 and not _SQ_DQ_META_RE.search(v)) for q, v, o in quoted_literals): return False
     if _is_unsafe_batch_cmd(head_tok, norm, quoted_literals, matched): return False
-    if is_git_c_head: return not _has_forbidden_unquoted_token(tokens[3:], allow_data_args=False)
-    safe_tokens = [t for t, _ in stripped_pairs]
+    if is_git_c_head: return not _has_forbidden_unquoted_token(token_pairs[3:], allow_data_args=False, allow_quoted_literals=True)
     if head_kind == "suite-cli":
         if not matched or (matched == "smoke-probe" and not _smoke_probe_cmd_safe(head_tail[1:])): return False
-        return not _has_forbidden_unquoted_token(safe_tokens, allow_data_args=(matched in {"review-verdict", "project query"}))
+        return not _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=(matched in {"review-verdict", "project query"}), allow_quoted_literals=False)
     if len(tokens) >= 2 and (pair := (tokens[0].lower(), tokens[1].lower())) in _RUNNER_ALLOWLIST: return _validate_runner_readonly_args(pair, tokens[2:])
-    if _has_forbidden_unquoted_token(safe_tokens, allow_data_args=False): return False
+    if _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=False, allow_quoted_literals=True): return False
     if head_kind == "dev-py": return [t.lower() for t in head_tail] in (["check"], ["doctor"])
     if head_kind == "pytest": return validate_pytest_readonly_args(head_tail)[0]
     if tokens[0].lower() in {"pytest", "pytest.exe"}: return validate_pytest_readonly_args(tokens[1:])[0]
     clean_low = " ".join(tok for tok in tokens if tok).lower()
     return any(clean_low == pref.strip() or clean_low.startswith(pref.rstrip() + " ") for pref in SAFE_READONLY_PREFIXES)
+
+
+def is_safe_readonly_command(cmd_line: str) -> bool:
+    """Valida de forma pura se um comando (ou pipeline PowerShell RO estrito) é seguro para agentes somente-leitura."""
+    raw = cmd_line or ""
+    if '\\"' in raw or "\\'" in raw or any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F or (c.isspace() and c != " ") or c in _UNSAFE_UNICODE_PUNCT for c in raw): return False
+    norm = " ".join(p for p in raw.strip(" ").split(" ") if p)
+    if not norm: return True
+    if BACKTICK_OR_SUBSHELL_RE.search(norm): return False
+    stages = _split_unquoted_pipe_stages(norm)
+    if stages is None: return False
+    if not _is_safe_single_readonly_command(stages[0]): return False
+    return all(_is_safe_ps_pipe_stage(st) for st in stages[1:])
 
 
 def _extract_head_token(norm: str) -> str:

@@ -7,7 +7,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from suite.policies.verify_command_policy import _is_forbidden_inline_flag, _normalize_runner_basename, validate_verify_cmd_tokens
+from suite.policies.verify_command_policy import _BLOCKED_SHELL_EXECUTABLES, _SHELL_METACHAR_SUBSTRINGS, _is_forbidden_inline_flag, _normalize_runner_basename, validate_verify_cmd_tokens
 
 _SMOKE_ALLOWED_RUNNERS = frozenset({"python", "python3", "py", "node", "cargo", "go", "nvgt", "suite-cli", "pytest"})
 _PYTHON_RUNNERS = frozenset({"python", "python3", "py"})
@@ -54,6 +54,22 @@ _GO_PKG_RE = re.compile(r"^\./(?:\.\.\.|(?:(?!\.\.)[^/\\:\s])+)(?:/(?:\.\.\.|(?:
 _PYTEST_NODEID_RE = re.compile(r"^(?:(?!\.\.(?:[/\\]|$))[^/\\:\s]+[/\\])*test_[^/\\:\s]+\.py::(?:[^:\s$]+::)*test_[^:\s$]+$")
 _ENV_OR_ADS_RE = re.compile(r"\$|%[^%\s]+%")
 _SAFE_NODE_INIT_FLAGS = frozenset({"--no-warnings", "--check", "--enable-source-maps"})
+_DIST_EXE_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_DIST_ALLOWED_EXTS = frozenset({"", ".exe", ".bin"})
+
+
+def is_safe_dist_executable_token(raw_exe: str) -> bool:
+    """Valida caminho relativo de executável local estritamente sob dist/ (sem .., absoluto, shell ou meta)."""
+    if not isinstance(raw_exe, str): return False
+    norm = raw_exe.replace("\\", "/")
+    if norm.startswith("./"): norm = norm[2:]
+    parts = norm.split("/")
+    if len(parts) < 2 or parts[0] != "dist": return False
+    if any(seg in {".", ".."} or seg.endswith(".") or not _DIST_EXE_SEG_RE.fullmatch(seg) for seg in parts[1:]): return False
+    fname = parts[-1]
+    if fname.startswith(".") or _normalize_runner_basename(fname) in _BLOCKED_SHELL_EXECUTABLES: return False
+    suffix = "" if "." not in fname else "." + fname.rsplit(".", 1)[1].lower()
+    return suffix in _DIST_ALLOWED_EXTS
 
 
 def tokenize_smoke_cmd(raw: str, *, allow_nested_quotes: bool = False) -> list[str] | None:
@@ -249,9 +265,23 @@ def _validate_runner_allowlist(normalized: list[str], runner_base: str) -> tuple
     return False, f"runner de smoke nao suportado: {runner_base}"
 
 
+def _validate_dist_smoke_tokens(normalized: list[str]) -> tuple[bool, str]:
+    for idx, raw_tok in enumerate(normalized[1:], start=1):
+        if not isinstance(raw_tok, str):
+            return False, f"smoke_cmd rejeitado: argumento não-string na posição {idx}."
+        low = raw_tok.strip().lower()
+        if any(m in raw_tok for m in _SHELL_METACHAR_SUBSTRINGS) or _is_forbidden_inline_flag(raw_tok, ""):
+            return False, f"smoke_cmd rejeitado: argumento inseguro '{raw_tok}' para executável em dist/."
+        if low in _BLOCKED_SMOKE_FLAGS_OR_SUBCMDS or low.startswith(_BLOCKED_SMOKE_PREFIXES):
+            return False, f"smoke_cmd rejeitado: flag/subcomando mutável '{raw_tok}' não é permitido."
+    return _validate_project_cli_args(normalized[1:])
+
+
 def validate_smoke_cmd_tokens(tokens: Sequence[str]) -> tuple[bool, str]:
     """Valida tokens de smoke_cmd contra execução inline/shell, runners/subcomandos mutáveis e flags destrutivas."""
     normalized: Any = [] if isinstance(tokens, (str, bytes)) else (list(tokens) if isinstance(tokens, Sequence) else tokens)
+    if isinstance(normalized, list) and normalized and isinstance(normalized[0], str) and is_safe_dist_executable_token(normalized[0]):
+        return _validate_dist_smoke_tokens(normalized)
     ok, reason = validate_verify_cmd_tokens(normalized)
     if not ok: return False, reason
     head_raw = normalized[0].strip()

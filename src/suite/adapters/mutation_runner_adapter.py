@@ -227,6 +227,7 @@ def run_isolated_mutation_trial(
     python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
     precomputed_test_entries: Mapping[str, str | bytes] | None = None,
     test_reference_index: TestReferenceIndex | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Executa mutantes AST sem tocar no arquivo original, com isolamento, paralelismo e cache SHA-256."""
     target_path = Path(target_file).resolve()
@@ -260,7 +261,7 @@ def run_isolated_mutation_trial(
         argv = [*argv, *discovered_paths]
     cache_key = compute_mutation_cache_key(_sha256_text(original_text), test_entries, max_mutants, " ".join(argv), target_lines=norm_lines)
     if use_cache and (cached := _lookup_mutation_cache(cache_key)) is not None: return cached
-    base_env = {**os.environ, "HYPOTHESIS_STORAGE_DIRECTORY": os.environ.get("HYPOTHESIS_STORAGE_DIRECTORY", str(Path(tempfile.gettempdir()) / "suite_mut_hypothesis")), "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1")}
+    base_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": os.environ.get("PYTHONDONTWRITEBYTECODE", "1")}
     exe_p = Path(argv[0]) if argv else None
     safe_exe = exe_p is not None and exe_p.is_absolute() and (
         (not exe_p.resolve(strict=False).is_relative_to(run_cwd) and not exe_p.parent.resolve(strict=False).is_relative_to(run_cwd))
@@ -279,9 +280,11 @@ def run_isolated_mutation_trial(
         if stop_event.is_set(): return ("skipped", "")
         with tempfile.TemporaryDirectory(prefix="suite_mut_") as tmp_dir:
             tmp_root, mut_file = Path(tmp_dir), Path(tmp_dir) / "_mut_target.py"
+            hyp_dir = tmp_root / "hyp"
+            hyp_dir.mkdir(parents=True, exist_ok=True)
             mut_file.write_text(mutant["mutated_code"], encoding="utf-8")
             (tmp_root / "sitecustomize.py").write_text(build_sitecustomize_source(target_names, mut_file), encoding="utf-8")
-            mut_env = {**base_env, "PYTHONPATH": f"{tmp_root}{os.pathsep}{orig_py_path}" if orig_py_path else str(tmp_root)}
+            mut_env = {**base_env, "HYPOTHESIS_STORAGE_DIRECTORY": str(hyp_dir), "PYTHONPATH": f"{tmp_root}{os.pathsep}{orig_py_path}" if orig_py_path else str(tmp_root)}
             try:
                 proc = effective_runner(argv, cwd=run_cwd, env=mut_env, timeout=float(timeout_sec)) if pass_env else effective_runner(argv, cwd=run_cwd, timeout=float(timeout_sec))
             except OSError as exc:
@@ -296,9 +299,10 @@ def run_isolated_mutation_trial(
         return ("killed", {})
 
     survived, killed, executed, error_msg = [], 0, 0, ""
-    max_workers = min(4, os.cpu_count() or 2, max(1, len(mutants)))
+    worker_cap = max(1, min(4, int(max_workers))) if max_workers is not None else min(4, os.cpu_count() or 2)
+    effective_workers = min(worker_cap, max(1, len(mutants)))
     batches = ([mutants[0]], mutants[1:]) if early_stop and len(mutants) > 1 else (mutants,)
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    with ThreadPoolExecutor(max_workers=effective_workers) as pool:
         for batch in batches:
             if error_msg or (early_stop and survived): break
             futs = [pool.submit(_run_one, m) for m in batch]

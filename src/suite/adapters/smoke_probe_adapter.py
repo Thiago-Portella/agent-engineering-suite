@@ -10,8 +10,8 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
-from suite.adapters.verify_command_adapter import _normalize_executable, guard_executable_not_in_workspace, resolve_project_smoke_command, sanitize_env_path, split_command_tokens
-from suite.policies.smoke_execution_policy import PYTEST_VALUE_FLAGS, _PYTEST_NODEID_RE, plan_auto_smoke_command, validate_smoke_cmd_tokens
+from suite.adapters.verify_command_adapter import _is_symlink_or_reparse, _normalize_executable, guard_executable_not_in_workspace, resolve_project_smoke_command, sanitize_env_path, split_command_tokens
+from suite.policies.smoke_execution_policy import PYTEST_VALUE_FLAGS, _PYTEST_NODEID_RE, is_safe_dist_executable_token, plan_auto_smoke_command, validate_smoke_cmd_tokens
 _PYTHON_CLI_CANDIDATES, _NODE_CLI_CANDIDATES = ("app.py", "cli.py", "main.py"), ("bin/cli.js", "bin/index.js", "cli.js", "src/cli.js")
 _NODE_SCRIPT_EXTS, _FLAG_PATH_CHARS = frozenset({".js", ".mjs", ".cjs"}), ("..", "/", "\\", ":", '"', "'", "@")
 _KNOWN_VALUE_FLAGS = PYTEST_VALUE_FLAGS | frozenset({"-p", "-W", "-w", "-C", "-o", "-tags", "--package", "--bin", "--example", "--test", "--features", "--target", "--manifest-path", "--target-dir", "--message-format", "--workspace", "--cmd", "--timeout", "--sql"})
@@ -117,21 +117,46 @@ def _resolve_positional_token(raw_val: str, root: Path, *, tok_for_err: str, all
     if is_abs and (not allow_resolve_file or not is_reg): raise ValueError(f"smoke_cmd rejeitado: caminho absoluto não permitido neste argumento ('{tok_for_err}').")
     return (f"{cand}::{node_suffix}" if node_suffix else str(cand), cand) if (allow_resolve_file and is_reg) else (raw_val, None)
 
+def _resolve_contained_dist_executable(raw_exe: str, root_res: Path) -> Path:
+    """Valida existência física e contenção estrita (ws_root e ws_root/dist) contra symlinks/junctions."""
+    dist_raw = root_res / "dist"
+    try: dist_res = dist_raw.resolve(strict=True)
+    except OSError as exc:
+        append_diagnostic_log("smoke_probe", f"Diretório dist/ ausente ou inválido em '{root_res}': {exc}")
+        raise ValueError(f"smoke_cmd rejeitado: diretório 'dist/' inexistente ou inacessível ('{raw_exe}').") from exc
+    if not dist_res.is_dir() or _is_symlink_or_reparse(dist_raw):
+        raise ValueError(f"smoke_cmd rejeitado: diretório 'dist/' inválido ou symlink ('{raw_exe}').")
+    try: exe_path = (root_res / raw_exe).resolve(strict=True)
+    except OSError as exc:
+        append_diagnostic_log("smoke_probe", f"Executável dist/ inexistente ou inacessível '{raw_exe}' em '{root_res}': {exc}")
+        raise ValueError(f"smoke_cmd rejeitado: executável em dist/ inexistente ou inacessível ('{raw_exe}').") from exc
+    if not (exe_path.is_relative_to(root_res) and exe_path.is_relative_to(dist_res)):
+        raise ValueError(f"smoke_cmd rejeitado: executável '{raw_exe}' escapa de dist/ ou do workspace.")
+    if not exe_path.is_file():
+        raise ValueError(f"smoke_cmd rejeitado: alvo em dist/ não é arquivo regular ('{raw_exe}').")
+    return exe_path
+
 def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> list[str]:
     """Normaliza executável, contém flags/posicionais sem reescrever flags genéricas e isola Rust/Go em iso_dir."""
     if not tokens: raise ValueError("smoke_cmd vazio.")
-    if any(sep in tokens[0].strip() for sep in ("/", "\\", ":", "..")):
-        raise ValueError(f"smoke_cmd rejeitado: executável '{tokens[0]}' deve ser nome nu sem caminho.")
-    normalized = _normalize_executable(tokens, ws_root=root)
-    root_res, iso_res, head = Path(root).resolve(), Path(iso_dir).resolve(), normalized[0]
+    root_res, iso_res = Path(root).resolve(), Path(iso_dir).resolve()
+    is_dist_exe = is_safe_dist_executable_token(tokens[0])
+    if is_dist_exe:
+        head = str(_resolve_contained_dist_executable(tokens[0], root_res))
+        normalized = [head, *tokens[1:]]
+    else:
+        if any(sep in tokens[0].strip() for sep in ("/", "\\", ":", "..")):
+            raise ValueError(f"smoke_cmd rejeitado: executável '{tokens[0]}' deve ser nome nu sem caminho.")
+        normalized = _normalize_executable(tokens, ws_root=root)
+        head = normalized[0]
     root_suite_cli = root_res / "src" / "suite" / "controllers" / "suite_cli.py"
-    head_base = Path(Path(head).name.rstrip(". ").lower()).stem.lower()
+    head_base = "" if is_dist_exe else Path(Path(head).name.rstrip(". ").lower()).stem.lower()
     is_py, is_pytest = (head_base == "py" or head_base.startswith("python")), head_base == "pytest"
     cargo_chk = head_base == "cargo" and len(normalized) >= 2 and normalized[1].strip() == "check"
     go_bld = head_base == "go" and len(normalized) >= 2 and normalized[1].strip() == "build"
     cli_ro = head_base == "suite-cli"
     if cli_ro: _assert_suite_cli_ro(normalized[1:])
-    entry_done = cli_ro or cargo_chk or go_bld or head_base in {"cargo", "go"}
+    entry_done = is_dist_exe or cli_ro or cargo_chk or go_bld or head_base in {"cargo", "go"}
     resolved, exp_sp, exp_fv, pend_flag, go_has_o, seen_pkg = [head], "", False, "", False, False
     for idx, raw_tok in enumerate(normalized[1:], start=1):
         tok = raw_tok.strip()
@@ -226,11 +251,12 @@ def execute_isolated_smoke_probe(ws_root: str | Path, *, cmd_override: str = "",
     if raw_tokens is None: return {"ok": True, "executed": False, "exit_code": 0, "command": "", "stdout_excerpt": "", "stderr_excerpt": "", "duration_ms": 0.0, "isolated_cwd": "", "error": ""}
     eff_timeout = float(timeout_sec) if timeout_sec is not None else load_project_scale_config(root).smoke_timeout_sec
     exec_fn = runner or run_silent
+    is_dist_exe = bool(raw_tokens) and is_safe_dist_executable_token(raw_tokens[0])
     with tempfile.TemporaryDirectory(prefix="suite_smoke_probe_", ignore_cleanup_errors=True) as iso_dir:
         iso_path = Path(iso_dir)
         try: resolved_argv = _resolve_workspace_tokens(raw_tokens, root, iso_path)
         except ValueError as exc: return _error_result(display_cmd, str(exc))
-        if runner is None and (guard_err := guard_executable_not_in_workspace(resolved_argv[0] if resolved_argv else "", root, extra_dirs=(iso_path,), allow_node_bin=False)):
+        if runner is None and not is_dist_exe and (guard_err := guard_executable_not_in_workspace(resolved_argv[0] if resolved_argv else "", root, extra_dirs=(iso_path,), allow_node_bin=False)):
             msg = f"Smoke '{display_cmd}' bloqueado: {guard_err}"
             append_diagnostic_log("smoke_probe", f"{msg} root='{root}'")
             return _error_result(display_cmd, msg, executed=False, isolated_cwd=str(iso_path))

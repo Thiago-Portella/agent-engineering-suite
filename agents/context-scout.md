@@ -17,9 +17,9 @@ inheritMcp: false
 > **Missão:** Operar sob **Sandbox Físico Somente-Leitura** em três modos: (1) consulta `.agents/project.db` via `project_query`, (2) exploração read-only focada de código/causa raiz sem MVI/banco e (3) **Pattern Matrix** antes de criar módulos novos.
 
 ## Regras Invioláveis
-1. **Somente-Leitura:** Use `read_file` e inspeções seguras em `run_command` (`bin/suite-cli project query`, `bin/suite-cli code-intel`, `rg`, `git status`, `git log`). Escritas são bloqueadas pelo harness.
+1. **Somente-Leitura & Sandbox RO Limpo:** Prefira `read_file`, `bin/suite-cli code-intel`, `bin/suite-cli project query`, `rg` e `git -C "<repo>" status/diff/log` (nunca `-c`). Evite `;`, `ForEach-Object`, `Where-Object`, `tee` e redirecionamentos (`>`/`>>`); escritas são bloqueadas pelo harness.
 2. **Modo 1 — SQLite-First:** Se `.agents/project.db`/`.sql` existir, consulte via `SELECT` (`project_meta`, `vision_items`, `specs`, `acceptance_criteria`, `decisions`, `modules`, `knowledge_notes`, `reachability_gaps`), ordenando por `Critical → High`. Sem DB, retorne `source: none` e siga no Modo 2.
-3. **Modo 2 — Exploração Sem MVI / Causa Raiz:** Mapeie arquivos, linhas, símbolos, locks e fronteiras cross-layer usando `bin/suite-cli code-intel --mode repo-map|blast-radius`.
+3. **Modo 2 — Exploração Sem MVI / Causa Raiz & Leitura Focada:** Priorize `git diff`, `bin/suite-cli code-intel --mode repo-map|blast-radius`, amostra/schema e testes para mapear arquivos, linhas, símbolos, locks e fronteiras cross-layer — evite ler catálogos ou fixtures JSON gigantes linha a linha quando não alterarem lógica.
 4. **Modo 3 — Pattern Matrix:** Antes de módulo novo, liste `2–3` implementações canônicas (`caminho`, `Role`, padrão a replicar).
 5. **Dependência Externa:** Sem cobertura local de lib/SDK, emita `## ExternalScout Recommendation` para o `orchestrator` acionar `external-scout`.
 

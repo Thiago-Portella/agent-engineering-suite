@@ -11,7 +11,8 @@ from urllib.parse import quote
 
 from suite.adapters.project_schema_repair_adapter import (
     SchemaDowngradeError as SchemaDowngradeError, _raise_if_downgrade, _sql_is_newer,
-    assert_no_schema_downgrade, ensure_schema_synced_with_repair, is_db_divergent_from_sql, record_applied_sql_sha256,
+    assert_no_schema_downgrade, compute_sql_sha256, ensure_schema_synced_with_repair,
+    is_db_divergent_from_sql, read_applied_sql_sha256, record_applied_sql_sha256,
 )
 from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_DB_USER_VERSION, PROJECT_SCHEMA_SQL, PROJECT_SCHEMA_VERSION
 from suite.policies.project_sql_policy import validate_readonly_sql
@@ -269,7 +270,9 @@ class ProjectDbCoreAdapter:
                 if same:
                     if st_sql.st_mtime > (db_mtime := db_path.stat().st_mtime):
                         os.utime(sql_path, (db_mtime, db_mtime)); st_sql = sql_path.stat()
-                    _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload)); record_applied_sql_sha256(db_path, sql_path)
+                    _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload))
+                    if read_applied_sql_sha256(db_path) != compute_sql_sha256(sql_path):
+                        record_applied_sql_sha256(db_path, sql_path)
                     return sql_path
             _write_sql_payload(sql_path, payload)
             if sql_path.stat().st_mtime > (db_mtime := db_path.stat().st_mtime): os.utime(sql_path, (db_mtime, db_mtime))

@@ -1,7 +1,7 @@
 # Role: adapter
 """Adaptador de inspeção Git, mutação AST isolada e certificação completa sem shell=True."""
 
-import ast, os, re, shlex, time
+import ast, os, shlex, time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,6 +9,7 @@ from typing import Any, Callable
 
 from suite.adapters.diff_coverage_adapter import measure_python_diff_coverage
 from suite.adapters.git_diff_stats_adapter import measure_changed_line_numbers_by_file
+from suite.adapters.mutation_batch_adapter import MUTABLE_ROLE_RE, PURE_ROLE_RE, run_parallel_mutation_batch
 from suite.adapters.mutation_runner_adapter import ALLOWED_TEST_RUNNERS, parse_safe_test_argv, resolve_execution_cwd, run_isolated_mutation_trial
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_scale_config_adapter import load_project_scale_config
@@ -26,21 +27,12 @@ from suite.adapters.verify_command_adapter import (
 )
 from suite.policies.change_impact_policy import is_dirty_tracked_file
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_test_code_file
-from suite.policies.mutation_scope_policy import (
-    TestReferenceIndex,
-    build_test_reference_index,
-    collect_sources_covered_by_targets,
-    find_referencing_test_files_indexed,
-    select_pytest_argv_targets,
-    should_disable_pytest_autoload,
-)
+from suite.policies.mutation_scope_policy import TestReferenceIndex, build_test_reference_index, should_disable_pytest_autoload
 from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.policies.verify_command_policy import detect_zero_test_pass
 
 _DEFAULT_RUN_SILENT, _DEFAULT_RESOLVE_REAL_PYTHON = run_silent, resolve_real_python_executable
 _SKIP_TEST_WALK_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".hypothesis", ".tmp"})
-PURE_ROLE_RE = re.compile(r"^\s*#\s*Role:\s*(policy|value)\b", re.IGNORECASE | re.MULTILINE)
-MUTABLE_ROLE_RE = re.compile(r"^\s*#\s*Role:\s*(policy|value|entity|service|adapter|controller)\b", re.IGNORECASE | re.MULTILINE)
 _ARGV_STACK_MAP = {
     "python": "python", "python3": "python", "py": "python", "pytest": "python", "unittest": "python", "tox": "python", "nox": "python",
     "npm": "node", "npx": "node", "pnpm": "node", "yarn": "node", "bun": "node", "vitest": "node", "jest": "node", "mocha": "node", "node": "node",
@@ -102,6 +94,7 @@ def execute_mutation_trial(
     python_resolver: Callable[[], str] | None = None, target_lines: Iterable[int] | None = None,
     precomputed_test_entries: Mapping[str, str | bytes] | None = None,
     test_reference_index: TestReferenceIndex | None = None,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Delega a mutação AST isolada preservando compatibilidade com monkeypatches do módulo."""
     eff_runner = runner if runner is not None else (run_silent if run_silent is not _DEFAULT_RUN_SILENT else None)
@@ -111,6 +104,7 @@ def execute_mutation_trial(
         cwd_override=cwd_override, disable_plugin_autoload=disable_plugin_autoload, stop_on_first_survivor=stop_on_first_survivor,
         fast=fast, use_cache=use_cache, runner=eff_runner, python_resolver=eff_py_resolver, target_lines=target_lines,
         precomputed_test_entries=precomputed_test_entries, test_reference_index=test_reference_index,
+        max_workers=max_workers,
     )
 
 def _collect_workspace_test_map(root: Path) -> dict[Path, str]:
@@ -227,6 +221,7 @@ def execute_full_workspace_verification(
         except OSError as exc:
             return (None, exc, time.monotonic() - t0)
 
+    suite_start_ts = time.time()
     with ThreadPoolExecutor(max_workers=3) as phase1_pool:
         f_static = phase1_pool.submit(run_repo_static_checks, ws_root, eff_stack, runner=patched_runner, timeout_sec=scale_cfg.static_timeout_sec)
         f_suite = phase1_pool.submit(_run_suite_task)
@@ -249,38 +244,21 @@ def execute_full_workspace_verification(
     diff_cov: dict[str, Any] = {"ok": True, "available": False, "ratio": 1.0, "min_ratio": 0.8, "covered_lines": 0, "total_lines": 0, "uncovered_by_file": {}}
 
     def _run_auto_mutation() -> tuple[str | None, int, list[dict[str, Any]]]:
-        total_surv, details = 0, []
-        for tf in touched_files:
-            raw_tp = Path(tf)
-            tp = raw_tp.resolve() if raw_tp.is_absolute() else (ws_root / raw_tp).resolve()
-            if tp.suffix.lower() != ".py" or not tp.is_file() or not tp.is_relative_to(ws_root): continue
-            target_rel = str(tp.relative_to(ws_root)).replace("\\", "/")
-            if target_rel in rel_to_path or is_test_code_file(target_rel): continue
-            hdr = "\n".join(tp.read_text(encoding="utf-8", errors="ignore").splitlines()[:5])
-            is_pure = bool(PURE_ROLE_RE.search(hdr))
-            if not (is_pure or MUTABLE_ROLE_RE.search(hdr)): continue
-            diff_lines = diff_lines_cf.get(target_rel.casefold())
-            if not is_pure and not diff_lines: continue
-            selected_rel = find_referencing_test_files_indexed(target_rel, test_ref_index, ordered_exec_keys) if ordered_exec_keys else []
-            candidate_rel = [k for k in (selected_rel or ordered_exec_keys) if k in rel_to_path]
-            if not custom_mut_cmd and not candidate_rel: continue
-            compact_targets = select_pytest_argv_targets(candidate_rel, ordered_exec_keys)
-            covered_sources = collect_sources_covered_by_targets(compact_targets, rel_test_sources) if compact_targets else list(rel_test_sources.values())
-            mut_argv = [effective_py.replace("\\", "/"), "-B", "-m", "pytest", *compact_targets, "-q", "-p", "no:cacheprovider", "--tb=no"]
-            mres = execute_mutation_trial(
-                str(tp), custom_mut_cmd or shlex.join(mut_argv), max_mutants=max_auto_mutants, timeout_sec=mut_timeout,
-                cwd_override=ws_root, disable_plugin_autoload=should_disable_pytest_autoload(covered_sources),
-                stop_on_first_survivor=False, fast=True, use_cache=True, target_lines=(diff_lines if diff_lines else None),
-                precomputed_test_entries=rel_test_sources, test_reference_index=test_ref_index,
-            )
-            surv = list(mres.get("survived") or [])
-            if not mres.get("success", False) and not surv:
-                mut_err = str(mres.get("error") or f"Erro interno na mutação de '{tp.name}'.")
-                append_diagnostic_log("verification", f"Mutação falhou em {tp.name}: {mut_err}")
-                return (f"Falha na mutação automática de '{tp.name}': {mut_err}", total_surv, details)
-            total_surv += len(surv)
-            details.extend({"file": tp.name, **s} for s in surv)
-        return (None, total_surv, details)
+        batch = run_parallel_mutation_batch(
+            ws_root,
+            touched_files,
+            rel_to_path,
+            rel_test_sources,
+            ordered_exec_keys,
+            test_ref_index,
+            diff_lines_cf,
+            effective_py=effective_py,
+            custom_mut_cmd=custom_mut_cmd,
+            max_auto_mutants=max_auto_mutants,
+            mut_timeout=mut_timeout,
+            trial_fn=execute_mutation_trial,
+        )
+        return (batch["fatal_error"], int(batch["mutants_survived"]), list(batch["details"]))
 
     if eff_stack == "python" and diff_lines_map:
         with ThreadPoolExecutor(max_workers=1) as phase2_pool:
@@ -289,6 +267,7 @@ def execute_full_workspace_verification(
                 ws_root, diff_lines_map, rel_test_sources, rel_to_path,
                 py_exe=effective_py, timeout_sec=mut_timeout, runner=patched_runner,
                 env_base=suite_env, test_reference_index=test_ref_index,
+                suite_start_ts=suite_start_ts,
             )
             mut_fatal_err, total_survived, survived_details = _run_auto_mutation()
             diff_cov = f_cov.result()
@@ -308,4 +287,4 @@ def execute_full_workspace_verification(
         return _fail_verify(cmd_label, f"Smoke real falhou: {smoke_err}", static_passed=True, survived_details=survived_details, smoke_cmd=smoke_cmd, diff_coverage=diff_cov)
     return {"ok": True, "command": cmd_label, "mutants_survived": 0, "survived_details": survived_details, "static_passed": True, "smoke_passed": bool(smoke_res.get("ok", False)), "smoke_cmd": smoke_cmd, "diff_coverage": diff_cov, "error": ""}
 
-__all__ = ["ALLOWED_TEST_RUNNERS", "execute_full_workspace_verification", "execute_mutation_trial", "inspect_git_modified_code_files", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent"]
+__all__ = ["ALLOWED_TEST_RUNNERS", "MUTABLE_ROLE_RE", "PURE_ROLE_RE", "execute_full_workspace_verification", "execute_mutation_trial", "inspect_git_modified_code_files", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent"]
