@@ -7,6 +7,7 @@ Schema esperado em ``args``:
 - ``partitions`` (list[str | dict]): arquivos, diretórios ou partições a inspecionar em paralelo.
 - ``model`` (str, opcional): modelo dos scouts (default: ``"flash"``).
 - ``max_concurrency`` (int, opcional): concorrência máxima por lote (default: ``8``, teto: ``12``).
+- ``checklist`` (str | list[str], opcional): itens forenses injetados no prompt global de todas as partições.
 """
 
 from __future__ import annotations
@@ -31,6 +32,10 @@ AUDIT_SCHEMA: dict[str, Any] = {
                     "line": {"type": "integer"},
                     "severity": {"type": "string"},
                     "message": {"type": "string"},
+                    "category": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "evidence": {"type": "string"},
+                    "recommendation": {"type": "string"},
                 },
                 "required": ["message"],
             },
@@ -46,6 +51,42 @@ def _resolve_max_concurrency(raw: Any) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
         raise ValueError(f"args['max_concurrency'] deve ser um inteiro positivo, recebido: {raw!r}")
     return min(raw, MAX_CONCURRENCY_CEILING)
+
+
+_OPTIONAL_FINDING_FIELDS: tuple[str, ...] = ("category", "symbol", "evidence", "recommendation")
+
+
+def _resolve_checklist(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError("args['checklist'] deve ser uma string não vazia quando informado.")
+        return [cleaned]
+    if isinstance(raw, list):
+        if not raw:
+            raise ValueError("args['checklist'] não pode ser uma lista vazia.")
+        items: list[str] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError(f"args['checklist'][{idx}] deve ser uma string não vazia, recebido: {item!r}")
+            items.append(item.strip())
+        return items
+    raise ValueError(f"args['checklist'] deve ser str ou list[str], recebido: {type(raw).__name__}")
+
+
+def _normalize_finding(item: Any) -> dict[str, Any]:
+    if not isinstance(item, dict):
+        raise TypeError(f"Item de 'findings' deve ser objeto JSON, recebido: {type(item).__name__}")
+    normalized: dict[str, Any] = {k: v for k, v in item.items() if k not in _OPTIONAL_FINDING_FIELDS}
+    for field in _OPTIONAL_FINDING_FIELDS:
+        raw_val = item.get(field)
+        if isinstance(raw_val, str):
+            cleaned = raw_val.strip()
+            if cleaned:
+                normalized[field] = cleaned
+    return normalized
 
 
 def _normalize_output(raw: Any) -> dict[str, Any]:
@@ -66,13 +107,23 @@ def _partition_label(partition: Any) -> str:
     return str(partition)
 
 
-def _build_audit_prompt(workspace: str, goal: str, partition: Any) -> str:
+def _build_audit_prompt(
+    workspace: str,
+    goal: str,
+    partition: Any,
+    checklist: list[str] | None = None,
+) -> str:
     label = _partition_label(partition)
     detail = json.dumps(partition, ensure_ascii=False) if isinstance(partition, dict) else label
+    checklist_block = ""
+    if checklist:
+        bullets = "\n".join(f"- {item}" for item in checklist)
+        checklist_block = f"Checklist obrigatório de auditoria:\n{bullets}\n"
     return (
         f"Auditoria somente leitura no workspace `{workspace}`.\n"
         f"Objetivo: {goal}\n"
         f"Partição atribuída: {detail}\n"
+        f"{checklist_block}"
         "Inspecione exclusivamente a partição acima sem editar arquivos. "
         "Se estiver limpa, retorne `has_findings: false` e `findings: []`; "
         "caso contrário, liste apenas achados concretos conforme AUDIT_SCHEMA."
@@ -102,11 +153,12 @@ else:
     raise ValueError("args['model'] deve ser uma string não vazia quando informado.")
 
 _max_concurrency = _resolve_max_concurrency(_raw_args.get("max_concurrency"))
+_checklist = _resolve_checklist(_raw_args.get("checklist"))
 
 
 async def _audit_partition(partition: Any) -> dict[str, Any]:
     label = _partition_label(partition)
-    prompt = _build_audit_prompt(_workspace, _goal, partition)
+    prompt = _build_audit_prompt(_workspace, _goal, partition, _checklist)
     try:
         raw_out = await agent(
             prompt=prompt,
@@ -127,7 +179,8 @@ async def _audit_partition(partition: Any) -> dict[str, Any]:
             raise ValueError("Saída contraditória: has_findings=True com findings vazio.")
         if raw_has is False and len(raw_findings) > 0:
             raise ValueError("Saída contraditória: has_findings=False com findings não-vazio.")
-        return {"ok": True, "partition": label, "findings": list(raw_findings), "error": None}
+        normalized_findings = [_normalize_finding(item) for item in raw_findings]
+        return {"ok": True, "partition": label, "findings": normalized_findings, "error": None}
     except Exception as exc:
         err = f"{type(exc).__name__}: {exc}"
         log(f"[audit_fanout] Falha isolada na partição {label}: {err}")
@@ -142,9 +195,13 @@ for _i in range(0, len(_partitions), _max_concurrency):
 
 _findings: list[Any] = []
 _errors: list[dict[str, str]] = []
+_clean_partitions = 0
 for _item in _outcomes:
     if _item["ok"]:
-        _findings.extend(_item["findings"])
+        if _item["findings"]:
+            _findings.extend(_item["findings"])
+        else:
+            _clean_partitions += 1
     else:
         _errors.append({"partition": _item["partition"], "error": _item["error"]})
 
@@ -153,6 +210,8 @@ result: dict[str, Any] = {
     "model": _selected_model,
     "max_concurrency": _max_concurrency,
     "partitions_audited": len(_partitions),
+    "clean_partitions": _clean_partitions,
+    "failed_partitions": len(_errors),
     "findings": _findings,
     "errors": _errors,
 }

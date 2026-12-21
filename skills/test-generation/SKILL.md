@@ -20,3 +20,8 @@ Coordena a autoria e certificação completa de testes automatizados delegando a
    - **UI Web:** navegação e auditoria real no navegador via MCP `chrome-devtools` (fluxo de usuário, console sem erros, acessibilidade/a11y).
    - **Apps Desktop / Audiogames Acessíveis:** validação real de teclado, fala e foco via MCP `screen-readers-mcp` / NVDA em sandbox isolado (`nvda-sandbox`).
 5. **Auditar Rigor & Velocidade:** Confirme casos positivos/negativos/fronteira, cobertura AST real de imports, Pirâmide de Velocidade (90% in-process `< 20ms`, fixtures `scope="session"`, zero `-m venv`/`pip install`/`sleep >= 0.5s`, `Hypothesis` com `max_examples=20`), `mutants_survived == 0` nos 6 papéis concretos e `diff-coverage >= 80%` em `suite-cli verify`.
+
+## Blindagem Anti-Fixture-Boazinha, Service-Replay & UI Real
+- **Service-Replay Sem Mocks de Fronteira:** Todo contraexemplo da `policy` deve ser re-executado através do `service` real (sem `lambda`/stub que mascare overrides, normalizações ou validações de fronteira).
+- **Invariantes Semânticos Obrigatórios (quando aplicáveis):** Exercite `NaN`/`±Inf` (inclusive antes de clamps `max(0.0, x)`), Unicode `NFD` vs `NFC`, fronteiras válidas extremas (`±90°`/`±180°`, `359.7°`), plural `0/1/2`, **2 chamadas sequenciais** (`2x`) sobre caches em disco com parâmetro relaxado, ordem de join/streaming e competidores espaciais próximos.
+- **UI & Acessibilidade Real:** Nunca valide diálogos ou janelas apenas por handler privado `._on_*` sem `Show()` + `FindFocus()` + transições `1->0`; quando disponível no ambiente, recomende e use MCP `screen-readers-mcp` para validar foco, teclado e fala reais.

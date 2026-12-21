@@ -27,6 +27,7 @@ inheritMcp: true
 2. **Órfãos & Decisões:** Caçar promessas sem consumidor, variáveis write-only, testes de flag interna e handlers/rotas mortos (`orphans_checked: true` + `orphans_detail`); zero contorno de `decisions` (`**Decided**` exige `approved_by_human=true`).
 3. **Estrutura & Rigor:** `modules` sincronizado com o disco (`project_sync_modules`), `Role:` único (`<= 350L` prod / `<= 500L` testes), pureza em `policy`/`value`, sem `utils`/`helpers` e `README.md` sem links quebrados. Exigir testes de efeito observável, imports AST reais, `mutants_survived == 0` nos 6 papéis e `diff-coverage >= 80%`.
 4. **Travas de Fronteira:** Para cada **fronteira produtor↔consumidor** editada, audite o **outro lado** (**tamanhos**, **rótulos**, **modos**/flags e regressões induzidas); exija **Ground Truth** comprovado em constantes/protocolos (sem prova nem `reachability_gap`, reprove); reprove **sobrescritas amplas** (exija non-clobber cirúrgico).
+5. **Cross-Phase Fora do Diff & Irmãos:** Ao endurecer DTO/schema/enum/validação, rastreie via `code_intel` todos os produtores↔consumidores no repo (mesmo fora do `git diff`) e cobre paridade de invariantes entre métodos irmãos.
 
 ## 3. Protocolo de QA Real / Dogfooding (4 Superfícies)
 Além dos testes unitários e do `verify_receipt`, audite evidência real de **QA Real / Dogfooding** (e exercite o runtime quando couber no sandbox somente-leitura) em entregas com superfície executável:

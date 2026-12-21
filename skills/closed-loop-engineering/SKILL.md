@@ -39,3 +39,7 @@ Regula especificações verificáveis em `.agents/project.db` + `.agents/project
 ## 5. Engenharia Defensiva (Ground Truth & Anti-Viés de Teste Verde)
 - **Ground Truth Fail-Closed:** Proibido chutar constantes, protocolos ou formatos sem prova (código, doc oficial ou captura real); sem **Ground Truth**, falhe fechado e abra `reachability_gaps`.
 - **Anti-Viés de Teste Verde:** Nunca preserve bug comprovado para manter teste antigo/legado; corrija a causa raiz e alinhe o teste (escalonando ao humano se colidir com `**Decided**`). Persista achados laterais em `reachability_gaps` ou `knowledge_notes` no `.agents/project.db`.
+
+## 6. Auditoria Cross-Phase & Forense entre Marcos
+- **Rastreio Fora do Diff (`code_intel`) & Paridade de Irmãos:** Ao endurecer contratos (DTO, schema, enum ou validação), rastreie produtores e consumidores **fora do diff** via `code_intel` (`blast_radius`/`repo_map`) e valide paridade de invariantes entre métodos irmãos antes de encerrar a spec.
+- **Varredura Forense Multi-Domínio entre Fases/Marcos:** Entre fases ou marcos maiores, execute auditoria forense periódica em paralelo via `skills/context-discovery/scripts/audit_fanout.py` (com `checklist` global e `model="inherit"` em varreduras profundas) para detectar quebras cross-phase, envenenamento de cache, gargalos de streaming e falhas de foco UI.

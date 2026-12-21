@@ -10,9 +10,21 @@ from typing import Any
 from suite.policies.mutation_scope_policy import _parse_ast_or_reason, find_untested_modules_ast as _find_untested_py_ast
 from suite.policies.path_identity_policy import normalize_posix_path
 
-__all__ = ["audit_python_test_rigor", "evaluate_diff_coverage", "extract_executable_lines", "find_untested_modules_ast", "parse_git_diff_added_lines"]
+__all__ = [
+    "audit_python_test_rigor",
+    "collect_python_file_warnings",
+    "collect_python_prod_warnings",
+    "collect_python_test_warnings",
+    "evaluate_diff_coverage",
+    "extract_executable_lines",
+    "find_untested_modules_ast",
+    "parse_git_diff_added_lines",
+]
 
 _SHALLOW_CALLS = frozenset({"isinstance", "hasattr", "callable", "bool"})
+_GUI_ROOT_PACKAGES = frozenset({"wx", "PyQt5", "PyQt6", "PySide2", "PySide6", "tkinter"})
+_UI_FOCUS_SYMBOLS = frozenset({"FindFocus", "GetFocus", "Show", "ShowModal", "simulate_key", "simulate_key_down", "focus_get"})
+_NAN_GUARD_SYMBOLS = frozenset({"isfinite", "isnan"})
 _REGEX_METHODS = frozenset({"match", "search", "fullmatch"})
 _MOCK_CTORS = frozenset({"Mock", "MagicMock", "AsyncMock", "create_autospec"})
 _MOCK_PATCH_OBJ = frozenset({"patch.object", "mock.patch.object", "unittest.mock.patch.object", "mocker.patch.object"})
@@ -240,3 +252,64 @@ def evaluate_diff_coverage(diff_lines_by_file: Mapping[str, set[int]], executed_
         return {"ok": True, "available": False, "ratio": 1.0, "min_ratio": float(min_ratio), "covered_lines": 0, "total_lines": 0, "uncovered_by_file": {}}
     ratio = covered / total
     return {"ok": (ratio + 1e-9) >= float(min_ratio), "available": True, "ratio": ratio, "min_ratio": float(min_ratio), "covered_lines": covered, "total_lines": total, "uncovered_by_file": uncovered}
+
+
+def collect_python_test_warnings(tree: ast.AST) -> list[str]:
+    """Emite aviso não-bloqueante quando teste GUI chama handler privado ._on_* sem foco/exibição real."""
+    has_gui = False
+    has_focus = False
+    private_calls: list[tuple[int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            if any(alias.name.split(".")[0] in _GUI_ROOT_PACKAGES for alias in node.names):
+                has_gui = True
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.split(".")[0] in _GUI_ROOT_PACKAGES:
+                has_gui = True
+        elif isinstance(node, ast.Name) and node.id in _UI_FOCUS_SYMBOLS:
+            has_focus = True
+        elif isinstance(node, ast.Attribute) and node.attr in _UI_FOCUS_SYMBOLS:
+            has_focus = True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr.startswith("_on_"):
+            private_calls.append((node.lineno, node.func.attr))
+    if not has_gui or has_focus or not private_calls:
+        return []
+    lineno, attr = min(private_calls)
+    return [
+        f"Linha {lineno}: teste GUI invoca handler privado '.{attr}()' sem validar foco/exibição real "
+        "(Show/FindFocus); valide foco real (Show() + FindFocus() + transições 1->0) para não mascarar "
+        "roubo de foco ou foco órfão Win32."
+    ]
+
+
+def collect_python_prod_warnings(tree: ast.AST) -> list[str]:
+    """Emite aviso não-bloqueante para clamp float max(0.0, ...) sem checagem de finitude (isfinite/isnan)."""
+    has_nan_guard = False
+    clamp_lines: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id in _NAN_GUARD_SYMBOLS:
+            has_nan_guard = True
+        elif isinstance(node, ast.Attribute) and node.attr in _NAN_GUARD_SYMBOLS:
+            has_nan_guard = True
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "max"
+            and any(isinstance(a, ast.Constant) and isinstance(a.value, float) and a.value == 0.0 for a in node.args)
+            and any(not isinstance(a, ast.Constant) for a in node.args)
+        ):
+            clamp_lines.append(node.lineno)
+    if has_nan_guard or not clamp_lines:
+        return []
+    return [
+        f"Linha {min(clamp_lines)}: clamp float 'max(0.0, ...)' sem checagem de finitude; "
+        "em Python max(0.0, nan) retorna 0.0 silenciando NaN/±Inf — valide math.isfinite(...) antes do clamp."
+    ]
+
+
+def collect_python_file_warnings(content: str, *, is_test_file: bool) -> list[str]:
+    """Coleta avisos AST forenses não-bloqueantes para código Python de teste ou produção."""
+    tree, _ = _parse_ast_or_reason(content)
+    if tree is None:
+        return []
+    return collect_python_test_warnings(tree) if is_test_file else collect_python_prod_warnings(tree)

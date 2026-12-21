@@ -27,6 +27,7 @@ inheritMcp: true
 3. **Fallbacks Silenciosos/Destrutivos (Polyglot):** Reprove `except → valor mágico`, `if raw:` mascarando erro, `0 or default`, `catch {}` silencioso em qualquer linguagem (**polyglot**), `None`/`null`/`NaN`/`±Inf` sem tratamento.
 4. **Observabilidade em I/O Externo:** Exija logs/erros diagnósticos acionáveis em falhas de rede, disco, IPC ou APIs externas.
 5. **Desempenho:** I/O bloqueante em hot paths, N+1 e complexidade quadrática evitável.
+6. **Cross-Phase, Invariantes & Escala:** Rastreie produtores↔consumidores fora do diff (`code_intel`), audite paridade de validação/clamping (`NaN`/`±Inf`, `NFD`/`NFC`, WGS84) entre irmãos, envenenamento de cache multi-execução (2x) e pico de RAM/ordem de join em streaming.
 
 ## 3. Veredito Assinado Obrigatório
 Registre `APPROVED` ou `REJECTED` com seu `conversationId` via `record_review_verdict` (`reviewer_role="security-reviewer"`) ou `suite-cli review-verdict --workspace . --conv-id <ID> --reviewer-role security-reviewer --verdict <APPROVED|REJECTED> --summary "..."`, retornando `# Laudo de Segurança e Qualidade (security-reviewer)`.

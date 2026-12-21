@@ -29,11 +29,11 @@ from suite.policies.agent_gate_policy import (
     requires_independent_reviews,
 )
 from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_dirty_tracked_file, relativize_to_workspace
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file, simulate_proposed_edit, validate_code_hygiene
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file, is_test_code_file, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
-from suite.policies.test_rigor_policy import find_untested_modules_ast
+from suite.policies.test_rigor_policy import collect_python_file_warnings, find_untested_modules_ast
 from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
 from suite.services.review_certification_service import (
     collect_candidate_code_files,
@@ -124,6 +124,8 @@ def check_file_gates(
         syntax_summary=syntax_summary, existing_syntax_summary=old_syn, exempt_globs=exempt_globs,
     )
     warnings = _untested_module_warnings(rel_path, disk_target, ws_str or repo_root) if (exists or content is not None) else []
+    if extract_stem_and_suffix(rel_path)[1] == ".py":
+        warnings.extend(collect_python_file_warnings(effective_text, is_test_file=is_test_code_file(rel_path)))
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations, "warnings": warnings}
 
 
