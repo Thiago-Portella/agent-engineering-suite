@@ -8,7 +8,13 @@ from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_scale_config_adapter import load_project_scale_config, resolve_workspace_relative_path
-from suite.adapters.repo_root_adapter import detect_workspace_stack, is_artifact_path, resolve_repo_root
+from suite.adapters.repo_root_adapter import (
+    canonicalize_fs_path,
+    detect_workspace_stack,
+    is_artifact_path,
+    resolve_repo_root,
+    resolve_touched_repo_root,
+)
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
@@ -241,20 +247,25 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
         return {"decision": "allow"}
 
     tstate = vstore.get_tree_state(root_id)
+    touched = list(tstate.get("touched_files") or [])
     repo_root, ws_canon = resolve_repo_root(workspaces)
     ws_base = ws_canon if workspaces else (tstate.get("repo_root") or repo_root or None)
-    candidate_files = collect_candidate_code_files(tstate, workspace=ws_base)
+    touched_root = resolve_touched_repo_root(touched, canonicalize_fs_path(ws_base) if ws_base else "", repo_root)
+    is_cross_repo = bool(touched_root)
+    eff_repo_root = touched_root if is_cross_repo else repo_root
+    eff_ws_base = touched_root if is_cross_repo else ws_base
+    candidate_files = collect_candidate_code_files(tstate, workspace=eff_ws_base)
     dirty_code = bool(tstate.get("dirty_code", False))
     if not candidate_files and not dirty_code:
         return {"decision": "allow"}
 
-    code_candidates = [fp for fp in candidate_files if extract_stem_and_suffix(_rel(fp, ws_base, repo_root))[1] in CODE_EXTENSIONS]
+    code_candidates = [fp for fp in candidate_files if extract_stem_and_suffix(_rel(fp, eff_ws_base, eff_repo_root))[1] in CODE_EXTENSIONS]
     new_prod_set = set(tstate.get("new_prod_files") or [])
-    stop_exempt_globs = _load_exempt_globs(ws_base, repo_root) if code_candidates else ()
+    stop_exempt_globs = _load_exempt_globs(eff_ws_base, eff_repo_root) if code_candidates else ()
     disk_violations = group_disk_violations(
         code_candidates, new_prod_set,
         lambda fp, txt, is_new_file: validate_code_hygiene(
-            _rel(fp, ws_base, repo_root), txt, is_new_file=is_new_file, existing_content="",
+            _rel(fp, eff_ws_base, eff_repo_root), txt, is_new_file=is_new_file, existing_content="",
             syntax_summary=summarize_polyglot_syntax(fp, txt), exempt_globs=stop_exempt_globs,
         ),
     )
@@ -264,13 +275,13 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
     if conv_id != root_id or payload.get("fullyIdle") is False or vstore.consume_async_wait(conv_id):
         return {"decision": "allow"}
 
-    touched = list(tstate.get("touched_files") or [])
     new_prod = list(tstate.get("new_prod_files") or [])
-    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files, workspace=ws_base)
+    _, current_digest = vstore.compute_candidate_entries_and_digest(candidate_files, workspace=eff_ws_base)
     verified_dig = str(tstate.get("last_verified_digest") or "")
     static_smoke_ok = bool(tstate.get("last_verified_static_passed")) and bool(tstate.get("last_verified_smoke_passed"))
     if dirty_code or (bool(candidate_files) and not (bool(verified_dig) and verified_dig == current_digest and static_smoke_ok)):
-        stack_id, dev_py = detect_workspace_stack(workspaces, touched or candidate_files)
+        stack_ws = [eff_repo_root] if is_cross_repo else workspaces
+        stack_id, dev_py = detect_workspace_stack(stack_ws, touched or candidate_files)
         suggested = suggest_verification_command(stack_id, has_dev_py=(dev_py is not None), dev_py_rel=str(dev_py) if dev_py else "tools/dev.py")
         return {
             "decision": "continue",
@@ -279,17 +290,18 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
             f"(comandos diretos via run_command como pytest, npm test ou cargo test NÃO limpam dirty_code).\nReferência da stack: {suggested}",
         }
 
-    proj_ws = repo_root or (workspaces[0] if workspaces else ".")
-    rel_touched = [_rel(p, ws_base, repo_root) for p in touched]
-    rel_new_prod = [_rel(p, ws_base, repo_root) for p in new_prod]
+    proj_ws = touched_root or repo_root or (workspaces[0] if workspaces else ".")
+    rel_touched = [_rel(p, eff_ws_base, eff_repo_root) for p in touched]
+    rel_new_prod = [_rel(p, eff_ws_base, eff_repo_root) for p in new_prod]
     sens = read_project_sensitive_paths(proj_ws)
     need_reviews = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sens)
     if not need_reviews and exceeds_substantial_change_threshold({p: 1 for p in rel_touched}, threshold=1):
-        changed_lines = measure_changed_lines_by_file(workspaces[0] if workspaces else proj_ws, touched)
+        diff_ws = proj_ws if is_cross_repo else (workspaces[0] if workspaces else proj_ws)
+        changed_lines = measure_changed_lines_by_file(diff_ws, touched)
         need_reviews = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sens, changed_lines_by_file=changed_lines)
     if need_reviews:
-        prod_candidates = collect_prod_candidate_files(tstate, workspace=ws_base)
-        prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=ws_base)[1] if prod_candidates else ""
+        prod_candidates = collect_prod_candidate_files(tstate, workspace=eff_ws_base)
+        prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=eff_ws_base)[1] if prod_candidates else ""
         missing = missing_or_stale_reviews(tstate.get("verdicts") or {}, current_digest, current_prod_digest=prod_digest)
         if missing:
             return {

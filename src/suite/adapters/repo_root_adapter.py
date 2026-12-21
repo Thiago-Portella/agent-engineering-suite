@@ -134,6 +134,38 @@ def resolve_repo_root(workspace_paths: list[str] | None) -> tuple[str, str]:
     return workspace_canon, workspace_canon
 
 
+def _detect_path_project_root(abs_path: str) -> str | None:
+    """Resolve a raiz real (.git/.worktree_root ou, fora de Git, .agents/project.{db,sql}) de um caminho absoluto."""
+    cur = Path(abs_path)
+    parents = (cur, *cur.parents)
+    for parent in parents:
+        if (parent / ".worktree_root").is_file() or (parent / ".git").exists():
+            return resolve_repo_root([abs_path])[0]
+    for parent in parents:
+        if (parent / ".agents" / "project.db").is_file() or (parent / ".agents" / "project.sql").is_file():
+            return canonicalize_fs_path(parent)
+    return None
+
+
+def resolve_touched_repo_root(touched: list[str], ws_canon: str = "", repo_root: str = "") -> str | None:
+    """Retorna a raiz real comum quando todos os arquivos tocados absolutos pertencem a outro repositório."""
+    roots: set[str] = set()
+    for raw in touched:
+        if not (text := str(raw or "").strip()):
+            continue
+        if not Path(text).is_absolute():
+            return None
+        canon_p = canonicalize_fs_path(text)
+        if (ws_canon and is_canonical_subpath(canon_p, ws_canon)) or (repo_root and is_canonical_subpath(canon_p, repo_root)):
+            return None
+        if not (root := _detect_path_project_root(text)) or (ws_canon and is_canonical_subpath(ws_canon, root)):
+            return None
+        roots.add(root)
+        if len(roots) > 1:
+            return None
+    return next(iter(roots)) if len(roots) == 1 else None
+
+
 def normalize_rel_path(file_path: str, workspace_path: str, repo_root: str) -> str:
     """Converte o caminho alvo em caminho relativo estável ao repositório."""
     if not file_path:
