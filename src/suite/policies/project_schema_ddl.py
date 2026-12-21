@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     title TEXT NOT NULL,
     role TEXT NOT NULL,
     target_files TEXT NOT NULL DEFAULT '[]',
+    context_files TEXT NOT NULL DEFAULT '[]',
+    reference_files TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL DEFAULT 'pending',
     summary TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
@@ -167,6 +169,8 @@ CREATE INDEX IF NOT EXISTS idx_review_verifications_spec ON review_verifications
 PROJECT_SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("specs", "domain_scope", "ALTER TABLE specs ADD COLUMN domain_scope TEXT NOT NULL DEFAULT ''"),
     ("knowledge_notes", "path_globs", "ALTER TABLE knowledge_notes ADD COLUMN path_globs TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "context_files", "ALTER TABLE tasks ADD COLUMN context_files TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "reference_files", "ALTER TABLE tasks ADD COLUMN reference_files TEXT NOT NULL DEFAULT '[]'"),
 )
 
 # Ordem topológica de FKs garantindo reimportação determinística de .agents/project.sql.
@@ -211,7 +215,10 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("knowledge_notes", ("id", "kind", "priority", "topic", "body", "path_globs", "updated_at"), "id"),
     (
         "tasks",
-        ("feature", "subtask_id", "title", "role", "target_files", "status", "summary", "updated_at"),
+        (
+            "feature", "subtask_id", "title", "role", "target_files",
+            "context_files", "reference_files", "status", "summary", "updated_at",
+        ),
         "feature, subtask_id",
     ),
     ("task_dependencies", ("feature", "subtask_id", "depends_on"), "feature, subtask_id, depends_on"),

@@ -44,7 +44,13 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "record_review_verdict",
-        "description": "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer) (params: reviewer_role, verdict, conv_id=<SEU_SUBAGENT_ID_NAO_RAIZ>, workspace, spec_id, summary, evidence={reachability: list[str], orphans_checked: bool, vision_alignment: str, e2e_evidence: str}, verifications: list[dict], gaps: list[dict]).",
+        "description": (
+            "Registra veredito criptográfico assinado por subagente revisor (spec-reviewer ou security-reviewer) "
+            "(params: reviewer_role, verdict, conv_id=<SEU_SUBAGENT_ID_NAO_RAIZ>, workspace, spec_id, summary, "
+            "evidence=objeto JSON dict (não string) {reachability: list[str], orphans_checked: bool, "
+            "vision_alignment: str, e2e_evidence: str}, verifications: list[dict] (cada item requer target_id >= 2 chars), "
+            "gaps: list[dict])."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -56,6 +62,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "spec_id": {"type": "string"},
                 "evidence": {
                     "type": "object",
+                    "description": "Objeto JSON dict (não string).",
                     "properties": {
                         "reachability": {"type": "array", "items": {"type": "string"}},
                         "orphans_checked": {"type": "boolean"},
@@ -71,7 +78,7 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                         "type": "object",
                         "properties": {
                             "kind": {"type": "string", "enum": ["criterion", "vision", "promise"]},
-                            "target_id": {"type": "string"},
+                            "target_id": {"type": "string", "minLength": 2},
                             "writer_ref": {"type": "string"},
                             "consumer_ref": {"type": "string"},
                             "test_ref": {"type": "string"},

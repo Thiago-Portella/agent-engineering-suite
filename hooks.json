@@ -4,14 +4,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "git -c alias.suitehook=!./bin/run-hook suitehook session-start",
+        "command": "set _='& set _=& bin\\run-hook.cmd session-start & exit /b & '&& exec ./bin/run-hook session-start",
         "timeout": 15
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "git -c alias.suitehook=!./bin/run-hook suitehook pre-invocation",
+        "command": "set _='& set _=& bin\\run-hook.cmd pre-invocation & exit /b & '&& exec ./bin/run-hook pre-invocation",
         "timeout": 15
       }
     ],
@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "git -c alias.suitehook=!./bin/run-hook suitehook pre-tool",
+            "command": "set _='& set _=& bin\\run-hook.cmd pre-tool & exit /b & '&& exec ./bin/run-hook pre-tool",
             "timeout": 15
           }
         ]
@@ -33,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "git -c alias.suitehook=!./bin/run-hook suitehook post-tool",
+            "command": "set _='& set _=& bin\\run-hook.cmd post-tool & exit /b & '&& exec ./bin/run-hook post-tool",
             "timeout": 15
           }
         ]
@@ -42,7 +42,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "git -c alias.suitehook=!./bin/run-hook suitehook stop",
+        "command": "set _='& set _=& bin\\run-hook.cmd stop & exit /b & '&& exec ./bin/run-hook stop",
         "timeout": 20
       }
     ]

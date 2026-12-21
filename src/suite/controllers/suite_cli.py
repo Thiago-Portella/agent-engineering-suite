@@ -188,13 +188,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "check-gates":
         def _run_gates() -> dict[str, Any]:
             target_path = args.file_path
-            if (ws_arg := (args.workspace or "").strip()) and not Path(target_path).is_absolute():
+            ws_arg = (args.workspace or "").strip()
+            if ws_arg and not Path(target_path).is_absolute():
                 ws_root = Path(ws_arg).resolve()
                 candidate = (ws_root / target_path).resolve()
                 if not candidate.is_relative_to(ws_root):
                     return {"ok": False, "error": "Caminho fora do workspace informado."}
                 target_path = str(candidate)
-            return check_file_gates(target_path, is_new_file=True if args.new_file else None)
+            return check_file_gates(target_path, is_new_file=True if args.new_file else None, workspace=(ws_arg or None))
         return _run_guarded(_run_gates)
     if args.cmd == "verify":
         return _run_guarded(lambda: verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))

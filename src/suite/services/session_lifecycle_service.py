@@ -6,6 +6,7 @@ from typing import Any
 from suite.adapters.jit_notes_state_adapter import JitNotesStateAdapter
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.repo_root_adapter import resolve_repo_root, resolve_touched_repo_root
 from suite.adapters.session_runtime_state_adapter import (
     SessionRuntimeStateAdapter, detect_real_project_workspace, has_uncommitted_git_changes,
     is_valid_session_identifier, session_manifest_exists, to_workspace_relative_posix,
@@ -213,6 +214,20 @@ def evaluate_mvi_stop_guard(payload: dict[str, Any], store: PresenceStoreAdapter
     return {"decision": "allow"}
 
 
+def _resolve_commit_target_workspace(
+    payload: dict[str, Any], tstate: dict[str, Any], proj_ws: str, is_git_repo: bool
+) -> tuple[str, bool]:
+    touched_files = [str(p) for p in (tstate.get("touched_files") or []) if p]
+    if not touched_files:
+        return "", False
+    workspaces = [str(w) for w in (payload.get("workspacePaths") or []) if w]
+    repo_root, ws_canon = resolve_repo_root(workspaces) if workspaces else ("", "")
+    touched_root = resolve_touched_repo_root(touched_files, ws_canon, repo_root)
+    if touched_root:
+        return detect_real_project_workspace([touched_root])
+    return proj_ws, is_git_repo
+
+
 def finalize_approved_stop_session(
     payload: dict[str, Any], stop_result: dict[str, Any], store: PresenceStoreAdapter | None = None
 ) -> dict[str, Any]:
@@ -235,7 +250,8 @@ def finalize_approved_stop_session(
         except (OSError, ValueError) as exc:
             append_diagnostic_log("session_lifecycle", f"Falha segura ao fechar sessão '{root_id}': {exc}")
 
-    if bool(tstate.get("touched_files")) and is_git_repo and proj_ws and has_uncommitted_git_changes(proj_ws):
+    commit_ws, commit_is_git = _resolve_commit_target_workspace(payload, tstate, proj_ws, is_git_repo)
+    if commit_is_git and has_uncommitted_git_changes(commit_ws):
         reminder = format_commit_reminder(True)
         if reminder:
             try:

@@ -14,7 +14,13 @@ from suite.adapters.project_schema_repair_adapter import (
     assert_no_schema_downgrade, compute_sql_sha256, ensure_schema_synced_with_repair,
     is_db_divergent_from_sql, read_applied_sql_sha256, record_applied_sql_sha256,
 )
-from suite.policies.project_schema_ddl import DUMP_TABLE_ORDER, PROJECT_DB_USER_VERSION, PROJECT_SCHEMA_SQL, PROJECT_SCHEMA_VERSION
+from suite.policies.project_schema_ddl import (
+    DUMP_TABLE_ORDER,
+    PROJECT_DB_USER_VERSION,
+    PROJECT_SCHEMA_COLUMN_MIGRATIONS,
+    PROJECT_SCHEMA_SQL,
+    PROJECT_SCHEMA_VERSION,
+)
 from suite.policies.project_sql_policy import validate_readonly_sql
 
 _LOGGER = logging.getLogger(__name__)
@@ -141,6 +147,26 @@ def _write_sql_payload(sql_path: Path, payload: str) -> None:
         _replace_with_retry(tmp_path, sql_path)
     finally: _unlink_best_effort(tmp_path)
 
+def _ensure_missing_schema_columns(conn: sqlite3.Connection) -> bool:
+    """Aplica idempotentemente colunas ausentes de PROJECT_SCHEMA_COLUMN_MIGRATIONS em bancos na mesma user_version."""
+    existing_tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table';").fetchall()}
+    cols_cache: dict[str, set[str]] = {}
+    migrated = False
+    for table_name, column_name, alter_sql in PROJECT_SCHEMA_COLUMN_MIGRATIONS:
+        if table_name not in existing_tables:
+            continue
+        cols = cols_cache.get(table_name)
+        if cols is None:
+            safe_tbl = table_name.replace('"', '""')
+            cols = {str(r[1]) for r in conn.execute(f'PRAGMA table_info("{safe_tbl}");').fetchall()}
+            cols_cache[table_name] = cols
+        if column_name not in cols:
+            conn.execute(alter_sql)
+            cols.add(column_name)
+            migrated = True
+    return migrated
+
+
 def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
     if _is_db_initialized(db_path):
         conn = sqlite3.connect(str(db_path))
@@ -154,7 +180,11 @@ def _open_initialized_rw(db_path: Path) -> sqlite3.Connection:
         if existed:
             cur_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
             _raise_if_downgrade(cur_ver, None, _PROJECT_DB_USER_VERSION)
-            if cur_ver == _PROJECT_DB_USER_VERSION: _mark_db_initialized(db_path); return conn
+            if cur_ver == _PROJECT_DB_USER_VERSION:
+                if _ensure_missing_schema_columns(conn):
+                    conn.commit()
+                _mark_db_initialized(db_path)
+                return conn
             conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(PROJECT_SCHEMA_SQL); _ensure_v11_schema(conn)
         conn.execute(f"PRAGMA user_version = {_PROJECT_DB_USER_VERSION};"); conn.execute("PRAGMA foreign_keys = ON;"); conn.commit()

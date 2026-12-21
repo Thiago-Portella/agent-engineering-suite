@@ -10,7 +10,7 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_scale_config_adapter import load_project_scale_config
 from suite.adapters.repo_root_adapter import detect_workspace_stack
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
-from suite.adapters.verify_command_adapter import _is_symlink_or_reparse, _normalize_executable, guard_executable_not_in_workspace, resolve_project_smoke_command, sanitize_env_path, split_command_tokens
+from suite.adapters.verify_command_adapter import _PYTHON_NAMES, _is_symlink_or_reparse, _normalize_executable, guard_executable_not_in_workspace, is_trusted_project_venv_python, resolve_project_smoke_command, resolve_project_venv_python, sanitize_env_path, split_command_tokens
 from suite.policies.smoke_execution_policy import PYTEST_VALUE_FLAGS, _PYTEST_NODEID_RE, is_safe_dist_executable_token, plan_auto_smoke_command, validate_smoke_cmd_tokens
 _PYTHON_CLI_CANDIDATES, _NODE_CLI_CANDIDATES = ("app.py", "cli.py", "main.py"), ("bin/cli.js", "bin/index.js", "cli.js", "src/cli.js")
 _NODE_SCRIPT_EXTS, _FLAG_PATH_CHARS = frozenset({".js", ".mjs", ".cjs"}), ("..", "/", "\\", ":", '"', "'", "@")
@@ -136,6 +136,13 @@ def _resolve_contained_dist_executable(raw_exe: str, root_res: Path) -> Path:
         raise ValueError(f"smoke_cmd rejeitado: alvo em dist/ não é arquivo regular ('{raw_exe}').")
     return exe_path
 
+def _is_bare_python_token(raw_exe: str) -> bool:
+    head = raw_exe.strip()
+    if not head or any(sep in head for sep in ("/", "\\", ":", "..")): return False
+    low = (head.rstrip(". ") if os.name == "nt" else head).lower()
+    base = low[:-4] if low.endswith(".exe") else low
+    return base in _PYTHON_NAMES
+
 def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> list[str]:
     """Normaliza executável, contém flags/posicionais sem reescrever flags genéricas e isola Rust/Go em iso_dir."""
     if not tokens: raise ValueError("smoke_cmd vazio.")
@@ -147,8 +154,12 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
     else:
         if any(sep in tokens[0].strip() for sep in ("/", "\\", ":", "..")):
             raise ValueError(f"smoke_cmd rejeitado: executável '{tokens[0]}' deve ser nome nu sem caminho.")
-        normalized = _normalize_executable(tokens, ws_root=root)
-        head = normalized[0]
+        if _is_bare_python_token(tokens[0]):
+            head = resolve_project_venv_python(root_res) or resolve_real_python_executable()
+            normalized = [head, *tokens[1:]]
+        else:
+            normalized = _normalize_executable(tokens, ws_root=root)
+            head = normalized[0]
     root_suite_cli = root_res / "src" / "suite" / "controllers" / "suite_cli.py"
     head_base = "" if is_dist_exe else Path(Path(head).name.rstrip(". ").lower()).stem.lower()
     is_py, is_pytest = (head_base == "py" or head_base.startswith("python")), head_base == "pytest"
@@ -215,16 +226,18 @@ def _resolve_workspace_tokens(tokens: list[str], root: Path, iso_dir: Path) -> l
         resolved.extend(["--target-dir", str(iso_res / "target")])
     return resolved
 
-def _build_isolated_env(root: Path, iso_dir: Path) -> dict[str, str]:
-    iso_res = Path(iso_dir).resolve()
+def _build_isolated_env(root: Path, iso_dir: Path, *, py_exe: str | None = None) -> dict[str, str]:
+    root_res, iso_res = Path(root).resolve(), Path(iso_dir).resolve()
     py_entries = [str(p) for p in (root / "src", root) if p.is_dir()]
     if prev_py := os.environ.get("PYTHONPATH", ""): py_entries.append(prev_py)
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(py_entries), "PYTHONDONTWRITEBYTECODE": "1", "PYTEST_ADDOPTS": "-p no:cacheprovider", "HYPOTHESIS_STORAGE_DIRECTORY": str(iso_res / "hypothesis"), "SUITE_SMOKE_ISOLATED": "1", "GOCACHE": str(iso_res / "gocache"), "CARGO_TARGET_DIR": str(iso_res / "target")}
-    py_raw, prefix_dirs = resolve_real_python_executable(), ()
+    py_raw, prefix_dirs = (py_exe if py_exe is not None else resolve_real_python_executable()), ()
     py_path = Path(py_raw) if py_raw else None
     if py_path is not None and (py_path.is_file() or py_path.is_absolute() or len(py_path.parts) > 1):
-        py_dir = py_path.parent
-        prefix_dirs = (str(py_dir), *(str(py_dir / sub) for sub in ("Scripts", "bin") if (py_dir / sub).is_dir()))
+        in_ws = py_path.resolve(strict=False).is_relative_to(root_res) or py_path.parent.resolve(strict=False).is_relative_to(root_res)
+        if not in_ws or is_trusted_project_venv_python(py_path, root_res):
+            py_dir = py_path.parent
+            prefix_dirs = (str(py_dir), *(str(py_dir / sub) for sub in ("Scripts", "bin") if (py_dir / sub).is_dir()))
     env["PATH"] = sanitize_env_path(root, extra_dirs=(iso_dir,), prepend_dirs=prefix_dirs)
     return env
 
@@ -252,15 +265,17 @@ def execute_isolated_smoke_probe(ws_root: str | Path, *, cmd_override: str = "",
     eff_timeout = float(timeout_sec) if timeout_sec is not None else load_project_scale_config(root).smoke_timeout_sec
     exec_fn = runner or run_silent
     is_dist_exe = bool(raw_tokens) and is_safe_dist_executable_token(raw_tokens[0])
+    is_bare_py = bool(raw_tokens) and not is_dist_exe and _is_bare_python_token(raw_tokens[0])
     with tempfile.TemporaryDirectory(prefix="suite_smoke_probe_", ignore_cleanup_errors=True) as iso_dir:
         iso_path = Path(iso_dir)
         try: resolved_argv = _resolve_workspace_tokens(raw_tokens, root, iso_path)
         except ValueError as exc: return _error_result(display_cmd, str(exc))
-        if runner is None and not is_dist_exe and (guard_err := guard_executable_not_in_workspace(resolved_argv[0] if resolved_argv else "", root, extra_dirs=(iso_path,), allow_node_bin=False)):
+        if runner is None and not is_dist_exe and (guard_err := guard_executable_not_in_workspace(resolved_argv[0] if resolved_argv else "", root, extra_dirs=(iso_path,), allow_node_bin=False, allow_project_venv=is_bare_py)):
             msg = f"Smoke '{display_cmd}' bloqueado: {guard_err}"
             append_diagnostic_log("smoke_probe", f"{msg} root='{root}'")
             return _error_result(display_cmd, msg, executed=False, isolated_cwd=str(iso_path))
-        iso_env, nvgt_zip, t0 = _build_isolated_env(root, iso_path), _nvgt_ephemeral_zip(root, resolved_argv), time.perf_counter()
+        iso_env = _build_isolated_env(root, iso_path, py_exe=(resolved_argv[0] if is_bare_py and resolved_argv else None))
+        nvgt_zip, t0 = _nvgt_ephemeral_zip(root, resolved_argv), time.perf_counter()
         try: proc = exec_fn(resolved_argv, cwd=iso_path, env=iso_env, timeout=eff_timeout)
         except OSError as exc:
             dur = round((time.perf_counter() - t0) * 1000.0, 2)

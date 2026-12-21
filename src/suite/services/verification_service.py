@@ -15,8 +15,9 @@ from suite.adapters.repo_root_adapter import (
     resolve_repo_root,
     resolve_touched_repo_root,
 )
+from suite.adapters.tmp_workspace_adapter import resolve_workspace_target_path
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
-from suite.adapters.verification_state_adapter import inspect_git_modified_code_files, read_target_file_snapshot
+from suite.adapters.verification_state_adapter import _collect_workspace_test_map, inspect_git_modified_code_files, read_target_file_snapshot
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.agent_gate_policy import (
     diagnose_readonly_command_block,
@@ -28,10 +29,11 @@ from suite.policies.agent_gate_policy import (
     requires_independent_reviews,
 )
 from suite.policies.change_impact_policy import exceeds_substantial_change_threshold, is_dirty_tracked_file, relativize_to_workspace
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, simulate_proposed_edit, validate_code_hygiene
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, is_production_code_file, simulate_proposed_edit, validate_code_hygiene
 from suite.policies.orchestrator_guard_policy import extract_mcp_server_and_tool
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
+from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
 from suite.services.review_certification_service import (
     collect_candidate_code_files,
@@ -78,6 +80,23 @@ def on_pre_invocation_gate(payload: dict[str, Any], store: PresenceStoreAdapter 
         vstore.set_async_wait(conv_id, armed=False)
 
 
+def _untested_module_warnings(rel_path: str, disk_target: str, scan_root: str) -> list[str]:
+    if not scan_root or extract_stem_and_suffix(rel_path)[1] != ".py" or not is_production_code_file(rel_path):
+        return []
+    try:
+        ws_res, _ = resolve_workspace_target_path(scan_root, disk_target)
+        if not ws_res.is_dir() or not (ws_res / "tests").is_dir():
+            return []
+        raw_test_map = _collect_workspace_test_map(ws_res)
+    except (OSError, ValueError) as exc:
+        append_diagnostic_log("check_file_gates", f"Falha ao inspecionar testes de '{scan_root}' para '{rel_path}': {exc}")
+        return []
+    rel_test_sources = {str(p): txt for p, txt in raw_test_map.items()}
+    if find_untested_modules_ast([rel_path], rel_test_sources):
+        return [f"Módulo de produção '{rel_path}' ainda não possui referência direta em testes (será exigido em verify_full_suite)."]
+    return []
+
+
 def check_file_gates(
     file_path: str,
     content: str | None = None,
@@ -104,7 +123,8 @@ def check_file_gates(
         rel_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "",
         syntax_summary=syntax_summary, existing_syntax_summary=old_syn, exempt_globs=exempt_globs,
     )
-    return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations}
+    warnings = _untested_module_warnings(rel_path, disk_target, ws_str or repo_root) if (exists or content is not None) else []
+    return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations, "warnings": warnings}
 
 
 def process_pre_tool_gate(payload: dict[str, Any], store: PresenceStoreAdapter | None = None) -> dict[str, Any]:

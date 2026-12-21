@@ -27,10 +27,15 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
         "description": (
             "Executa consulta SQL estritamente somente-leitura no banco estruturado "
             "(params: workspace, sql, params, limit). Tabelas: project_meta, vision_items, "
-            "specs, spec_vision_links, acceptance_criteria(id,spec_id,given_when_then,status,"
-            "entry_point,e2e_evidence), decisions, modules, tasks, task_dependencies, "
-            "knowledge_notes(id,kind,priority,topic,body,path_globs), reachability_gaps, "
-            "review_audits, review_verifications, gate_telemetry."
+            "specs(id,title,milestone,scope_kind,domain_scope,status,updated_at), spec_vision_links, "
+            "acceptance_criteria(id,spec_id,given_when_then,status,entry_point,e2e_evidence), "
+            "decisions(id,title,rationale,status,approved_by_human,updated_at), "
+            "modules(path,role,summary,line_count), "
+            "tasks(feature,subtask_id,title,role,target_files,context_files,reference_files,status,summary,updated_at), "
+            "task_dependencies, knowledge_notes(id,kind,priority,topic,body,path_globs), "
+            "reachability_gaps(id,spec_id,criterion_id,title,blocking,status), "
+            "review_audits(id,spec_id,reviewer_role,verdict,created_at), review_verifications, "
+            "gate_telemetry(gate_stage,rule_code,outcome,hit_count)."
         ),
         "inputSchema": {
             "type": "object",

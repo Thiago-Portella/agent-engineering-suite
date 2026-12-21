@@ -19,12 +19,12 @@ _RV_JSON_FLAGS, _SQ_DQ_META_RE = (" --evidence-json", " --gaps-json", " --verifi
 _BATCH_ANY_META_RE, _BATCH_AMP_PIPE_RE, _BATCH_ANGLE_RE, _BATCH_PAREN_RE = re.compile(r"[%!^]"), re.compile(r"[&|]"), re.compile(r"[<>]"), re.compile(r"[()]")
 _BATCH_HINT_META_RE = re.compile(r"[%!^&|<>]")
 _BATCH_BLOCK_HINT = " Dica: no Windows .cmd, use 'b64:<base64_utf8>' em --sql/--summary/--*-json ou invoque via 'python -m suite.controllers.suite_cli ...'."
-_FORBIDDEN_FLAG_TOKEN_RE = re.compile(r"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output)(?:[=:].*)?)$|fsmonitor", re.IGNORECASE)
-FORBIDDEN_UNQUOTED_TOKEN_RE = re.compile(rf"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output)(?:[=:].*)?|{_MUT_CMDS})$|fsmonitor", re.IGNORECASE)
+_FORBIDDEN_FLAG_TOKEN_RE = re.compile(r"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output|exclude-from|exclude-per-directory)(?:[=:].*)?)$|fsmonitor", re.IGNORECASE)
+FORBIDDEN_UNQUOTED_TOKEN_RE = re.compile(rf"^(?:-(?:c|e|command|encodedcommand|delete|exec|execdir|ok)(?:[=:].*)?|--(?:exec|pre|pre-glob|config-env|output|exclude-from|exclude-per-directory)(?:[=:].*)?|{_MUT_CMDS})$|fsmonitor", re.IGNORECASE)
 SHELL_CHAIN_OR_INLINE_RE = re.compile(rf"(?:[;|&(){{}}]|>>|>|<|(?:^|\s)-(?:c|e|command|encodedcommand)(?:\s|['\"]|$)|\b(?:{_MUT_CMDS})\b|\bgit\s+(?:checkout|reset|clean|commit|merge|rebase|cherry-pick|stash|apply|am|push|pull)\b)", re.IGNORECASE)
-SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse"})
+SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files"})
 SAFE_SUITE_CLI_SUBCOMMANDS = ("status", "doctor", "presence status", "check-gates", "gate-status", "review-verdict", "telemetry scan", "project query", "code-intel", "smoke-probe")
-SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "rg ", "grep ", "ls", "dir", "get-childitem", "get-item", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
+SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "git ls-files", "rg ", "grep ", "ls", "dir", "get-childitem", "get-item", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
 SAFE_PS_PIPE_STAGES = frozenset({"select-object", "format-table", "measure-object", "sort-object"})
 _PS_PIPE_STAGE_FORBIDDEN_RE = re.compile(r"[;|&<>(){}$@`]")
 _SAFE_PS_PIPE_ARG_RE = re.compile(r"^[A-Za-z0-9_.,*]+$")
@@ -243,6 +243,24 @@ def _is_safe_ps_pipe_stage(stage: str) -> bool:
     return True
 
 
+def _has_unsafe_git_ls_files_arg(args: list[tuple[str, bool]]) -> bool:
+    """Bloqueia -X (incl. flags agrupadas), abreviações --exclude-f/--exclude-p e traversal '..' em git ls-files."""
+    opts_done = False
+    for tok, _ in args:
+        if ".." in tok.replace("\\", "/").split("/"):
+            return True
+        if opts_done:
+            continue
+        if tok == "--":
+            opts_done = True
+            continue
+        if tok.startswith("-") and not tok.startswith("--") and "X" in tok[1:]:
+            return True
+        if tok.lower().startswith(("--exclude-f", "--exclude-p")):
+            return True
+    return False
+
+
 def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, ...] = ()) -> bool:
     scanned = _scan_readonly_cmd(norm)
     if scanned is None: return False
@@ -260,6 +278,8 @@ def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, .
     matched = next((s for s in SAFE_SUITE_CLI_SUBCOMMANDS if (p := s.split()) and sub_lows[: len(p)] == p), "") if head_kind == "suite-cli" else ""
     if any(q == "'" and '"' in v and not (matched == "review-verdict" and norm[:o].rstrip(" ").endswith(_RV_JSON_FLAGS) and " " not in v and v.count('"') % 2 == 0 and not _SQ_DQ_META_RE.search(v)) for q, v, o in quoted_literals): return False
     if _is_unsafe_batch_cmd(head_tok, norm, quoted_literals, matched): return False
+    if stripped_pairs[2:] and stripped_pairs[0][0].lower() in {"git", "git.exe"} and stripped_pairs[1][0].lower() == "ls-files" and _has_unsafe_git_ls_files_arg(stripped_pairs[2:]):
+        return False
     if is_git_c_head: return not _has_forbidden_unquoted_token(token_pairs[3:], allow_data_args=False, allow_quoted_literals=True)
     if head_kind == "suite-cli":
         if not matched or (matched == "smoke-probe" and not _smoke_probe_cmd_safe(head_tail[1:], allowed_workspaces)): return False

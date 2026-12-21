@@ -16,10 +16,11 @@ from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 _LOGGER = logging.getLogger(__name__)
 _VALID_STATUSES = frozenset({"pending", "active", "in_progress", "completed", "blocked"})
 _UPSERT_SQL = (
-    "INSERT INTO tasks (feature, subtask_id, title, role, target_files, status, summary, updated_at) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+    "INSERT INTO tasks (feature, subtask_id, title, role, target_files, context_files, reference_files, status, summary, updated_at) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
     "ON CONFLICT(feature, subtask_id) DO UPDATE SET title = excluded.title, role = excluded.role, "
-    "target_files = excluded.target_files, status = excluded.status, summary = excluded.summary, "
+    "target_files = excluded.target_files, context_files = excluded.context_files, "
+    "reference_files = excluded.reference_files, status = excluded.status, summary = excluded.summary, "
     "updated_at = excluded.updated_at;"
 )
 
@@ -51,6 +52,53 @@ def _decode_target_files(raw_json: str, subtask_id: str) -> list[str]:
     return _dedup_str_list(parsed)
 
 
+def _serialize_context_list(raw: Any, field_name: str, subtask_id: str) -> str:
+    if raw is None:
+        return "[]"
+    if not isinstance(raw, list):
+        raise ValueError(f"Campo '{field_name}' da subtarefa '{subtask_id}' deve ser uma lista.")
+    items: list[str | dict[str, Any]] = []
+    seen_str: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            text = entry.strip()
+            if text and text not in seen_str:
+                seen_str.add(text)
+                items.append(text)
+        elif isinstance(entry, dict):
+            items.append(dict(entry))
+        else:
+            raise ValueError(
+                f"Campo '{field_name}' da subtarefa '{subtask_id}' aceita apenas strings ou objetos JSON."
+            )
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _decode_context_list(raw_json: Any, field_name: str, subtask_id: str) -> list[str | dict[str, Any]]:
+    if raw_json is None:
+        return []
+    text = str(raw_json).strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except ValueError as exc:
+        _LOGGER.warning("JSON inválido em %s da subtarefa %s: %s", field_name, subtask_id, exc)
+        return []
+    if not isinstance(parsed, list):
+        _LOGGER.warning("Formato não-lista em %s da subtarefa %s: %s", field_name, subtask_id, type(parsed).__name__)
+        return []
+    items: list[str | dict[str, Any]] = []
+    for entry in parsed:
+        if isinstance(entry, str):
+            cleaned = entry.strip()
+            if cleaned:
+                items.append(cleaned)
+        elif isinstance(entry, dict):
+            items.append(dict(entry))
+    return items
+
+
 def _begin_immediate(conn: sqlite3.Connection) -> None:
     # Desativa transação implícita do sqlite3 para controlar BEGIN IMMEDIATE explicitamente.
     conn.isolation_level = None
@@ -78,7 +126,7 @@ class ProjectDbTasksAdapter:
         """Insere ou atualiza tarefas e dependências da feature em transação BEGIN IMMEDIATE."""
         feat = _clean_required(feature, "feature")
         now_iso = datetime.now(timezone.utc).isoformat()
-        rows: list[tuple[str, str, str, str, str, str, str, str]] = []
+        rows: list[tuple[str, str, str, str, str, str, str, str, str, str]] = []
         deps: list[tuple[str, str, str]] = []
         for item in subtasks:
             if not isinstance(item, dict):
@@ -90,9 +138,11 @@ class ProjectDbTasksAdapter:
             if status not in _VALID_STATUSES:
                 raise ValueError(f"Status inválido para subtarefa '{sub_id}': {status!r}")
             files_json = json.dumps(_extract_target_files(item), ensure_ascii=False)
+            context_json = _serialize_context_list(item.get("context_files"), "context_files", sub_id)
+            reference_json = _serialize_context_list(item.get("reference_files"), "reference_files", sub_id)
             summary = str(item.get("summary", item.get("completion_summary", "")) or "")
             updated_at = str(item.get("updated_at", "")).strip() or now_iso
-            rows.append((feat, sub_id, title, role, files_json, status, summary, updated_at))
+            rows.append((feat, sub_id, title, role, files_json, context_json, reference_json, status, summary, updated_at))
             deps.extend((feat, sub_id, dep_id) for dep_id in _dedup_str_list(item.get("depends_on")))
 
         with closing(self._core.connect_rw(workspace)) as conn:
@@ -124,8 +174,11 @@ class ProjectDbTasksAdapter:
         if not self._core.has_project_store(workspace):
             raise FileNotFoundError(f"Feature '{feat}' não encontrada em .agents/project.db.")
         with closing(self._core.connect_ro(workspace)) as conn:
+            task_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks);").fetchall()}
+            ctx_col = "context_files" if "context_files" in task_cols else "'[]' AS context_files"
+            ref_col = "reference_files" if "reference_files" in task_cols else "'[]' AS reference_files"
             task_rows = conn.execute(
-                "SELECT subtask_id, title, role, target_files, status, summary, updated_at "
+                f"SELECT subtask_id, title, role, target_files, {ctx_col}, {ref_col}, status, summary, updated_at "
                 "FROM tasks WHERE feature = ? ORDER BY subtask_id ASC;",
                 (feat,),
             ).fetchall()
@@ -144,11 +197,14 @@ class ProjectDbTasksAdapter:
             sub_id = str(row["subtask_id"])
             role = str(row["role"]).strip() or "coder"
             target_files = _decode_target_files(str(row["target_files"]), sub_id)
+            context_files = _decode_context_list(row["context_files"], "context_files", sub_id)
+            reference_files = _decode_context_list(row["reference_files"], "reference_files", sub_id)
             summary = str(row["summary"])
             subtasks.append({
                 "id": sub_id, "subtask_id": sub_id, "title": str(row["title"]),
                 "role": role, "suggested_agent": role, "status": str(row["status"]).strip().lower(),
                 "target_files": target_files, "files": list(target_files),
+                "context_files": context_files, "reference_files": reference_files,
                 "depends_on": deps_by_sub.get(sub_id, []), "summary": summary,
                 "completion_summary": summary, "updated_at": str(row["updated_at"]),
             })
