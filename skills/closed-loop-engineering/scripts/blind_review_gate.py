@@ -7,12 +7,14 @@ Schema esperado em ``args`` (whitelist estrita — campos extras são ignorados)
 - ``run_verify`` (bool, opcional): quando ``True``, executa Fase 1 ``test-engineer`` antes dos revisores.
 - ``skip_approved`` (bool, opcional, default ``True``): quando ``True`` e ``reviewers`` omitido, pula revisores já aprovados em ``gate_status``.
 - ``reviewers`` (list[str], opcional): subconjunto explícito de ``REVIEWERS`` a executar.
+- ``conv_id`` (str, opcional): ID da sessão raiz para consultar ``gate_status`` (nunca enviado aos revisores).
 """
 
 from __future__ import annotations
 
 import inspect
 import json
+import os
 import re
 from typing import Any
 
@@ -92,17 +94,38 @@ def _parse_explicit_reviewers(raw_args: dict[str, Any]) -> tuple[str, ...] | Non
     return tuple(selected)
 
 
+def _resolve_conv_id(raw_args: dict[str, Any]) -> str:
+    raw = raw_args.get("conv_id")
+    if raw is not None:
+        if not isinstance(raw, str) or not _SPEC_ID_RE.fullmatch(raw):
+            raise ValueError("args['conv_id'] deve casar com ^[A-Za-z0-9._-]+$ sem espaços ou caracteres de controle.")
+        if raw.lower() != "default":
+            return raw
+    for candidate in (
+        os.environ.get("AGY_CONVERSATION_ID"),
+        globals().get("CONVERSATION_ID"),
+        os.environ.get("AGY_SESSION_ID"),
+        os.environ.get("CONVERSATION_ID"),
+    ):
+        if isinstance(candidate, str) and candidate.lower() != "default" and _SPEC_ID_RE.fullmatch(candidate):
+            return candidate
+    return ""
+
+
 def _matches_pending_role(entry: str, role: str) -> bool:
     norm = entry.strip().lower()
     return norm == role or norm.startswith((f"{role} ", f"{role}(", f"{role}:"))
 
 
-async def _detect_already_approved(workspace: str) -> list[str]:
+async def _detect_already_approved(workspace: str, conv_id: str = "") -> list[str]:
     call_tool_fn = globals().get("call_tool")
     if not callable(call_tool_fn):
         return []
     try:
-        raw = call_tool_fn("gate_status", {"workspace": workspace})
+        gs_payload: dict[str, Any] = {"workspace": workspace}
+        if conv_id:
+            gs_payload["conv_id"] = conv_id
+        raw = call_tool_fn("gate_status", gs_payload)
         if inspect.isawaitable(raw):
             raw = await raw
         data = _normalize_output(raw)
@@ -147,6 +170,7 @@ _spec_id = _raw_spec_id
 _run_verify = _raw_args.get("run_verify") is True
 _skip_approved = _parse_skip_approved(_raw_args)
 _explicit_reviewers = _parse_explicit_reviewers(_raw_args)
+_conv_id = _resolve_conv_id(_raw_args)
 
 _errors: list[str] = []
 _blocking_issues: list[str] = []
@@ -222,7 +246,7 @@ else:
     else:
         _target_roles = REVIEWERS
         if _skip_approved:
-            _skipped_approved = await _detect_already_approved(_workspace)
+            _skipped_approved = await _detect_already_approved(_workspace, _conv_id)
         _reviewers_to_run = tuple(r for r in REVIEWERS if r not in _skipped_approved)
 
     if _skipped_approved:

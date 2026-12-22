@@ -33,7 +33,7 @@ FORBIDDEN_UNQUOTED_TOKEN_RE = re.compile(rf"^(?:-(?:c|e|command|encodedcommand|d
 SHELL_CHAIN_OR_INLINE_RE = re.compile(rf"(?:[;|&(){{}}]|>>|>|<|(?:^|\s)-(?:c|e|command|encodedcommand)(?:\s|['\"]|$)|\b(?:{_MUT_CMDS})\b|\bgit\s+(?:checkout|reset|clean|commit|merge|rebase|cherry-pick|stash|apply|am|push|pull)\b)", re.IGNORECASE)
 SAFE_GIT_READONLY_SUBCOMMANDS = frozenset({"status", "diff", "log", "show", "rev-parse", "ls-files"})
 SAFE_SUITE_CLI_SUBCOMMANDS = ("status", "doctor", "presence status", "check-gates", "gate-status", "review-verdict", "telemetry scan", "project query", "code-intel", "smoke-probe")
-SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "git ls-files", "rg ", "grep ", "ls", "dir", "get-childitem", "get-item", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
+SAFE_READONLY_PREFIXES = ("git status", "git diff", "git log", "git show", "git rev-parse", "git ls-files", "rg ", "rg.exe ", "grep ", "ls", "dir", "get-childitem", "get-item", "get-content", "select-string", "type ", "cat ", "head ", "tail ", "wc ")
 SAFE_PS_PIPE_STAGES = frozenset({"select-object", "format-table", "measure-object", "sort-object"})
 _PS_PIPE_STAGE_FORBIDDEN_RE = re.compile(r"[;|&<>(){}$@`]")
 _SAFE_PS_PIPE_ARG_RE = re.compile(r"^[A-Za-z0-9_.,*]+$")
@@ -251,6 +251,26 @@ def _has_unsafe_git_ls_files_arg(args: list[tuple[str, bool]]) -> bool:
     return False
 
 
+def _strip_safe_rg_context_flags(token_pairs: list[tuple[str, bool]]) -> list[tuple[str, bool]] | None:
+    """Remove flags de contexto -C <N>/-C<N>/-C=<N> exclusivas de rg/rg.exe (fail-closed)."""
+    if not token_pairs or token_pairs[0][1] or token_pairs[0][0].lower() not in {"rg", "rg.exe"}: return token_pairs
+    out: list[tuple[str, bool]] = [token_pairs[0]]
+    i, n, opts_done = 1, len(token_pairs), False
+    while i < n:
+        tok, is_quoted = token_pairs[i]
+        if not opts_done and not is_quoted:
+            if tok == "--": opts_done = True
+            elif tok == "-C":
+                if i + 1 >= n or token_pairs[i + 1][1] or not (token_pairs[i + 1][0].isascii() and token_pairs[i + 1][0].isdigit()): return None
+                i += 2; continue
+            elif tok.startswith("-C"):
+                rest = tok[3:] if tok.startswith("-C=") else tok[2:]
+                if not (rest.isascii() and rest.isdigit()): return None
+                i += 1; continue
+        out.append((tok, is_quoted)); i += 1
+    return out
+
+
 def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, ...] = ()) -> bool:
     scanned = _scan_readonly_cmd(norm)
     if scanned is None: return False
@@ -261,6 +281,10 @@ def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, .
     is_git_c_head = len(token_pairs) >= 4 and tokens[0].lower() in {"git", "git.exe"} and token_pairs[1] == ("-C", False)
     if is_git_c_head and (not _is_safe_git_dir_arg(tokens[2]) or tokens[3].lower() not in SAFE_GIT_READONLY_SUBCOMMANDS): return False
     stripped_pairs = [token_pairs[0], *token_pairs[3:]] if is_git_c_head else _strip_py_init_e(token_pairs, py_init_end)
+    if not is_git_c_head:
+        rg_stripped = _strip_safe_rg_context_flags(stripped_pairs)
+        if rg_stripped is None: return False
+        stripped_pairs = rg_stripped
     unquoted_check = " ".join(t for t, q in stripped_pairs if not q)
     if SHELL_CHAIN_OR_INLINE_RE.search(unquoted_check): return False
     head_tok = next(iter(tokens[1:] if tokens[0].startswith("PYTHONPATH=") else tokens), "").rstrip(". ").lower()
