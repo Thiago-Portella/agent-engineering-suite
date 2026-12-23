@@ -134,7 +134,7 @@ def _capture_active_spec_from_pre_tool(payload: dict[str, Any], store: PresenceS
         return
     raw_spec = eff_args.get("spec_id") or (eff_args.get("id") if target_tool == "project_upsert_spec" else "")
     spec_id = str(raw_spec or "").strip()
-    if not spec_id:
+    if not spec_id or spec_id.lower() == "general":
         return
     vstore = VerificationStoreAdapter(store)
     if target_tool == "project_upsert_spec":

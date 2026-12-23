@@ -337,7 +337,8 @@ def evaluate_stop_gate(payload: dict[str, Any], store: PresenceStoreAdapter | No
                 f"Impacto não-trivial detectado. Revisões pendentes/expiradas para o SHA-256 atual: {', '.join(missing)}.\n"
                 "Invoque os subagentes revisores correspondentes e exija registro via record_review_verdict / suite-cli review-verdict.",
             }
-    active_spec = str(tstate.get("active_spec_id") or "").strip() or None
+    raw_spec = str(tstate.get("active_spec_id") or "").strip()
+    active_spec = None if (not raw_spec or raw_spec.lower() == "general") else raw_spec
     ok_proj, proj_failures = evaluate_project_stop_gate(proj_ws, active_spec_id=active_spec, check_active_specs=bool(active_spec or need_reviews))
     if not ok_proj:
         msg = "[SUITE STOP GATE — PORTÕES MATEMÁTICOS DO PROJETO (.agents/project.db)]\n- " + "\n- ".join(proj_failures)

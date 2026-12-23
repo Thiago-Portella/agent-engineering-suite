@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast, asyncio, importlib, importlib.util, inspect, shutil, sys, time
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,21 @@ import pytest
 
 from suite.adapters.presence_graph_adapter import PresenceGraphAdapter
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.repo_root_adapter import resolve_repo_root
+from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.policies.hook_response_policy import extract_injected_messages
+from suite.services.lifecycle_service import dispatch_hook_event
 from suite.services.presence_service import PresenceCoordService
+from suite.services.project_db_service import (
+    project_init,
+    project_sync_modules,
+    project_upsert_criterion,
+    project_upsert_spec,
+)
+from suite.services.project_gate_service import evaluate_project_stop_gate
+from suite.services.review_certification_service import submit_review_verdict
+from suite.services.verification_service import evaluate_stop_gate
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SPEC_WAVE_SCRIPT = ROOT_DIR / "skills" / "parallel-execution" / "scripts" / "spec_wave.py"
@@ -165,3 +178,180 @@ def test_bug2_sibling_sub_orchestrators_no_pre_invocation_spam_but_keep_guards(t
     graph.record_touched_file(sub1, repo_root, "src/a.py", now)
     inv_sub2_after = "\n".join(extract_injected_messages(svc.on_session_or_invocation(pl_sub2, "pre-invocation")))
     assert "[PRESENCE-MESH]" in inv_sub2_after and sub1 in inv_sub2_after and "src/a.py" in inv_sub2_after
+
+
+def test_bug3_general_sentinel_mode_leve_never_binds_active_spec_and_passes_stop_gate(tmp_path: Path) -> None:
+    """Bug #3: sentinela 'general' (Modo Leve) nunca vincula active_spec_id e passa no Stop gate, mantendo fail-closed para specs ausentes."""
+    ws = tmp_path / "ws_bug3_general"
+    (ws / "src").mkdir(parents=True)
+    (ws / "src" / "app.py").write_text("# Role: policy\ndef calc() -> int:\n    return 1\n", encoding="utf-8")
+    assert project_init(str(ws), name="bug3-proj", stack="python", verify_cmd="pytest")["ok"] is True
+    assert project_sync_modules(str(ws))["ok"] is True
+
+    # 1) PreToolUse de record_review_verdict via subagente reviewer: 'general'/'GENERAL' não grava active_spec_id; spec real grava; '' não sobrescreve.
+    vstore = VerificationStoreAdapter()
+    root_id, rev_id, ws_l = "b3-root", "b3-reviewer", [str(ws)]
+    dispatch_hook_event("session-start", {"conversationId": root_id, "workspacePaths": ws_l, "lastUserInput": "Modo Leve"})
+    dispatch_hook_event(
+        "pre-tool",
+        {"conversationId": root_id, "workspacePaths": ws_l, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "spec-reviewer"}}},
+    )
+    dispatch_hook_event("session-start", {"conversationId": rev_id, "workspacePaths": ws_l, "lastUserInput": ""})
+
+    def _pre_record_review(spec_id: str) -> dict[str, Any]:
+        return dispatch_hook_event(
+            "pre-tool",
+            {
+                "conversationId": rev_id,
+                "workspacePaths": ws_l,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "agent-engineering-suite",
+                        "ToolName": "record_review_verdict",
+                        "Arguments": {"workspace": str(ws), "spec_id": spec_id, "reviewer_role": "spec-reviewer", "verdict": "APPROVED"},
+                    },
+                },
+            },
+        )
+
+    for sentinel in ("general", "GENERAL", "  General  "):
+        assert _pre_record_review(sentinel)["decision"] == "allow"
+        assert vstore.get_tree_state(root_id)["active_spec_id"] == ""
+
+    assert _pre_record_review("sp-real")["decision"] == "allow"
+    assert vstore.get_tree_state(root_id)["active_spec_id"] == "sp-real"
+
+    # Vazio e 'general' não sobrescrevem active_spec_id já vinculado (mata mutante Or->And em `if not spec_id or spec_id.lower() == "general"`).
+    assert _pre_record_review("")["decision"] == "allow"
+    assert vstore.get_tree_state(root_id)["active_spec_id"] == "sp-real"
+    assert _pre_record_review("general")["decision"] == "allow"
+    assert vstore.get_tree_state(root_id)["active_spec_id"] == "sp-real"
+
+    # 2) evaluate_project_stop_gate trata 'general'/'GENERAL'/None como Modo Leve e mantém bloqueio fail-closed para spec ausente.
+    for valid_light in ("general", "GENERAL", "  General  ", "", None):
+        assert evaluate_project_stop_gate(str(ws), active_spec_id=valid_light, check_active_specs=True) == (True, [])
+
+    ok_missing, errs_missing = evaluate_project_stop_gate(str(ws), active_spec_id="spec-nao-existe", check_active_specs=True)
+    assert ok_missing is False
+    assert any("spec-nao-existe" in err and "não encontrada em specs." in err for err in errs_missing)
+
+    # 3) Sessão legada que já gravou active_spec_id='general' no banco ainda libera no Stop hook; spec inexistente continua bloqueando.
+    app_file = ws / "src" / "app.py"
+    vstore.mark_tree_dirty(root_id, str(app_file), is_new_file=False, repo_root=str(ws))
+    _, app_digest = vstore.compute_candidate_entries_and_digest([str(app_file)], workspace=str(ws))
+    vstore.mark_tree_verified(root_id, "suite-cli verify", app_digest)
+
+    vstore.set_active_spec(root_id, "general")
+    assert dispatch_hook_event(
+        "stop",
+        {"conversationId": root_id, "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+    ) == {"decision": "allow"}
+
+    vstore.set_active_spec(root_id, "spec-nao-existe")
+    stop_blocked = dispatch_hook_event(
+        "stop",
+        {"conversationId": root_id, "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True},
+    )
+    assert stop_blocked["decision"] == "continue" and "não encontrada em specs." in stop_blocked.get("reason", "")
+
+
+def test_bug3_sibling_parity_submit_review_verdict_fk_and_stop_gate_trivial_edit(tmp_path: Path) -> None:
+    """Paridade entre irmãos para 'general': submit_review_verdict (FK limpa), fail-closed em draft/active e evaluate_stop_gate trivial."""
+    ws = tmp_path / "ws_bug3_parity"
+    (ws / "src").mkdir(parents=True)
+    app_file = ws / "src" / "app.py"
+    app_file.write_text("# Role: policy\ndef calc() -> int:\n    return 1\n", encoding="utf-8")
+    assert project_init(str(ws), name="bug3-parity", stack="python", verify_cmd="pytest")["ok"] is True
+    assert project_sync_modules(str(ws))["ok"] is True
+    project_upsert_spec(str(ws), spec_id="sp-done", title="Spec concluida", status="completed")
+
+    # Sessão raiz + subagentes revisores reais (sem mock de anti-spoofing).
+    vstore = VerificationStoreAdapter()
+    root_id, spec_rev_id, sec_rev_id, ws_l = "b3p-root", "b3p-spec-rev", "b3p-sec-rev", [str(ws)]
+    dispatch_hook_event("session-start", {"conversationId": root_id, "workspacePaths": ws_l, "lastUserInput": "Modo Leve"})
+    for sub_role, sub_id in (("spec-reviewer", spec_rev_id), ("security-reviewer", sec_rev_id)):
+        dispatch_hook_event(
+            "pre-tool",
+            {"conversationId": root_id, "workspacePaths": ws_l, "toolCall": {"name": "invoke_subagent", "args": {"TypeName": sub_role}}},
+        )
+        dispatch_hook_event("session-start", {"conversationId": sub_id, "workspacePaths": ws_l, "lastUserInput": ""})
+
+    vstore.mark_tree_dirty(root_id, str(app_file), is_new_file=False, repo_root=str(ws))
+    _, app_digest = vstore.compute_candidate_entries_and_digest([str(app_file)], workspace=str(ws))
+    vstore.mark_tree_verified(root_id, "suite-cli verify", app_digest)
+
+    ev = {
+        "reachability": ["src/app.py:calc -> cli"],
+        "orphans_checked": True,
+        "vision_alignment": "no_vision_doc",
+        "e2e_evidence": "pytest tests/test_app.py OK",
+    }
+
+    # 1) spec-reviewer REJECTED e APPROVED com spec_id='general'/'GENERAL' e gaps com spec_id='general'/'GENERAL'/omitido: zero FK error.
+    orig_gaps = [
+        {"gap_id": "g-gen-lower", "spec_id": "general", "title": "Gap lower", "detail": "Ver src/app.py", "blocking": False, "status": "open"},
+        {"gap_id": "g-gen-upper", "spec_id": "GENERAL", "title": "Gap upper", "detail": "Detalhe", "blocking": False, "status": "open"},
+        {"gap_id": "g-gen-inherit", "title": "Gap herdado", "detail": "Sem spec_id", "blocking": False, "status": "open"},
+    ]
+    res_spec_rej = submit_review_verdict(
+        str(ws), spec_rev_id, "spec-reviewer", "REJECTED", "Ajustar src/app.py", spec_id="general", evidence=ev, gaps=orig_gaps
+    )
+    assert res_spec_rej["ok"] is True, res_spec_rej
+    assert orig_gaps[0]["spec_id"] == "general"
+
+    res_spec_ok = submit_review_verdict(
+        str(ws), spec_rev_id, "spec-reviewer", "APPROVED", "Aprovado modo leve", spec_id="GENERAL", evidence=ev
+    )
+    assert res_spec_ok["ok"] is True, res_spec_ok
+
+    # 2) security-reviewer REJECTED (com gap 'general' + gap apontando para spec real 'sp-done') e APPROVED.
+    sec_gaps = [
+        {"gap_id": "g-sec-gen", "spec_id": "general", "title": "Sec gap", "detail": "Detalhe", "blocking": False, "status": "open"},
+        {"gap_id": "g-sec-real", "spec_id": "sp-done", "title": "Sec gap real", "detail": "FK valida", "blocking": False, "status": "open"},
+    ]
+    res_sec_rej = submit_review_verdict(
+        str(ws), sec_rev_id, "security-reviewer", "REJECTED", "Sec rej", spec_id="general", gaps=sec_gaps
+    )
+    assert res_sec_rej["ok"] is True
+    res_sec_ok = submit_review_verdict(
+        str(ws), sec_rev_id, "security-reviewer", "APPROVED", "Sec ok", spec_id="GENERAL"
+    )
+    assert res_sec_ok["ok"] is True
+
+    with closing(ProjectDbCoreAdapter.connect_ro(ws)) as conn:
+        audits = conn.execute("SELECT reviewer_role, verdict, spec_id FROM review_audits ORDER BY id").fetchall()
+        assert len(audits) == 4
+        assert all(row["spec_id"] is None for row in audits)
+        gap_map = {str(r["id"]): r["spec_id"] for r in conn.execute("SELECT id, spec_id FROM reachability_gaps").fetchall()}
+        assert gap_map["g-gen-lower"] is None
+        assert gap_map["g-gen-upper"] is None
+        assert gap_map["g-gen-inherit"] is None
+        assert gap_map["g-sec-gen"] is None
+        assert gap_map["g-sec-real"] == "sp-done"
+    integrity = ProjectDbCoreAdapter.check_integrity(ws)
+    assert integrity["ok"] is True and integrity["foreign_key_check"] == []
+
+    # 3) Fail-closed preservado com spec 'draft', 'active' única pendente e múltiplas 'active' ao passar spec_id='general'.
+    project_upsert_spec(str(ws), spec_id="sp-draft", title="Draft", status="draft")
+    res_draft = submit_review_verdict(str(ws), spec_rev_id, "spec-reviewer", "APPROVED", "Draft block", spec_id="general", evidence=ev)
+    assert res_draft["ok"] is False and "rascunho" in res_draft["error"].lower()
+
+    project_upsert_spec(str(ws), spec_id="sp-ativa", title="Spec Ativa", scope_kind="user_facing", domain_scope="core", status="active")
+    project_upsert_criterion(str(ws), criterion_id="c-pend", spec_id="sp-ativa", given_when_then="G W T", status="pending")
+    res_active = submit_review_verdict(str(ws), spec_rev_id, "spec-reviewer", "APPROVED", "Active block", spec_id="general", evidence=ev)
+    assert res_active["ok"] is False and ("c-pend" in res_active["error"] or "sp-ativa" in res_active["error"])
+
+    project_upsert_spec(str(ws), spec_id="sp-ativa-2", title="Spec Ativa 2", scope_kind="user_facing", domain_scope="extra", status="active")
+    res_multi = submit_review_verdict(str(ws), spec_rev_id, "spec-reviewer", "APPROVED", "Multi block", spec_id="general", evidence=ev)
+    assert res_multi["ok"] is False and "múltiplas specs ativas" in res_multi["error"].lower()
+
+    # 4) evaluate_stop_gate com edição trivial (need_reviews=False) e active_spec_id='general'/'GENERAL'/'' legado NÃO dispara check_active_specs.
+    stop_payload = {"conversationId": root_id, "workspacePaths": ws_l, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
+    for trivial_sid in ("general", "GENERAL", "  General  ", ""):
+        vstore.set_active_spec(root_id, trivial_sid)
+        assert evaluate_stop_gate(stop_payload) == {"decision": "allow"}
+
+    vstore.set_active_spec(root_id, "sp-ativa")
+    stop_active = evaluate_stop_gate(stop_payload)
+    assert stop_active["decision"] == "continue" and "c-pend" in stop_active.get("reason", "")

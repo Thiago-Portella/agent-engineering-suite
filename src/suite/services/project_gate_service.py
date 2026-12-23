@@ -21,6 +21,11 @@ from suite.policies.review_verification_policy import check_domain_scope_cohesio
 from suite.policies.sensitive_path_policy import normalize_sensitive_paths
 
 
+def _normalize_spec_id(spec_id: str | None) -> str | None:
+    clean = str(spec_id or "").strip()
+    return None if (not clean or clean.lower() == "general") else clean
+
+
 def _resolve_active_spec_scope(snapshot: dict[str, Any], spec_id: str | None) -> str:
     """Resolve o scope_kind da spec alvo (ou do conjunto ativo), com fallback 'user_facing'."""
     active_specs = snapshot.get("active_specs") or []
@@ -64,7 +69,7 @@ def _extract_parsed_refs_and_triples(normalized_rows: list[dict[str, str]]) -> t
 
 def _resolve_verification_spec_id(core: ProjectDbCoreAdapter, workspace: str, snapshot: dict[str, Any], spec_id: str | None) -> tuple[str | None, str | None, bool]:
     """Resolve spec_id cadastrada/ativa; bloqueia desvio para spec inativa ou rascunho."""
-    clean_sid = str(spec_id or "").strip()
+    clean_sid = _normalize_spec_id(spec_id) or ""
     active_ids = [sid for s in (snapshot.get("active_specs") or []) if isinstance(s, dict) and (sid := str(s.get("id") or "").strip())]
     if clean_sid:
         rows = core.execute_readonly_query(workspace, "SELECT id, status FROM specs WHERE id = ?", params=(clean_sid,), limit=1).get("rows")
@@ -184,6 +189,9 @@ def validate_and_record_project_review(
     """Valida evidência, auditoria linha a linha em disco, domínio e portões matemáticos, gravando tudo atomicamente."""
     if gaps_err := _validate_gaps_payload(gaps):
         return False, gaps_err, {}
+    spec_id = _normalize_spec_id(spec_id)
+    if gaps is not None:
+        gaps = [{**g, "spec_id": _normalize_spec_id(g.get("spec_id"))} if "spec_id" in g else dict(g) for g in gaps]
     core, writer = ProjectDbCoreAdapter(), ProjectDbWriteAdapter()
     has_store = core.has_project_store(workspace)
     try:
@@ -278,7 +286,7 @@ def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = N
         if not check_active_specs:
             _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules, allow_extra_db_modules=allow_extra)
             return not failures, failures
-        clean_sid = str(active_spec_id or "").strip()
+        clean_sid = _normalize_spec_id(active_spec_id) or ""
         active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
         eval_target_id: str | None = None
         explicit_spec_err: str | None = None
