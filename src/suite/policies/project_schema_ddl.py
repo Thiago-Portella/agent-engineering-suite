@@ -2,7 +2,7 @@
 """DDL canônico e ordem determinística do banco estruturado de estado de projeto (.agents/project.sql)."""
 
 PROJECT_SCHEMA_VERSION: int = 1
-PROJECT_DB_USER_VERSION: int = 13
+PROJECT_DB_USER_VERSION: int = 14
 
 PROJECT_SCHEMA_SQL: str = """\
 PRAGMA foreign_keys = ON;
@@ -41,6 +41,14 @@ CREATE TABLE IF NOT EXISTS spec_vision_links (
     vision_item_id TEXT NOT NULL REFERENCES vision_items(id) ON DELETE CASCADE,
     created_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (spec_id, vision_item_id)
+);
+
+CREATE TABLE IF NOT EXISTS spec_dependencies (
+    spec_id TEXT NOT NULL,
+    depends_on_spec_id TEXT NOT NULL,
+    PRIMARY KEY (spec_id, depends_on_spec_id),
+    FOREIGN KEY (spec_id) REFERENCES specs(id) ON DELETE CASCADE,
+    FOREIGN KEY (depends_on_spec_id) REFERENCES specs(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS acceptance_criteria (
@@ -158,6 +166,7 @@ CREATE TABLE IF NOT EXISTS gate_telemetry (
     PRIMARY KEY (gate_stage, rule_code, outcome)
 );
 
+CREATE INDEX IF NOT EXISTS idx_spec_dependencies_depends ON spec_dependencies(depends_on_spec_id);
 CREATE INDEX IF NOT EXISTS idx_criteria_spec ON acceptance_criteria(spec_id);
 CREATE INDEX IF NOT EXISTS idx_gaps_status_blocking ON reachability_gaps(status, blocking);
 CREATE INDEX IF NOT EXISTS idx_tasks_feature_status ON tasks(feature, status);
@@ -190,6 +199,7 @@ DUMP_TABLE_ORDER: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "id",
     ),
     ("spec_vision_links", ("spec_id", "vision_item_id", "created_at"), "spec_id, vision_item_id"),
+    ("spec_dependencies", ("spec_id", "depends_on_spec_id"), "spec_id, depends_on_spec_id"),
     (
         "acceptance_criteria",
         (

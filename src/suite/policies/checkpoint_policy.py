@@ -11,7 +11,19 @@ DEFAULT_MAX_AUTO_CHECKPOINTS = 20
 _RAW_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _FULL_REF_RE = re.compile(r"^refs/suite-checkpoints/([A-Za-z0-9_-]{1,48})/([A-Za-z0-9_-]{1,48})$")
 _REPO_HASH_RE = re.compile(r"^[0-9a-f]{8,64}$")
+_WORKTREE_BRANCH_RE = re.compile(r"^[A-Za-z0-9._/-]{1,128}$")
 _SECONDS_PER_DAY = 86400.0
+
+
+def validate_worktree_branch_name(branch_name: str) -> str:
+    """Valida nome de branch Git seguro para worktree (ex.: feat/<spec_id>) sem traversal ou metacaracteres."""
+    if not isinstance(branch_name, str) or not _WORKTREE_BRANCH_RE.fullmatch(branch_name) or branch_name.upper() == "HEAD":
+        raise ValueError("Nome de branch inválido para worktree.")
+    if ".." in branch_name or "//" in branch_name or branch_name.startswith(("/", "-", ".")) or branch_name.endswith(("/", ".")):
+        raise ValueError("Nome de branch inseguro para worktree.")
+    if any(not seg or seg.startswith(".") or seg.endswith((".", ".lock")) for seg in branch_name.split("/")):
+        raise ValueError("Segmento de branch inseguro para worktree.")
+    return branch_name
 
 
 def sanitize_checkpoint_segment(raw: str) -> str:
@@ -38,16 +50,19 @@ def parse_checkpoint_ref(ref_name: str) -> dict[str, str] | None:
     return {"session_id": match.group(1), "label": match.group(2)}
 
 
-def build_worktree_spec(repo_hash: str, session_id: str) -> dict[str, str]:
+def build_worktree_spec(repo_hash: str, session_id: str, branch_name: str = "") -> dict[str, str]:
     """Constrói diretório relativo seguro e nome de branch para worktree gerenciado."""
     if not isinstance(repo_hash, str) or not _REPO_HASH_RE.fullmatch(repo_hash):
         raise ValueError("repo_hash inválido para especificação de worktree.")
     safe_session = sanitize_checkpoint_segment(session_id)
+    if not isinstance(branch_name, str):
+        raise ValueError("Nome de branch inválido para worktree.")
+    resolved_branch = validate_worktree_branch_name(branch_name) if branch_name else f"suite/wt-{repo_hash}-{safe_session}"
     return {
         "repo_hash": repo_hash,
         "session_id": safe_session,
         "rel_dir": f"{repo_hash}/{safe_session}",
-        "branch": f"suite/wt-{repo_hash}-{safe_session}",
+        "branch": resolved_branch,
     }
 
 

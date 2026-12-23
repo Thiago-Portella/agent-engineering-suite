@@ -19,7 +19,7 @@ from suite.policies.change_impact_policy import (
     exceeds_substantial_change_threshold, is_dirty_tracked_file, is_reviewable_entrypoint_or_tool,
     is_schema_downgrade_risk, parse_git_numstat_changed_lines, relativize_to_workspace,
 )
-from suite.policies.project_schema_ddl import PROJECT_SCHEMA_SQL
+from suite.policies.project_schema_ddl import PROJECT_DB_USER_VERSION, PROJECT_SCHEMA_SQL
 from suite.services.project_db_service import project_init, project_sync_modules, project_upsert_spec
 from suite.services.project_gate_service import read_project_sensitive_paths, validate_and_record_project_review
 from suite.services.review_certification_service import get_tree_gate_status
@@ -53,7 +53,13 @@ def test_r2_c1_connect_ro_rw_sensitive_paths_and_cli_downgrade_boundaries(
     tmp_path: Path, isolated_plugin_data: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     log_path, tpl_db = updater_log_path(isolated_plugin_data), tmp_path / "_tpl.db"
-    for label, db_ver, sql_ver, sql_newer in (("no_db_sql_v14", None, 14, False), ("db_v13_sql_v14_newer", 13, 14, True), ("db_v14_sql_v13_newer", 14, 13, True)):
+    cur_ver, future_ver = PROJECT_DB_USER_VERSION, PROJECT_DB_USER_VERSION + 1
+    assert cur_ver == 14 and future_ver == 15
+    for label, db_ver, sql_ver, sql_newer in (
+        ("no_db_sql_future", None, future_ver, False),
+        ("db_cur_sql_future_newer", cur_ver, future_ver, True),
+        ("db_future_sql_cur_newer", future_ver, cur_ver, True),
+    ):
         ws = tmp_path / f"ws_{label}"
         _, sql_path, orig_bytes = _seed_vstore(ws, tpl_db, db_ver=db_ver, sql_ver=sql_ver, sql_newer=sql_newer)
         before = _read_text(log_path)
@@ -65,24 +71,24 @@ def test_r2_c1_connect_ro_rw_sensitive_paths_and_cli_downgrade_boundaries(
         delta = _read_text(log_path)[len(before) :].lower()
         assert "schema_anti_downgrade" in delta and "user_version" in delta
 
-    ws_v14 = tmp_path / "ws_rw_v14"
-    db_v14, sql_v14, orig_v14 = _seed_vstore(ws_v14, tpl_db, db_ver=14, sql_ver=14)
+    ws_future = tmp_path / "ws_rw_future"
+    db_future, sql_future, orig_future = _seed_vstore(ws_future, tpl_db, db_ver=future_ver, sql_ver=future_ver)
     with pytest.raises(SchemaDowngradeError):
-        _open_initialized_rw(db_v14)
-    assert sql_v14.read_bytes() == orig_v14
-    assert read_project_sensitive_paths(str(ws_v14)) is None
+        _open_initialized_rw(db_future)
+    assert sql_future.read_bytes() == orig_future
+    assert read_project_sensitive_paths(str(ws_future)) is None
 
-    hooks_v14 = ws_v14 / "hooks.json"
-    hooks_v14.write_text('{"hooks": []}\n', encoding="utf-8")
+    hooks_future = ws_future / "hooks.json"
+    hooks_future.write_text('{"hooks": []}\n', encoding="utf-8")
     store = PresenceStoreAdapter()
     vstore = VerificationStoreAdapter(store)
-    vstore.mark_tree_dirty("c1-stop", str(hooks_v14), is_new_file=False, repo_root=str(ws_v14))
-    _, dig = vstore.compute_candidate_entries_and_digest([str(hooks_v14)], workspace=ws_v14)
+    vstore.mark_tree_dirty("c1-stop", str(hooks_future), is_new_file=False, repo_root=str(ws_future))
+    _, dig = vstore.compute_candidate_entries_and_digest([str(hooks_future)], workspace=ws_future)
     vstore.mark_tree_verified("c1-stop", "pytest", dig, mutants_survived=0)
-    stop_res = evaluate_stop_gate({"terminationReason": "NO_TOOL_CALL", "conversationId": "c1-stop", "workspacePaths": [str(ws_v14)]}, store=store)
+    stop_res = evaluate_stop_gate({"terminationReason": "NO_TOOL_CALL", "conversationId": "c1-stop", "workspacePaths": [str(ws_future)]}, store=store)
     assert stop_res["decision"] == "continue" and "REVISÃO INDEPENDENTE OBRIGATÓRIA" in stop_res["reason"]
 
-    rc = suite_cli.main(["project", "query", "--workspace", str(ws_v14), "--sql", "SELECT id FROM specs"])
+    rc = suite_cli.main(["project", "query", "--workspace", str(ws_future), "--sql", "SELECT id FROM specs"])
     captured = capsys.readouterr()
     assert rc == 1 and "Traceback" not in captured.err
     payload = json.loads(captured.out)
@@ -233,5 +239,5 @@ def test_r2_mutant_killing_relativize_and_numstat_target_paths() -> None:
     assert parse_git_numstat_changed_lines(numstat, target_paths=[]) == {}
     assert exceeds_substantial_change_threshold({"conftest.py": 80}) is False
     assert is_reviewable_entrypoint_or_tool("tools/README.md") is False
-    assert is_schema_downgrade_risk(db_user_version=None, sql_user_version=13, expected_user_version=13) is False
-    assert is_schema_downgrade_risk(db_user_version=None, sql_user_version=14, expected_user_version=13) is True
+    assert is_schema_downgrade_risk(db_user_version=None, sql_user_version=PROJECT_DB_USER_VERSION, expected_user_version=PROJECT_DB_USER_VERSION) is False
+    assert is_schema_downgrade_risk(db_user_version=None, sql_user_version=PROJECT_DB_USER_VERSION + 1, expected_user_version=PROJECT_DB_USER_VERSION) is True

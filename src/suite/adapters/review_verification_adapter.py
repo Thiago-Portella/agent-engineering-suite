@@ -36,13 +36,17 @@ _LOGGER = logging.getLogger(__name__)
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _V11_DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS spec_vision_links (spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE, vision_item_id TEXT NOT NULL REFERENCES vision_items(id) ON DELETE CASCADE, created_at TEXT NOT NULL DEFAULT '', PRIMARY KEY (spec_id, vision_item_id));",
+    "CREATE TABLE IF NOT EXISTS spec_dependencies (spec_id TEXT NOT NULL, depends_on_spec_id TEXT NOT NULL, PRIMARY KEY (spec_id, depends_on_spec_id), FOREIGN KEY (spec_id) REFERENCES specs(id) ON DELETE CASCADE, FOREIGN KEY (depends_on_spec_id) REFERENCES specs(id) ON DELETE CASCADE);",
     "CREATE TABLE IF NOT EXISTS review_verifications (id INTEGER PRIMARY KEY AUTOINCREMENT, spec_id TEXT NOT NULL REFERENCES specs(id) ON DELETE CASCADE, reviewer_conv_id TEXT NOT NULL, reviewer_role TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('criterion', 'vision', 'promise')), target_id TEXT NOT NULL, writer_ref TEXT NOT NULL, consumer_ref TEXT NOT NULL, test_ref TEXT NOT NULL, outcome TEXT NOT NULL CHECK (outcome IN ('fulfilled_full', 'simplified_with_cut', 'not_met')), notes TEXT NOT NULL DEFAULT '', files_digest TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT '');",
     "CREATE TABLE IF NOT EXISTS gate_telemetry (gate_stage TEXT NOT NULL, rule_code TEXT NOT NULL, outcome TEXT NOT NULL, hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0), PRIMARY KEY (gate_stage, rule_code, outcome));",
+    "CREATE INDEX IF NOT EXISTS idx_spec_dependencies_depends ON spec_dependencies(depends_on_spec_id);",
     "CREATE INDEX IF NOT EXISTS idx_review_verifications_spec ON review_verifications(spec_id, reviewer_role);",
 )
 
 def _utc_now() -> str: return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 def _opt_id(value: str | None) -> str | None: return (str(value).strip() or None) if value is not None else None
+def _sql_meta(workspace: str | Path) -> dict[str, Any]:
+    return {"sql_path": "", "sql_deferred": True} if ProjectDbCoreAdapter.is_sql_export_deferred(workspace) else {"sql_path": str(ProjectDbCoreAdapter.project_sql_path(workspace))}
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", (table_name,)).fetchone() is not None
 
@@ -125,15 +129,43 @@ def _spec_override_tx(conn: sqlite3.Connection, spec_id: str, explicit_decision_
     rows = conn.execute("SELECT id, title, rationale FROM decisions WHERE status = 'decided' AND approved_by_human = 1;").fetchall()
     return any(_matches_cohesion_override(spec_id, r) for r in rows)
 
-def upsert_spec_with_vision_links(workspace: str | Path, *, spec_id: str, title: str, milestone: str = "", scope_kind: str = "user_facing", domain_scope: str = "", vision_item_ids: list[str] | None = None, proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft") -> dict[str, Any]:
-    """Grava specs, domain_scope e spec_vision_links em uma única transação atômica com validação prévia."""
+def _dedup_spec_deps(depends_on_specs: list[str]) -> list[str]:
+    if any(not isinstance(item, str) for item in depends_on_specs):
+        raise ValueError("depends_on_specs deve conter apenas strings não-vazias.")
+    return list(dict.fromkeys(validate_non_empty(item, "depends_on_specs") for item in depends_on_specs))
+
+def _validate_spec_deps_tx(conn: sqlite3.Connection, sid: str, dedup_deps: list[str]) -> None:
+    if sid in dedup_deps:
+        raise ValueError(f"Spec '{sid}' não pode depender de si mesma (auto-dependência proibida).")
+    if not dedup_deps:
+        return
+    marks = ", ".join("?" for _ in dedup_deps)
+    found = {str(r["id"]) for r in conn.execute(f"SELECT id FROM specs WHERE id IN ({marks});", tuple(dedup_deps)).fetchall()}
+    if missing := [dep for dep in dedup_deps if dep not in found]:
+        raise ValueError(f"Specs de dependência inexistentes em specs: {', '.join(missing)}.")
+    adj: dict[str, list[str]] = {}
+    for row in conn.execute("SELECT spec_id, depends_on_spec_id FROM spec_dependencies WHERE spec_id != ? ORDER BY spec_id, depends_on_spec_id;", (sid,)).fetchall():
+        adj.setdefault(str(row["spec_id"]), []).append(str(row["depends_on_spec_id"]))
+    visited, stack = set(), list(reversed(dedup_deps))
+    while stack:
+        cur = stack.pop()
+        if cur == sid: raise ValueError(f"Ciclo detectado em spec_dependencies envolvendo '{sid}'.")
+        if cur not in visited:
+            visited.add(cur); stack.extend(reversed(adj.get(cur, ())))
+
+def upsert_spec_with_vision_links(workspace: str | Path, *, spec_id: str, title: str, milestone: str = "", scope_kind: str = "user_facing", domain_scope: str = "", vision_item_ids: list[str] | None = None, depends_on_specs: list[str] | None = None, proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft") -> dict[str, Any]:
+    """Grava specs, domain_scope, spec_vision_links e spec_dependencies em uma única transação atômica."""
     sid, ttl = validate_non_empty(spec_id, "spec_id"), validate_non_empty(title, "title")
     scope, st = validate_enum(scope_kind, VALID_SPEC_SCOPES, "scope_kind"), validate_enum(status, VALID_SPEC_STATUSES, "status")
     if vision_item_ids is not None and not isinstance(vision_item_ids, list):
         raise ValueError("vision_item_ids deve ser lista de strings.")
+    if depends_on_specs is not None and not isinstance(depends_on_specs, list):
+        raise ValueError("depends_on_specs deve ser lista de strings.")
     rej_json, clean_scope, now = _serialize_json_list(rejected_alternatives, "rejected_alternatives"), str(domain_scope or "").strip(), _utc_now()
     dedup_links = _dedup_vision_ids(vision_item_ids) if vision_item_ids is not None else None
+    dedup_deps = _dedup_spec_deps(depends_on_specs) if depends_on_specs is not None else None
     with _write_tx(workspace) as conn:
+        if dedup_deps is not None: _validate_spec_deps_tx(conn, sid, dedup_deps)
         if clean_scope and (errs := validate_spec_domain_scope(clean_scope, has_human_override=_spec_override_tx(conn, sid, allow_implicit=True))):
             raise ValueError("; ".join(errs))
         prev = conn.execute("SELECT domain_scope FROM specs WHERE id = ?;", (sid,)).fetchone()
@@ -143,10 +175,13 @@ def upsert_spec_with_vision_links(workspace: str | Path, *, spec_id: str, title:
             "ON CONFLICT(id) DO UPDATE SET title=excluded.title, milestone=excluded.milestone, scope_kind=excluded.scope_kind, domain_scope=excluded.domain_scope, proposal=excluded.proposal, tech_notes=excluded.tech_notes, rejected_alternatives=excluded.rejected_alternatives, status=excluded.status, updated_at=excluded.updated_at;",
             (sid, ttl, str(milestone).strip(), scope, eff_scope, str(proposal), str(tech_notes), rej_json, st, now),
         )
-        if dedup_links is not None:
-            _replace_vision_links_tx(conn, sid, dedup_links, now)
+        if dedup_links is not None: _replace_vision_links_tx(conn, sid, dedup_links, now)
+        if dedup_deps is not None:
+            conn.execute("DELETE FROM spec_dependencies WHERE spec_id = ?;", (sid,))
+            conn.executemany("INSERT INTO spec_dependencies (spec_id, depends_on_spec_id) VALUES (?, ?);", [(sid, dep) for dep in dedup_deps])
         linked_out = dedup_links if dedup_links is not None else [str(r["vision_item_id"]) for r in conn.execute("SELECT vision_item_id FROM spec_vision_links WHERE spec_id = ? ORDER BY vision_item_id;", (sid,)).fetchall()]
-    res: dict[str, Any] = {"ok": True, "id": sid, "scope_kind": scope, "status": st, "updated_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
+        deps_out = dedup_deps if dedup_deps is not None else ([str(r["depends_on_spec_id"]) for r in conn.execute("SELECT depends_on_spec_id FROM spec_dependencies WHERE spec_id = ? ORDER BY depends_on_spec_id;", (sid,)).fetchall()] if _table_exists(conn, "spec_dependencies") else [])
+    res: dict[str, Any] = {"ok": True, "id": sid, "scope_kind": scope, "status": st, "depends_on_specs": deps_out, "updated_at": now, **_sql_meta(workspace)}
     if eff_scope or vision_item_ids is not None:
         res["domain_scope"], res["vision_item_ids"] = eff_scope, linked_out
     return res
@@ -180,7 +215,7 @@ def upsert_criterion_atomic(workspace: str | Path, *, criterion_id: str, spec_id
             "ON CONFLICT(id) DO UPDATE SET spec_id=excluded.spec_id, given_when_then=excluded.given_when_then, status=excluded.status, entry_point=excluded.entry_point, e2e_evidence=excluded.e2e_evidence, vision_item_id=excluded.vision_item_id, updated_at=excluded.updated_at;",
             (cid, sid, gwt, st, clean_ep, clean_ev, eff_vision_id, now),
         )
-    return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
+    return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, **_sql_meta(workspace)}
 
 def read_spec_verification_context(workspace: str | Path, spec_id: str, *, extra_targets: Iterable[str] = ()) -> dict[str, Any]:
     """Lê escopo, critérios, visão vinculada e autorizações de corte vinculadas ao target_id em modo RO."""
@@ -294,7 +329,7 @@ def record_review_audit_and_verifications_atomic(workspace: str | Path, *, spec_
             verifs_rec = _insert_verifs_tx(conn, validate_non_empty(target_spec_id, "target_spec_id"), conv_id, role, digest, verified_rows, now)
         if vrd == "REJECTED" and auto_note is not None:
             auto_note_id = _upsert_auto_note_tx(conn, auto_note, now)
-    audit_res: dict[str, Any] = {"ok": True, "audit_id": audit_id, "verdict": vrd, "gaps_recorded": gaps_rec, "created_at": now, "sql_path": str(ProjectDbCoreAdapter().project_sql_path(workspace))}
+    audit_res: dict[str, Any] = {"ok": True, "audit_id": audit_id, "verdict": vrd, "gaps_recorded": gaps_rec, "created_at": now, **_sql_meta(workspace)}
     if auto_note_id:
         audit_res["auto_learned_note_id"] = auto_note_id
     return audit_res, verifs_rec

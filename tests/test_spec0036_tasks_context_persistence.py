@@ -52,7 +52,7 @@ def test_user_version_13_preserved_and_ddl_declares_context_columns(
     tmp_path: Path, isolated_plugin_data: Path
 ) -> None:
     assert isolated_plugin_data.is_dir()
-    assert PROJECT_DB_USER_VERSION == 13
+    assert PROJECT_DB_USER_VERSION == 14
     assert "context_files TEXT NOT NULL DEFAULT '[]'" in PROJECT_SCHEMA_SQL
     assert "reference_files TEXT NOT NULL DEFAULT '[]'" in PROJECT_SCHEMA_SQL
 
@@ -64,19 +64,19 @@ def test_user_version_13_preserved_and_ddl_declares_context_columns(
     assert "context_files" in tasks_dump[1]
     assert "reference_files" in tasks_dump[1]
 
-    ws = tmp_path / "ws_v13"
+    ws = tmp_path / "ws_v14"
     ws.mkdir()
-    assert project_init(str(ws), name="v13-check", stack="python")["ok"] is True
+    assert project_init(str(ws), name="v14-check", stack="python")["ok"] is True
 
     with closing(ProjectDbCoreAdapter.connect_ro(ws)) as conn:
         user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         cols = {str(r[1]): str(r[4]) for r in conn.execute("PRAGMA table_info(tasks);").fetchall()}
-    assert user_ver == 13
+    assert user_ver == 14
     assert cols["context_files"] == "'[]'"
     assert cols["reference_files"] == "'[]'"
 
     header = ProjectDbCoreAdapter.project_sql_path(ws).read_text(encoding="utf-8").splitlines()[0]
-    assert "user_version=13" in header
+    assert "user_version=14" in header
 
 
 def test_roundtrip_tasks_status_save_and_tasks_ready_schema_v2_and_strings(tmp_path: Path) -> None:
@@ -223,7 +223,7 @@ def test_idempotent_migration_of_legacy_v13_db_without_sql_and_error_guards(
     assert ro_before["subtasks"][0]["reference_files"] == []
     assert tasks_ready(str(ws), "legacy-f")["ok"] is True
 
-    # Escrita em banco v13 sem project.sql executa ALTER TABLE automático mantendo user_version=13
+    # Escrita em banco v13 sem project.sql executa ALTER TABLE automático migrando user_version para 14
     new_ctx = [{"path": "src/new_ctx.py", "lines": "1-20", "reason": "Contexto novo"}]
     new_ref = [{"path": "src/new_ref.py", "lines": "10", "reason": "Referência nova"}]
     saved = tasks_status(
@@ -242,7 +242,7 @@ def test_idempotent_migration_of_legacy_v13_db_without_sql_and_error_guards(
     assert saved["ok"] is True and saved["persisted"] is True
 
     with closing(ProjectDbCoreAdapter.connect_rw(ws)) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         migrated_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks);").fetchall()}
         assert {"context_files", "reference_files"}.issubset(migrated_cols)
         # Segunda execução é estritamente idempotente (nenhuma migração pendente)

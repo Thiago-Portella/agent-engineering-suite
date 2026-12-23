@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree
 from suite.policies.memory_notes_policy import normalize_path_globs
 from suite.policies.project_sql_policy import (
     VALID_CRITERION_STATUSES,
@@ -89,8 +90,10 @@ class ProjectDbWriteAdapter:
             conn.close()
             self.core.mark_initialized(workspace)
 
-    def _export(self, workspace: str | Path) -> str:
-        return str(self.core.project_sql_path(workspace))
+    def _sql_meta(self, workspace: str | Path) -> dict[str, Any]:
+        if self.core.is_sql_export_deferred(workspace):
+            return {"sql_path": "", "sql_deferred": True}
+        return {"sql_path": str(self.core.project_sql_path(workspace))}
 
     def _upsert_gap_in_tx(self, conn: sqlite3.Connection, *, gap_id: str, title: str, detail: str, spec_id: str | None, criterion_id: str | None, vision_item_id: str | None, blocking: bool, target_milestone: str, status: str, now: str) -> dict[str, Any]:
         gid, ttl = validate_non_empty(gap_id, "gap_id"), validate_non_empty(title, "title")
@@ -112,7 +115,7 @@ class ProjectDbWriteAdapter:
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at;",
                 (k, v, now),
             )
-        return {"ok": True, "key": k, "value": v, "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "key": k, "value": v, "updated_at": now, **self._sql_meta(workspace)}
 
     def upsert_vision(self, workspace: str | Path, *, item_id: str, milestone: str, domain: str, title: str, description: str = "", status: str = "planned", export: bool = True) -> dict[str, Any]:
         vid, ms = validate_non_empty(item_id, "item_id"), validate_non_empty(milestone, "milestone")
@@ -125,7 +128,7 @@ class ProjectDbWriteAdapter:
                 "description=excluded.description, status=excluded.status, updated_at=excluded.updated_at;",
                 (vid, ms, dom, ttl, str(description), st, now),
             )
-        return {"ok": True, "id": vid, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "id": vid, "status": st, "updated_at": now, **self._sql_meta(workspace)}
 
     def upsert_spec(self, workspace: str | Path, *, spec_id: str, title: str, milestone: str = "", scope_kind: str = "user_facing", proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft", export: bool = True) -> dict[str, Any]:
         sid, ttl = validate_non_empty(spec_id, "spec_id"), validate_non_empty(title, "title")
@@ -139,7 +142,7 @@ class ProjectDbWriteAdapter:
                 "rejected_alternatives=excluded.rejected_alternatives, status=excluded.status, updated_at=excluded.updated_at;",
                 (sid, ttl, str(milestone).strip(), scope, str(proposal), str(tech_notes), rej_json, st, now),
             )
-        return {"ok": True, "id": sid, "scope_kind": scope, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "id": sid, "scope_kind": scope, "status": st, "updated_at": now, **self._sql_meta(workspace)}
 
     def upsert_criterion(self, workspace: str | Path, *, criterion_id: str, spec_id: str, given_when_then: str = "", status: str = "pending", entry_point: str = "", e2e_evidence: str = "", vision_item_id: str | None = None, export: bool = True) -> dict[str, Any]:
         cid, sid = validate_non_empty(criterion_id, "criterion_id"), validate_non_empty(spec_id, "spec_id")
@@ -175,7 +178,7 @@ class ProjectDbWriteAdapter:
                 "vision_item_id=excluded.vision_item_id, updated_at=excluded.updated_at;",
                 (cid, sid, gwt, st, clean_ep, clean_ev, eff_vision_id, now),
             )
-        return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "id": cid, "spec_id": sid, "status": st, "updated_at": now, **self._sql_meta(workspace)}
 
     def record_decision(self, workspace: str | Path, *, decision_id: str, title: str, rationale: str, status: str = "decided", approved_by_human: bool = False, superseded_by: str | None = None, export: bool = True) -> dict[str, Any]:
         did, ttl, rat = validate_non_empty(decision_id, "decision_id"), validate_non_empty(title, "title"), validate_non_empty(rationale, "rationale")
@@ -192,15 +195,16 @@ class ProjectDbWriteAdapter:
                 "approved_by_human=excluded.approved_by_human, superseded_by=excluded.superseded_by, updated_at=excluded.updated_at;",
                 (did, ttl, rat, st, approved_int, _opt_id(superseded_by), now),
             )
-        return {"ok": True, "id": did, "status": st, "approved_by_human": bool(approved_int), "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "id": did, "status": st, "approved_by_human": bool(approved_int), "updated_at": now, **self._sql_meta(workspace)}
 
     def upsert_gap(self, workspace: str | Path, *, gap_id: str, title: str, detail: str = "", spec_id: str | None = None, criterion_id: str | None = None, vision_item_id: str | None = None, blocking: bool = True, target_milestone: str = "", status: str = "open", export: bool = True) -> dict[str, Any]:
         with self._write_tx(workspace, export=export) as conn:
             res = self._upsert_gap_in_tx(conn, gap_id=gap_id, title=title, detail=detail, spec_id=spec_id, criterion_id=criterion_id, vision_item_id=vision_item_id, blocking=blocking, target_milestone=target_milestone, status=status, now=_utc_now())
-        return {"ok": True, **res, "sql_path": self._export(workspace)}
+        return {"ok": True, **res, **self._sql_meta(workspace)}
 
-    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None, *, export: bool = True) -> dict[str, Any]:
+    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None, *, export: bool = True, prune_missing: bool | None = None) -> dict[str, Any]:
         now = _utc_now()
+        effective_prune = (not is_secondary_git_worktree(workspace)) if prune_missing is None else bool(prune_missing)
         norm_summaries = {k.replace("\\", "/").strip(): str(v).strip() for k, v in (summaries or {}).items()}
         disk_entries: list[tuple[str, str, int, str | None]] = []
         disk_paths: set[str] = set()
@@ -223,15 +227,15 @@ class ProjectDbWriteAdapter:
                     continue
                 changed = True
                 conn.execute("INSERT INTO modules (path, role, summary, line_count, status, updated_at) VALUES (?, ?, ?, ?, 'active', ?) ON CONFLICT(path) DO UPDATE SET role=excluded.role, summary=excluded.summary, line_count=excluded.line_count, status='active', updated_at=excluded.updated_at;", (path, role, summary, line_count, now))
-            removed = sorted(set(existing.keys()) - disk_paths)
+            removed = sorted(set(existing.keys()) - disk_paths) if effective_prune else []
             for stale_path in removed:
                 changed = True
                 conn.execute("DELETE FROM modules WHERE path = ?;", (stale_path,))
-            if changed and export:
-                conn.execute("COMMIT;")
+            if export and (changed or not self.core.is_sql_export_deferred(workspace)):
+                if conn.in_transaction:
+                    conn.execute("COMMIT;")
                 self.core.export_deterministic_sql(workspace, conn=conn)
-        sql_path = str(self.core.project_sql_path(workspace))
-        return {"ok": True, "synced": len(disk_entries), "removed": removed, "sql_path": sql_path}
+        return {"ok": True, "synced": len(disk_entries), "removed": removed, "incremental": not effective_prune, **self._sql_meta(workspace)}
 
     def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium", path_globs: list[str] | tuple[str, ...] | str | None = None, export: bool = True) -> dict[str, Any]:
         nid, knd = validate_non_empty(note_id, "note_id"), validate_enum(kind, VALID_NOTE_KINDS, "kind")
@@ -248,7 +252,7 @@ class ProjectDbWriteAdapter:
             if path_globs is None:
                 row = conn.execute("SELECT path_globs FROM knowledge_notes WHERE id = ?;", (nid,)).fetchone()
                 globs = normalize_path_globs(row["path_globs"]) if row is not None else []
-        return {"ok": True, "id": nid, "kind": knd, "priority": prio, "path_globs": globs, "updated_at": now, "sql_path": self._export(workspace)}
+        return {"ok": True, "id": nid, "kind": knd, "priority": prio, "path_globs": globs, "updated_at": now, **self._sql_meta(workspace)}
 
     def read_gate_snapshot(self, workspace: str | Path) -> dict[str, Any]:
         try:

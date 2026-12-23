@@ -6,7 +6,9 @@ from typing import Any
 
 from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
 from suite.adapters.git_diff_stats_adapter import measure_changed_lines_by_file
-from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root
+from suite.adapters.integration_merge_adapter import assess_topo_integration_merge, resolve_active_worktree_root
+from suite.adapters.presence_store_adapter import PresenceStoreAdapter
+from suite.adapters.repo_root_adapter import canonicalize_fs_path, resolve_repo_root, resolve_touched_repo_root
 from suite.adapters.tmp_workspace_adapter import resolve_workspace_target_path
 from suite.adapters.verification_state_adapter import (
     execute_full_workspace_verification,
@@ -19,6 +21,7 @@ from suite.policies.agent_gate_policy import (
     missing_or_stale_reviews,
     normalize_agent_role,
     requires_independent_reviews,
+    should_require_reviews_after_integration,
     validate_review_verdict_submission,
 )
 from suite.policies.change_impact_policy import (
@@ -193,9 +196,11 @@ def submit_review_verdict(
     return {**res, **proj_meta} if (res.get("ok") and proj_meta) else res
 
 
-def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict[str, Any]:
+def get_tree_gate_status(workspace: str = ".", conv_id: str = "default", *, store: PresenceStoreAdapter | None = None) -> dict[str, Any]:
     """Inspeciona prontidão completa de encerramento da árvore da sessão."""
-    vstore = VerificationStoreAdapter()
+    vstore = VerificationStoreAdapter(store=store)
+    repo_root_eff, ws_canon = resolve_repo_root([workspace] if workspace else None)
+    active_ws_wt = resolve_active_worktree_root(ws_canon if workspace else "", repo_root_eff)
     raw_conv = str(conv_id or "").strip()
     if raw_conv and raw_conv != "default":
         effective_conv_id, resolved_from = raw_conv, "explicit"
@@ -204,24 +209,31 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         if env_conv and env_conv != "default":
             effective_conv_id, resolved_from = env_conv, "env"
         else:
-            repo_root, _ = resolve_repo_root([workspace] if workspace else None)
-            auto_root, source = vstore.resolve_workspace_root_session(repo_root)
+            auto_root, source = vstore.resolve_workspace_root_session(repo_root_eff)
+            if not auto_root and active_ws_wt and active_ws_wt != repo_root_eff:
+                auto_root, source = vstore.resolve_workspace_root_session(active_ws_wt)
             effective_conv_id = auto_root if auto_root else "default"
             resolved_from = source
     root_id, role = vstore.resolve_tree_identity(effective_conv_id)
     tstate = vstore.get_tree_state(root_id)
     ws_base = _resolve_ws_base(workspace, tstate)
-    candidates = collect_candidate_code_files(tstate, workspace=workspace)
-    _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=workspace)
-    prod_candidates = collect_prod_candidate_files(tstate, workspace=workspace)
-    prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=workspace)[1] if prod_candidates else ""
     touched, new_prod = tstate["touched_files"], tstate["new_prod_files"]
-    rel_touched = [relativize_to_workspace(p, ws_base) for p in touched]
-    rel_new_prod = [relativize_to_workspace(p, ws_base) for p in new_prod]
-    sensitive_paths = read_project_sensitive_paths(workspace)
+    touched_root = resolve_touched_repo_root(touched, ws_base or "", repo_root_eff)
+    active_wt = resolve_active_worktree_root(ws_canon if workspace else str(ws_base or ""), repo_root_eff, touched, touched_root=touched_root)
+    is_alt_root = bool(active_wt) and active_wt != repo_root_eff
+    eff_ws = active_wt if is_alt_root else workspace
+    eff_ws_base = active_wt if is_alt_root else ws_base
+    candidates = collect_candidate_code_files(tstate, workspace=eff_ws)
+    _, digest = vstore.compute_candidate_entries_and_digest(candidates, workspace=eff_ws)
+    prod_candidates = collect_prod_candidate_files(tstate, workspace=eff_ws)
+    prod_digest = vstore.compute_candidate_entries_and_digest(prod_candidates, workspace=eff_ws)[1] if prod_candidates else ""
+    rel_touched = [relativize_to_workspace(p, eff_ws_base) for p in touched]
+    rel_new_prod = [relativize_to_workspace(p, eff_ws_base) for p in new_prod]
+    proj_ws = active_wt or repo_root_eff or workspace
+    sensitive_paths = read_project_sensitive_paths(proj_ws)
     needs_rev = requires_independent_reviews(rel_touched, rel_new_prod, sensitive_paths=sensitive_paths)
     if not needs_rev and exceeds_substantial_change_threshold({p: 1 for p in rel_touched}, threshold=1):
-        changed_lines = measure_changed_lines_by_file(workspace, touched)
+        changed_lines = measure_changed_lines_by_file(eff_ws or proj_ws, touched)
         needs_rev = requires_independent_reviews(
             rel_touched, rel_new_prod, sensitive_paths=sensitive_paths, changed_lines_by_file=changed_lines
         )
@@ -229,6 +241,13 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
     has_verified = bool(tstate.get("last_verified_digest"))
     static_ok = has_verified and bool(tstate.get("last_verified_static_passed", False))
     smoke_ok = has_verified and bool(tstate.get("last_verified_smoke_passed", False))
+    raw_mut = tstate.get("last_verified_mutants_survived", 0)
+    mutants_ok = (not isinstance(raw_mut, bool)) and int(raw_mut) == 0
+    verify_valid = (not tstate["dirty_code"]) and has_verified and (tstate["last_verified_digest"] == digest) and static_ok and smoke_ok and mutants_ok
+    bypass_reason = ""
+    if needs_rev and missing_rev and verify_valid and not vstore.store.get_parent_root_id(root_id):
+        merge_info = assess_topo_integration_merge(proj_ws, root_id, vstore.store, integration_verify_valid=verify_valid)
+        needs_rev, missing_rev, bypass_reason = should_require_reviews_after_integration(needs_rev, missing_rev, merge_info)
     result: dict[str, Any] = {
         "root_session_id": root_id,
         "agent_role": role,
@@ -241,7 +260,7 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
         "new_prod_files": tstate["new_prod_files"],
         "resolved_from": resolved_from,
         "verify_receipt": {
-            "valid": (not tstate["dirty_code"]) and has_verified and (tstate["last_verified_digest"] == digest) and static_ok and smoke_ok,
+            "valid": verify_valid,
             "verified_at": tstate["last_verified_ts"],
             "command": tstate["last_verified_cmd"],
             "files_digest": tstate["last_verified_digest"],
@@ -251,6 +270,8 @@ def get_tree_gate_status(workspace: str = ".", conv_id: str = "default") -> dict
             "smoke_cmd": str(tstate.get("last_verified_smoke_cmd") or ""),
         },
     }
+    if bypass_reason:
+        result["integration_merge_bypass_reason"] = bypass_reason
     if resolved_from in {"default_fallback", "ambiguous_active_sessions"}:
         result["conv_id_warning"] = (
             "Múltiplas sessões ativas ou nenhuma sessão raiz única encontrada para este workspace; "

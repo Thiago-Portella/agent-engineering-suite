@@ -183,7 +183,7 @@ def test_workflow_child_binding_isolation_typed_slots_late_update_and_schema_v4(
     tmp_path: Path,
 ) -> None:
     """0026-c4 E2E: filhos vinculam ao pai sem falso peer e sem consumir slots tipados; chat humano e orchestrator isolados."""
-    assert tmp_path.is_dir() and PRESENCE_SCHEMA_VERSION == 4
+    assert tmp_path.is_dir() and PRESENCE_SCHEMA_VERSION == 5
     ws = tmp_path / "ws_wf_bind"
     ws.mkdir()
     store = PresenceStoreAdapter()

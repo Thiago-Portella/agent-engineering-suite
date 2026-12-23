@@ -17,12 +17,23 @@ settings.register_profile("suite_clean_tree", database=None, max_examples=20, de
 if str(SRC_DIR) not in sys.path: sys.path.insert(0, str(SRC_DIR))
 @pytest.fixture(scope="session")
 def template_git_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    cache_dir = Path(tempfile.gettempdir()) / "suite_git_template_v2"
+    if (cache_dir / ".git" / "HEAD").is_file() and (cache_dir / "README.md").is_file():
+        return cache_dir
     base = tmp_path_factory.mktemp("git_template_repo")
     subprocess.run(["git", "init", "-q", "-b", "main"], cwd=str(base), check=True, capture_output=True)
     cfg = base / ".git" / "config"; cfg.write_text(cfg.read_text(encoding="utf-8") + "\n[user]\n\temail = t@example.com\n\tname = Tester\n", encoding="utf-8"); (base / "README.md").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=str(base), check=True, capture_output=True)
     subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(base), env={**os.environ, "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z"}, check=True, capture_output=True)
-    shutil.rmtree(base / ".git" / "hooks", ignore_errors=True); return base
+    for sub in ("hooks", "info", "logs"): shutil.rmtree(base / ".git" / sub, ignore_errors=True)
+    for extra in ("description", "COMMIT_EDITMSG"): (base / ".git" / extra).unlink(missing_ok=True)
+    stage = Path(tempfile.gettempdir()) / f"suite_git_tpl_stage_{os.getpid()}"
+    try:
+        if not (cache_dir / ".git" / "HEAD").is_file():
+            shutil.rmtree(stage, ignore_errors=True); shutil.copytree(base, stage); os.replace(stage, cache_dir)
+    except OSError:
+        shutil.rmtree(stage, ignore_errors=True)
+    return base
 @pytest.fixture
 def fast_git_repo(tmp_path: Path, template_git_repo: Path) -> Path:
     repo = tmp_path / "repo_ws"; repo.mkdir(parents=True, exist_ok=True); shutil.copytree(template_git_repo / ".git", repo / ".git"); shutil.copy2(template_git_repo / "README.md", repo / "README.md"); return repo
@@ -58,28 +69,65 @@ def _close_shared_conn() -> None:
 atexit.register(_close_shared_conn)
 def _install_shared_presence_pool() -> None:
     from suite.adapters import repo_root_adapter as rra
-    orig_resolve_root, orig_has_git, temp_stop = rra.resolve_repo_root, rra.has_git_marker, os.path.normcase(os.path.abspath(tempfile.gettempdir()))
-    def _temp_ancestors(abs_p: str) -> list[Path] | None:
-        if not os.path.normcase(abs_p).startswith(temp_stop): return None
-        cur = Path(abs_p); cur = cur.parent if cur.is_file() else cur; out = []
-        while (nc := os.path.normcase(str(cur))).startswith(temp_stop) and nc != temp_stop:
-            out.append(cur); nxt = cur.parent
+    orig_resolve_root, orig_has_git, orig_find_sec, temp_stop = rra.resolve_repo_root, rra.has_git_marker, rra._find_secondary_worktree_main_root, os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+    extra_stops = tuple(dict.fromkeys(p for p in (temp_stop, os.path.normcase(os.path.abspath(os.getcwd()))) if p and os.path.basename(p).startswith("shard_")))
+    fast_stops = tuple(dict.fromkeys((temp_stop, *extra_stops)))
+    def _in_fast_stop(nc_path: str) -> str:
+        for stp in fast_stops:
+            if nc_path.startswith(stp): return stp
+        return ""
+    def _is_pytest_root(nc_path: str) -> bool:
+        b = os.path.basename(nc_path)
+        return b.startswith(("pytest_tmp", "pytest-of-")) or (b.startswith("pytest-") and b[7:].isdigit())
+    def _fast_resolve_root(workspace_paths: list[str] | None) -> tuple[str, str]:
+        if not _using_shared_pdata(): return orig_resolve_root(workspace_paths)
+        abs_base = os.path.abspath(os.path.expanduser(str(cands[0]) if (cands := [p for p in (workspace_paths or []) if p and str(p).strip()]) else os.getcwd()))
+        if not (stp := _in_fast_stop(os.path.normcase(abs_base))): return orig_resolve_root(workspace_paths)
+        ws_canon = rra.canonicalize_fs_path(abs_base)
+        cur = os.path.dirname(abs_base) if os.path.isfile(abs_base) else abs_base
+        while (nc := os.path.normcase(cur)).startswith(stp) and nc != stp:
+            if _is_pytest_root(nc): break
+            if os.path.isfile(m := os.path.join(cur, ".worktree_root")) and (rm := rra._resolve_worktree_marker(Path(m))): return rm, ws_canon
+            if os.path.exists(g := os.path.join(cur, ".git")):
+                if os.path.isdir(g): return rra.canonicalize_fs_path(cur), ws_canon
+                return (rra._resolve_gitdir_pointer(Path(g)) or rra.canonicalize_fs_path(cur)), ws_canon
+            nxt = os.path.dirname(cur)
             if nxt == cur: break
             cur = nxt
-        return out
-    def _fast_resolve_root(workspace_paths: list[str] | None) -> tuple[str, str]:
-        abs_base = os.path.abspath(os.path.expanduser(str(cands[0]) if (cands := [p for p in (workspace_paths or []) if p and str(p).strip()]) else os.getcwd()))
-        if (ancs := _temp_ancestors(abs_base)) is None: return orig_resolve_root(workspace_paths)
-        ws_canon = rra.canonicalize_fs_path(abs_base)
-        for cur in ancs:
-            if (m := cur / ".worktree_root").is_file() and (rm := rra._resolve_worktree_marker(m)): return rm, ws_canon
-            if (g := cur / ".git").exists():
-                if g.is_dir(): return rra.canonicalize_fs_path(cur), ws_canon
-                if (rg := rra._resolve_gitdir_pointer(g)): return rg, ws_canon
         return ws_canon, ws_canon
     def _fast_has_git(workspace: str | Path) -> bool:
-        return True if os.environ.get("GIT_DIR") else (orig_has_git(workspace) if (ancs := _temp_ancestors(os.path.abspath(os.path.expanduser(str(workspace or "."))))) is None else any((p / ".git").exists() or ((p / "HEAD").is_file() and (p / "objects").is_dir()) for p in ancs))
-    rra.resolve_repo_root, rra.has_git_marker = _fast_resolve_root, _fast_has_git
+        if os.environ.get("GIT_DIR"): return True
+        abs_base = os.path.abspath(os.path.expanduser(str(workspace or ".")))
+        if not (stp := _in_fast_stop(os.path.normcase(abs_base))): return orig_has_git(workspace)
+        cur = os.path.dirname(abs_base) if os.path.isfile(abs_base) else abs_base
+        while (nc := os.path.normcase(cur)).startswith(stp) and nc != stp:
+            if _is_pytest_root(nc): break
+            if os.path.exists(os.path.join(cur, ".git")) or (os.path.isfile(os.path.join(cur, "HEAD")) and os.path.isdir(os.path.join(cur, "objects"))): return True
+            nxt = os.path.dirname(cur)
+            if nxt == cur: break
+            cur = nxt
+        return False
+    def _fast_find_sec(workspace: str | Path) -> Path | None:
+        if not _using_shared_pdata(): return orig_find_sec(workspace)
+        raw = str(workspace or "").strip()
+        if not raw: return None
+        cur = os.path.abspath(os.path.expanduser(raw))
+        if not (stp := _in_fast_stop(os.path.normcase(cur))): return orig_find_sec(workspace)
+        if os.path.isfile(cur): cur = os.path.dirname(cur)
+        while (nc := os.path.normcase(cur)).startswith(stp) and nc != stp:
+            if _is_pytest_root(nc): break
+            if os.path.isfile(m := os.path.join(cur, ".worktree_root")):
+                mr = rra._extract_worktree_marker_path(Path(m))
+                return Path(os.path.abspath(str(mr))) if (mr is not None and rra.canonicalize_fs_path(mr) != rra.canonicalize_fs_path(cur)) else None
+            if os.path.exists(g := os.path.join(cur, ".git")):
+                if os.path.isdir(g): return None
+                mr = rra._extract_gitdir_main_root_path(Path(g), exclude_submodules=True) if os.path.isfile(g) else None
+                return Path(os.path.abspath(str(mr))) if (mr is not None and rra.canonicalize_fs_path(mr) != rra.canonicalize_fs_path(cur)) else None
+            nxt = os.path.dirname(cur)
+            if nxt == cur: break
+            cur = nxt
+        return None
+    rra.resolve_repo_root, rra.has_git_marker, rra._find_secondary_worktree_main_root = _fast_resolve_root, _fast_has_git, _fast_find_sec
     from suite.adapters import presence_store_adapter as psa, session_runtime_state_adapter as srsa, verify_command_adapter as vca
     from suite.controllers import suite_cli
     suite_cli._build_parser = functools.lru_cache(maxsize=1)(suite_cli._build_parser)  # type: ignore[assignment] -- parser CLI é estático entre parse_args nos testes
@@ -123,9 +171,9 @@ _install_shared_presence_pool()
 def _install_shared_sql_state_cache() -> None:
     from suite.adapters import project_db_core_adapter as pdca, project_schema_repair_adapter as psra
     orig_compute, orig_record, orig_read = psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256
-    orig_lock, orig_open_rw, orig_open_mem_ro, orig_open_file_ro, orig_write_sql, orig_mark_init = pdca._project_store_lock, pdca._open_initialized_rw, pdca._open_memory_ro, pdca._open_file_ro, pdca._write_sql_payload, pdca._mark_db_initialized
+    orig_lock, orig_open_rw, orig_open_mem_ro, orig_open_file_ro, orig_write_sql, orig_mark_init, orig_cfg_rw = pdca._project_store_lock, pdca._open_initialized_rw, pdca._open_memory_ro, pdca._open_file_ro, pdca._write_sql_payload, pdca._mark_db_initialized, pdca._configure_rw_connection
     orig_ws_key, orig_is_div, orig_probe_sql, orig_probe_db = psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version, psra._probe_db_user_version
-    tpl_project_db, tpl_bytes, v13_inos, v13_sigs, ro_cache = Path(_BOOT_ISOLATION_DIR) / "template_project_v13.db", b"", set(), {}, {}; atexit.register(lambda: [c.close() for _, c in ro_cache.values()])
+    tpl_project_db, tpl_bytes, v14_inos, v14_sigs, ro_cache = Path(_BOOT_ISOLATION_DIR) / "template_project_v14.db", b"", set(), {}, {}; atexit.register(lambda: [c.close() for _, c in ro_cache.values()])
     def _stat_or_none(p: Path):
         try: return p.stat()
         except OSError: return None
@@ -142,25 +190,25 @@ def _install_shared_sql_state_cache() -> None:
         if not _using_shared_pdata() or (st := _stat_or_none(sql_path)) is None: return orig_probe_sql(sql_path)
         cached = pdca._LAST_SQL_EXPORT.get(os.path.normcase(os.path.abspath(str(sql_path))))
         return psra.parse_project_sql_versions(cached[2][:512])[1] if (cached is not None and cached[0] == st.st_size and cached[1] == st.st_mtime_ns) else orig_probe_sql(sql_path)
-    def _remember_v13(db_path: Path) -> None:
+    def _remember_v14(db_path: Path) -> None:
         if (st := _stat_or_none(db_path)) is not None and st.st_ino:
-            if len(v13_inos) >= 512: v13_inos.clear(); v13_sigs.clear()
-            v13_inos.add((st.st_dev, st.st_ino)); v13_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
+            if len(v14_inos) >= 512: v14_inos.clear(); v14_sigs.clear()
+            v14_inos.add((st.st_dev, st.st_ino)); v14_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
     def _fast_probe_db(db_path: Path) -> int | None:
-        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and st.st_ino and v13_sigs.get((st.st_dev, st.st_ino)) == (st.st_size, st.st_mtime_ns): return pdca._PROJECT_DB_USER_VERSION
-        ver = orig_probe_db(db_path); (_remember_v13(db_path) if ver == pdca._PROJECT_DB_USER_VERSION and _using_shared_pdata() else None); return ver
+        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and st.st_ino and v14_sigs.get((st.st_dev, st.st_ino)) == (st.st_size, st.st_mtime_ns): return pdca._PROJECT_DB_USER_VERSION
+        ver = orig_probe_db(db_path); (_remember_v14(db_path) if ver == pdca._PROJECT_DB_USER_VERSION and _using_shared_pdata() else None); return ver
     def _fast_record(db_path: Path, sql_path: Path) -> None:
         if not _using_shared_pdata(): orig_record(db_path, sql_path); return
         if not sql_path.is_file() or not (digest := _fast_compute(sql_path)): return
         _SHARED_SQL_SHA[_fast_ws_key(db_path)] = digest; psra._invalidate_sync_cache(db_path)
-        if (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos: v13_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
+        if (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v14_inos: v14_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
     def _fast_read(db_path: Path) -> str: return _SHARED_SQL_SHA.get(_fast_ws_key(db_path), "") if _using_shared_pdata() else orig_read(db_path)
-    def _fast_is_div(db_path: Path, sql_path: Path, expected_user_version: int = 13) -> bool:
-        if _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos:
+    def _fast_is_div(db_path: Path, sql_path: Path, expected_user_version: int = 14) -> bool:
+        if _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v14_inos:
             applied = _fast_read(db_path)
             if not applied or applied == _fast_compute(sql_path): return False
         res = orig_is_div(db_path, sql_path, expected_user_version)
-        if not res and _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and db_path.is_file(): _remember_v13(db_path)
+        if not res and _using_shared_pdata() and expected_user_version == pdca._PROJECT_DB_USER_VERSION and sql_path.is_file() and db_path.is_file(): _remember_v14(db_path)
         return res
     @contextmanager
     def _fast_lock(store_dir: Path) -> Iterator[None]:
@@ -168,21 +216,37 @@ def _install_shared_sql_state_cache() -> None:
             with orig_lock(store_dir): yield
             return
         store_dir.mkdir(parents=True, exist_ok=True); yield
+    def _fast_cfg_rw(conn: sqlite3.Connection, *, init_wal: bool = False) -> sqlite3.Connection:
+        orig_cfg_rw(conn, init_wal=init_wal)
+        if not init_wal and _using_shared_pdata(): conn.execute("PRAGMA journal_mode = MEMORY;"); conn.execute("PRAGMA temp_store = MEMORY;")
+        return conn
     def _open_mem_rw(db_path: Path) -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_path))
-        try: pdca._configure_rw_connection(conn); conn.execute("PRAGMA journal_mode = MEMORY;"); return conn
+        try: return _fast_cfg_rw(conn)
         except Exception: conn.close(); raise
     def _fast_mark_init(db_path: Path) -> None:
-        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos: return
+        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v14_inos: return
         orig_mark_init(db_path)
     def _ensure_tpl() -> bytes:
         nonlocal tpl_bytes
-        if not tpl_bytes: c = orig_open_rw(tpl_project_db); c.execute("PRAGMA journal_mode = DELETE;"); c.close(); pdca._remove_sidecars(tpl_project_db); tpl_bytes = tpl_project_db.read_bytes()
+        if not tpl_bytes:
+            from suite.policies.project_schema_ddl import PROJECT_SCHEMA_SQL
+            stag = hashlib.sha256(PROJECT_SCHEMA_SQL.encode("utf-8")).hexdigest()[:8]
+            cache_tpl = Path(tempfile.gettempdir()) / f"suite_tpl_project_512_v{pdca._PROJECT_DB_USER_VERSION}_{stag}.db"
+            if cache_tpl.is_file() and cache_tpl.stat().st_size >= 2048:
+                tpl_bytes = cache_tpl.read_bytes()
+            else:
+                c0 = sqlite3.connect(str(tpl_project_db)); c0.execute("PRAGMA page_size = 512;"); c0.execute("VACUUM;"); c0.close()
+                c = orig_open_rw(tpl_project_db); c.execute("PRAGMA journal_mode = DELETE;"); c.close(); pdca._remove_sidecars(tpl_project_db); tpl_bytes = tpl_project_db.read_bytes()
+                try:
+                    st_f = Path(tempfile.gettempdir()) / f"suite_tpl_proj_{os.getpid()}.db"
+                    st_f.write_bytes(tpl_bytes); os.replace(st_f, cache_tpl)
+                except OSError: pass
         return tpl_bytes
     def _fast_open_rw(db_path: Path) -> sqlite3.Connection:
         if (old := ro_cache.pop(os.path.normcase(os.path.abspath(str(db_path))), None)) is not None: old[1].close()
-        if _using_shared_pdata() and not db_path.is_file(): db_path.parent.mkdir(parents=True, exist_ok=True); db_path.write_bytes(_ensure_tpl()); orig_mark_init(db_path); _remember_v13(db_path); return _open_mem_rw(db_path)
-        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v13_inos: return _open_mem_rw(db_path)
+        if _using_shared_pdata() and not db_path.is_file(): db_path.parent.mkdir(parents=True, exist_ok=True); db_path.write_bytes(_ensure_tpl()); orig_mark_init(db_path); _remember_v14(db_path); return _open_mem_rw(db_path)
+        if _using_shared_pdata() and (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v14_inos: return _open_mem_rw(db_path)
         return orig_open_rw(db_path)
     def _fast_open_file_ro(db_path: Path) -> sqlite3.Connection:
         if threading.current_thread() is not threading.main_thread() or not _using_shared_pdata() or (st := _stat_or_none(db_path)) is None or (db_path.parent / (db_path.name + "-wal")).exists(): return orig_open_file_ro(db_path)
@@ -190,11 +254,12 @@ def _install_shared_sql_state_cache() -> None:
         if (hit := ro_cache.get(norm_p)) is not None and hit[0] == sig: return _PooledConnectionProxy(hit[1])  # type: ignore[return-value] -- proxy RO em memória nos testes
         try: raw = db_path.read_bytes()
         except OSError: return orig_open_file_ro(db_path)
-        if len(raw) < 100 or raw[18] != 1 or raw[19] != 1: return orig_open_file_ro(db_path)
+        if len(raw) < 100 or raw[18] not in (1, 2) or raw[19] not in (1, 2): return orig_open_file_ro(db_path)
+        if raw[18] == 2 or raw[19] == 2: buf = bytearray(raw); buf[18] = 1; buf[19] = 1; raw = bytes(buf)
         c = sqlite3.connect(":memory:")
         try:
             c.deserialize(raw); c.row_factory = sqlite3.Row; c.execute("PRAGMA query_only = ON;")
-            if len(ro_cache) >= 8: [v[1].close() for v in ro_cache.values()]; ro_cache.clear()
+            if len(ro_cache) >= 32: [v[1].close() for v in ro_cache.values()]; ro_cache.clear()
             elif hit is not None: hit[1].close()
             ro_cache[norm_p] = (sig, c); return _PooledConnectionProxy(c)  # type: ignore[return-value] -- proxy RO em memória nos testes
         except (OSError, sqlite3.Error): c.close(); return orig_open_file_ro(db_path)
@@ -213,7 +278,7 @@ def _install_shared_sql_state_cache() -> None:
         sql_path.parent.mkdir(parents=True, exist_ok=True); sql_path.write_text(payload, encoding="utf-8", newline="\n")
     psra.workspace_state_key, psra.is_db_divergent_from_sql, psra._probe_sql_user_version, psra._probe_db_user_version, psra._open_probe_ro = _fast_ws_key, _fast_is_div, _fast_probe_sql, _fast_probe_db, _fast_open_file_ro
     psra.compute_sql_sha256, psra.record_applied_sql_sha256, psra.read_applied_sql_sha256 = _fast_compute, _fast_record, _fast_read
-    pdca.record_applied_sql_sha256, pdca.is_db_divergent_from_sql, pdca._project_store_lock, pdca._mark_db_initialized, pdca._open_initialized_rw, pdca._open_file_ro, pdca._open_memory_ro, pdca._write_sql_payload = _fast_record, _fast_is_div, _fast_lock, _fast_mark_init, _fast_open_rw, _fast_open_file_ro, _fast_open_mem_ro, _fast_write_sql
+    pdca._configure_rw_connection, pdca.record_applied_sql_sha256, pdca.is_db_divergent_from_sql, pdca._project_store_lock, pdca._mark_db_initialized, pdca._open_initialized_rw, pdca._open_file_ro, pdca._open_memory_ro, pdca._write_sql_payload = _fast_cfg_rw, _fast_record, _fast_is_div, _fast_lock, _fast_mark_init, _fast_open_rw, _fast_open_file_ro, _fast_open_mem_ro, _fast_write_sql
     from suite.adapters import workspace_session_adapter as wsa; from suite.services import workspace_doctor_service as wds
     orig_check, orig_write_manifest = wsa.check_presence_db_integrity, wsa.write_session_manifest
     wsa.check_presence_db_integrity = wds.check_presence_db_integrity = lambda: {"exists": True, "ok": True, "path": str(_SHARED_DB_PATH), "integrity": "ok", "foreign_key_errors": 0, "error": ""} if (_SHARED_CONN is not None and os.path.normcase(os.path.abspath(str(wsa.presence_db_path()))) == _SHARED_DB_NORM) else orig_check()

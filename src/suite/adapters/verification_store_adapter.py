@@ -188,13 +188,14 @@ class VerificationStoreAdapter:
         target_nc, cutoff = os.path.normcase(str(Path(file_path).resolve(strict=False))), time.time() - ttl_sec
         with closing(self.store.connect()) as conn:
             rows = conn.execute(
-                "SELECT f.repo_root, f.rel_path FROM agent_touched_files f JOIN agent_sessions s ON s.conversation_id = f.conversation_id "
+                "SELECT f.repo_root, f.rel_path, s.workspace_path FROM agent_touched_files f JOIN agent_sessions s ON s.conversation_id = f.conversation_id "
                 "WHERE f.touched_at >= ? AND COALESCE(NULLIF(s.root_session_id, ''), s.conversation_id) != ?",
                 (cutoff, root_id or "default"),
             ).fetchall()
         base_fallback = Path(repo_root) if repo_root else None
         for r in rows:
-            base = Path(r["repo_root"]) if r["repo_root"] else base_fallback
+            ws_val, repo_val = str(r["workspace_path"] or "").strip(), str(r["repo_root"] or "").strip()
+            base = Path(ws_val) if ws_val else (Path(repo_val) if repo_val else base_fallback)
             if base is not None and os.path.normcase(str((base / r["rel_path"]).resolve(strict=False))) == target_nc:
                 return True
         return False

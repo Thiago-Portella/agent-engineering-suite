@@ -33,6 +33,13 @@ def is_bindable_specific_role(raw: Any) -> bool:
     role = normalize_agent_role(raw)
     return bool(_ROLE_RE.fullmatch(role)) and role not in GENERIC_SPAWN_ROLES and role not in TOP_LEVEL_AGENT_ROLES
 
+
+def is_bindable_subagent_role(raw: Any, *, allow_sub_orchestrator: bool = False) -> bool:
+    """Retorna True para papéis específicos vinculáveis, liberando 'orchestrator' quando allow_sub_orchestrator=True."""
+    if is_bindable_specific_role(raw):
+        return True
+    return bool(allow_sub_orchestrator and isinstance(raw, str) and normalize_agent_role(raw) == "orchestrator")
+
 def extract_brain_dir_and_conv_from_transcript_path(transcript_path: str) -> tuple[str, str] | None:
     """Extrai (brain_dir, conv_id) de um transcriptPath estruturalmente seguro."""
     if not isinstance(transcript_path, str):
@@ -62,7 +69,9 @@ def extract_brain_dir_and_conv_from_transcript_path(transcript_path: str) -> tup
         return None if len(prefix) < 2 or any(":" in s for s in prefix[1:]) else ("/".join(prefix), conv_id)
     return None if any(":" in s for s in prefix) else ("/".join(prefix), conv_id)
 
-def parse_workflow_task_log_for_child(log_text: str, child_conv_id: str) -> str:
+def parse_workflow_task_log_for_child(
+    log_text: str, child_conv_id: str, *, allow_sub_orchestrator: bool = False
+) -> str:
     """Extrai o papel autoritativo de child_conv_id do cabeçalho de progresso de task-*.log."""
     if not isinstance(log_text, str) or not log_text or not is_safe_session_id(child_conv_id):
         return ""
@@ -71,7 +80,9 @@ def parse_workflow_task_log_for_child(log_text: str, child_conv_id: str) -> str:
         if line.strip().startswith("Output:"):
             break
         match = _WORKFLOW_AGENT_LINE_RE.match(line.rstrip())
-        if match is not None and match.group(2).lower() == target_lower and is_bindable_specific_role(match.group(1)):
+        if match is not None and match.group(2).lower() == target_lower and is_bindable_subagent_role(
+            match.group(1), allow_sub_orchestrator=allow_sub_orchestrator
+        ):
             return normalize_agent_role(match.group(1))
     return ""
 
@@ -89,17 +100,17 @@ def _unquote_scalar_arg(value: Any) -> str:
         return decoded.strip() if isinstance(decoded, str) else ""
     return text
 
-def _extract_invoke_role_from_args(args: Any) -> str:
+def _extract_invoke_role_from_args(args: Any, *, allow_sub_orchestrator: bool = False) -> str:
     if not isinstance(args, dict):
         return ""
     for key in _PRIMARY_ROLE_ARG_KEYS:
         if cand := _unquote_scalar_arg(args.get(key)):
-            return normalize_agent_role(cand) if is_bindable_specific_role(cand) else ""
+            return normalize_agent_role(cand) if is_bindable_subagent_role(cand, allow_sub_orchestrator=allow_sub_orchestrator) else ""
     if cand := _unquote_scalar_arg(args.get("name")):
-        return normalize_agent_role(cand) if is_bindable_specific_role(cand) else ""
+        return normalize_agent_role(cand) if is_bindable_subagent_role(cand, allow_sub_orchestrator=allow_sub_orchestrator) else ""
     return ""
 
-def _parse_planner_calls(raw_calls: Any) -> list[tuple[str, str]]:
+def _parse_planner_calls(raw_calls: Any, *, allow_sub_orchestrator: bool = False) -> list[tuple[str, str]]:
     if not isinstance(raw_calls, list):
         return []
     calls: list[tuple[str, str]] = []
@@ -108,7 +119,12 @@ def _parse_planner_calls(raw_calls: Any) -> list[tuple[str, str]]:
             calls.append(("", ""))
             continue
         tname = str(tc.get("name") or "").strip().lower()
-        calls.append((tname, _extract_invoke_role_from_args(tc.get("args")) if tname == "invoke_subagent" else ""))
+        calls.append((
+            tname,
+            _extract_invoke_role_from_args(tc.get("args"), allow_sub_orchestrator=allow_sub_orchestrator)
+            if tname == "invoke_subagent"
+            else "",
+        ))
     return calls
 
 def _extract_created_subagent_id(content: str) -> str:
@@ -131,7 +147,7 @@ def _extract_created_subagent_id(content: str) -> str:
     return match.group(1).strip() if match is not None and is_safe_session_id(match.group(1)) else ""
 
 def parse_parent_transcript_invoke_bindings(
-    transcript_text: str, *, target_step_idx: int | None = None
+    transcript_text: str, *, target_step_idx: int | None = None, allow_sub_orchestrator: bool = False
 ) -> dict[str, str]:
     """Correlaciona pares PLANNER_RESPONSE <-> GENERIC no transcript.jsonl do pai."""
     if not isinstance(transcript_text, str) or not transcript_text:
@@ -155,7 +171,7 @@ def parse_parent_transcript_invoke_bindings(
         rec_type = obj.get("type")
         if rec_type == "PLANNER_RESPONSE":
             raw_calls = obj.get("tool_calls") if "tool_calls" in obj else obj.get("toolCalls")
-            planner_by_step[step_index] = _parse_planner_calls(raw_calls)
+            planner_by_step[step_index] = _parse_planner_calls(raw_calls, allow_sub_orchestrator=allow_sub_orchestrator)
         elif rec_type == "GENERIC" and isinstance(content := obj.get("content"), str):
             if child_id := _extract_created_subagent_id(content):
                 generic_events.append((step_index, child_id))
@@ -169,7 +185,7 @@ def parse_parent_transcript_invoke_bindings(
         if not (0 <= call_idx < len(calls)):
             continue
         tool_name, role = calls[call_idx]
-        if tool_name != "invoke_subagent" or not is_bindable_specific_role(role):
+        if tool_name != "invoke_subagent" or not is_bindable_subagent_role(role, allow_sub_orchestrator=allow_sub_orchestrator):
             continue
         if target_step_idx is None or step_index == target_step_idx or planner_step == target_step_idx or abs(step_index - target_step_idx) <= len(calls):
             bindings[child_id] = role

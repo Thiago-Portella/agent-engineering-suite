@@ -111,9 +111,9 @@ def test_schema_v12_to_v13_migration_and_upsert_note_path_globs_non_clobber(tmp_
     sql_path.write_text(f"-- agent-engineering-suite project store (schema_version=1)\nBEGIN TRANSACTION;\n{seed_insert}\nCOMMIT;\n", encoding="utf-8")
 
     assert isolated_plugin_data.is_dir()
-    assert ensure_schema_synced_with_repair(db_path, sql_path, expected_user_version=13) is True
+    assert ensure_schema_synced_with_repair(db_path, sql_path, expected_user_version=14) is True
     with closing(ProjectDbCoreAdapter.connect_ro(ws)) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert "path_globs" in {str(r[1]) for r in conn.execute("PRAGMA table_info(knowledge_notes);").fetchall()}
         row = conn.execute("SELECT body, path_globs FROM knowledge_notes WHERE id = 'legacy-global';").fetchone()
         assert row is not None and row["body"] == "Preservar global v12" and row["path_globs"] == "[]"

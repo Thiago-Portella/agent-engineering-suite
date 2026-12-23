@@ -389,7 +389,7 @@ def test_c3_readme_documents_specs_0032_to_0034_catalog_and_zero_broken_links() 
     for token in (
         "project_scale_config_adapter", "prod_files_digest", "max_concurrency",
         "status='draft'", "validate_and_record_project_review", "audit_fanout.py",
-        "PRESENCE_SCHEMA_VERSION = 4", "skip_approved=True", "10 Agents", "15 Skills", "30 Ferramentas MCP",
+        "PRESENCE_SCHEMA_VERSION = 5", "skip_approved=True", "10 Agents", "15 Skills", "30 Ferramentas MCP",
     ):
         assert token in readme_text, f"README.md sem mencao esperada: {token}"
 

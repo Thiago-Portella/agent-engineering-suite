@@ -7,6 +7,7 @@ from typing import Any
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
 from suite.adapters.project_db_write_adapter import ProjectDbWriteAdapter
 from suite.adapters.project_legacy_scanner_adapter import scan_disk_modules
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree
 from suite.adapters.review_verification_adapter import (
     count_spec_criteria,
     filter_existing_workspace_files,
@@ -208,6 +209,7 @@ def validate_and_record_project_review(
                 open_gaps=combined_gaps, disk_modules=disk_modules, db_modules=set(snapshot.get("db_modules") or set()),
                 spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
                 target_spec_id=target_spec_id,
+                allow_extra_db_modules=is_secondary_git_worktree(workspace),
             )
             failures.extend(_check_active_specs_cohesion_and_domain(core, workspace, scoped_active_specs, target_spec_id))
             if not math_ok or failures:
@@ -271,9 +273,10 @@ def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = N
     if not core.has_project_store(workspace): return True, []
     try:
         snapshot = ProjectDbWriteAdapter(core).read_gate_snapshot(workspace)
+        allow_extra = is_secondary_git_worktree(workspace)
         disk_modules, db_modules = {str(item["path"]) for item in scan_disk_modules(workspace)}, set(snapshot.get("db_modules") or set())
         if not check_active_specs:
-            _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules)
+            _, failures = evaluate_project_math_gates(active_specs=[], criteria=[], open_gaps=[], disk_modules=disk_modules, db_modules=db_modules, allow_extra_db_modules=allow_extra)
             return not failures, failures
         clean_sid = str(active_spec_id or "").strip()
         active_specs, criteria, open_gaps = snapshot.get("active_specs") or [], snapshot.get("criteria") or [], snapshot.get("open_gaps") or []
@@ -295,7 +298,7 @@ def evaluate_project_stop_gate(workspace: str, *, active_spec_id: str | None = N
         _, failures = evaluate_project_math_gates(
             active_specs=active_specs, criteria=criteria, open_gaps=open_gaps,
             disk_modules=disk_modules, db_modules=db_modules, spec_vision_links_by_spec=snapshot.get("spec_vision_links", {}),
-            target_spec_id=eval_target_id,
+            target_spec_id=eval_target_id, allow_extra_db_modules=allow_extra,
         )
         if explicit_spec_err:
             failures.append(explicit_spec_err)

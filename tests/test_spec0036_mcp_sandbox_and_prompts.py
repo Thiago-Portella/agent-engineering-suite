@@ -24,8 +24,8 @@ from suite.services.task_workspace_service import audit_markdown_links
 
 ROOT = Path(__file__).resolve().parent.parent
 
-CANONICAL_14_TABLES = (
-    "project_meta", "vision_items", "specs", "spec_vision_links", "acceptance_criteria",
+CANONICAL_15_TABLES = (
+    "project_meta", "vision_items", "specs", "spec_vision_links", "spec_dependencies", "acceptance_criteria",
     "decisions", "modules", "tasks", "task_dependencies", "knowledge_notes",
     "reachability_gaps", "review_audits", "review_verifications", "gate_telemetry",
 )
@@ -49,11 +49,13 @@ def test_c0036_03_project_query_schema_columns_and_cross_layer_ddl_parity() -> N
     by_name = {str(t["name"]): t for t in listed}
 
     pq_desc = str(by_name["project_query"]["description"])
-    for table_name in CANONICAL_14_TABLES:
+    assert len(CANONICAL_15_TABLES) == 15
+    for table_name in CANONICAL_15_TABLES:
         assert table_name in pq_desc, f"project_query description sem tabela canônica '{table_name}'"
 
     expected_table_snippets = (
         "specs(id,title,milestone,scope_kind,domain_scope,status,updated_at)",
+        "spec_dependencies(spec_id,depends_on_spec_id)",
         "tasks(feature,subtask_id,title,role,target_files,context_files,reference_files,status,summary,updated_at)",
         "decisions(id,title,rationale,status,approved_by_human,updated_at)",
         "modules(path,role,summary,line_count)",

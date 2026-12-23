@@ -60,8 +60,8 @@ def test_repair_adapter_sha256_divergence_ro_no_side_effects_and_force_rebuild(
     ws.mkdir()
     missing_db, missing_sql = ws / ".agents" / "project.db", ws / ".agents" / "project.sql"
     assert compute_sql_sha256(missing_sql) == ""
-    assert is_db_divergent_from_sql(missing_db, missing_sql, 13) is False
-    assert ensure_schema_synced_with_repair(missing_db, missing_sql, 13) is False
+    assert is_db_divergent_from_sql(missing_db, missing_sql, 14) is False
+    assert ensure_schema_synced_with_repair(missing_db, missing_sql, 14) is False
 
     assert project_init(str(ws), name="sha-proj", stack="python", verify_cmd="pytest")["ok"] is True
     db_path, sql_path = ProjectDbCoreAdapter.project_db_path(ws), ProjectDbCoreAdapter.project_sql_path(ws)
@@ -69,7 +69,7 @@ def test_repair_adapter_sha256_divergence_ro_no_side_effects_and_force_rebuild(
     sha_before = compute_sql_sha256(sql_path)
     assert len(sha_before) == 64
     assert read_applied_sql_sha256(db_path) == sha_before
-    assert is_db_divergent_from_sql(db_path, sql_path, 13) is False
+    assert is_db_divergent_from_sql(db_path, sql_path, 14) is False
 
     # Divergência exclusiva por SHA-256 (user_version e tabelas intactas) sem side-effects no modo RO
     sql_path.write_text(sql_path.read_text(encoding="utf-8") + "\n-- sha-drift\n", encoding="utf-8")
@@ -77,15 +77,15 @@ def test_repair_adapter_sha256_divergence_ro_no_side_effects_and_force_rebuild(
 
     agents_before = sorted(p.name for p in (ws / ".agents").iterdir())
     db_stat_before = (db_path.stat().st_size, db_path.stat().st_mtime_ns)
-    assert is_db_divergent_from_sql(db_path, sql_path, 13) is True
+    assert is_db_divergent_from_sql(db_path, sql_path, 14) is True
     assert sorted(p.name for p in (ws / ".agents").iterdir()) == agents_before
     assert (db_path.stat().st_size, db_path.stat().st_mtime_ns) == db_stat_before
     assert not list(project_db_backups_dir().glob("*.db"))
 
-    assert ensure_schema_synced_with_repair(db_path, sql_path, 13) is True
+    assert ensure_schema_synced_with_repair(db_path, sql_path, 14) is True
     assert read_applied_sql_sha256(db_path) == compute_sql_sha256(sql_path)
-    assert is_db_divergent_from_sql(db_path, sql_path, 13) is False
-    assert ensure_schema_synced_with_repair(db_path, sql_path, 13) is False
+    assert is_db_divergent_from_sql(db_path, sql_path, 14) is False
+    assert ensure_schema_synced_with_repair(db_path, sql_path, 14) is False
 
     with closing(sqlite3.connect(str(db_path))) as conn:
         assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
@@ -93,7 +93,7 @@ def test_repair_adapter_sha256_divergence_ro_no_side_effects_and_force_rebuild(
 
     forced_calls: list[tuple[Path, Path]] = []
     assert ensure_schema_synced_with_repair(
-        db_path, sql_path, 13, force=True, rebuild_fn=lambda d, s: forced_calls.append((d, s))
+        db_path, sql_path, 14, force=True, rebuild_fn=lambda d, s: forced_calls.append((d, s))
     ) is True
     assert forced_calls == [(db_path, sql_path)]
 

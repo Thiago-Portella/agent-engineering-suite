@@ -319,7 +319,7 @@ def test_c2_missing_or_stale_reviews_exact_boundaries() -> None:
 
 
 def test_c2_e2e_prod_digest_gate_status_stop_gate_nested_tests_legacy_and_reset(tmp_path: Path) -> None:
-    assert PRESENCE_SCHEMA_VERSION == 4
+    assert PRESENCE_SCHEMA_VERSION == 5
     ws, alpha, _, test_f = _seed_ws(tmp_path / "tests", "nested_ws")
     root_id = "r-0033-c2"
     vstore = _seed_tree(ws, root_id, [alpha, test_f], verified=True)

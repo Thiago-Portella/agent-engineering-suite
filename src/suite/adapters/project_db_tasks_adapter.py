@@ -111,6 +111,11 @@ class ProjectDbTasksAdapter:
     def __init__(self, core: ProjectDbCoreAdapter | None = None) -> None:
         self._core = core if core is not None else ProjectDbCoreAdapter()
 
+    def _sql_meta(self, workspace: str | Path, sql_path: Path) -> dict[str, Any]:
+        if self._core.is_sql_export_deferred(workspace):
+            return {"sql_path": "", "sql_deferred": True}
+        return {"sql_path": str(sql_path)}
+
     def has_feature(self, workspace: str | Path, feature: str) -> bool:
         """Retorna True se .agents/project.db ou .sql existir e contiver linhas para feature."""
         cleaned = str(feature).strip()
@@ -166,7 +171,7 @@ class ProjectDbTasksAdapter:
                 conn.execute("ROLLBACK;")
                 raise
         sql_path = self._core.export_deterministic_sql(workspace)
-        return {"ok": True, "feature": feat, "upserted_count": len(rows), "dependency_count": len(deps), "sql_path": str(sql_path)}
+        return {"ok": True, "feature": feat, "upserted_count": len(rows), "dependency_count": len(deps), **self._sql_meta(workspace, sql_path)}
 
     def read_feature_tasks(self, workspace: str | Path, feature: str) -> dict[str, Any]:
         """Lê tarefas e dependências no formato compatível com task_workspace_service e task_graph_policy."""
@@ -243,5 +248,5 @@ class ProjectDbTasksAdapter:
             "feature": feat, "subtask_id": sub_id, "status": "completed", "summary": str(summary),
             "completed_count": completed, "total_subtasks": total,
             "task_status": "completed" if total > 0 and completed >= total else "active",
-            "completed_at": now_iso, "updated_at": now_iso, "sql_path": str(sql_path),
+            "completed_at": now_iso, "updated_at": now_iso, **self._sql_meta(workspace, sql_path),
         }

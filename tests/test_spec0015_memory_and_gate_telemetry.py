@@ -121,26 +121,26 @@ def test_session_start_injects_top_8_notes_and_respects_empty_or_missing_db(tmp_
 
 
 def test_prompts_and_guidelines_reference_notes_and_gate_telemetry() -> None:
-    """0015-c2 & 0015-c6: prompts citam knowledge_notes (<=80 linhas); regras/skill citam 14 tabelas e gate_telemetry."""
+    """0015-c2 & 0015-c6: prompts citam knowledge_notes (<=80 linhas); regras/skill citam 15 tabelas e gate_telemetry."""
     for rel in ("agents/coder.md", "agents/test-engineer.md"):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert len(text.splitlines()) <= 80, f"{rel} excede 80 linhas"
         assert "knowledge_notes" in text, f"{rel} deve citar knowledge_notes"
     for rel in ("rules/AGENTS.md", "skills/closed-loop-engineering/SKILL.md"):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
-        assert "14 Tabelas Canônicas" in text, f"{rel} deve citar 14 Tabelas Canônicas"
+        assert "15 Tabelas Canônicas" in text, f"{rel} deve citar 15 Tabelas Canônicas"
         assert "gate_telemetry" in text, f"{rel} deve citar gate_telemetry"
 
 
 def test_gate_telemetry_schema_v12_migration_and_deterministic_dump(tmp_path: Path) -> None:
-    """0015-c3: user_version==13, migração idempotente de v11 e round-trip dump->rebuild determinístico."""
+    """0015-c3: user_version==14, migração idempotente de v11 e round-trip dump->rebuild determinístico."""
     from suite.adapters.gate_telemetry_adapter import record_gate_telemetry_hit
 
     ws_new = tmp_path / "ws_v12"
     ws_new.mkdir()
     assert project_init(str(ws_new), name="v12")["ok"] is True
     with closing(sqlite3.connect(str(ws_new / ".agents" / "project.db"))) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gate_telemetry';").fetchone()
 
     ws_leg = tmp_path / "ws_v11_legacy"
@@ -154,7 +154,7 @@ def test_gate_telemetry_schema_v12_migration_and_deterministic_dump(tmp_path: Pa
         ensure_v11_schema_columns(conn)
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gate_telemetry';").fetchone()
     with closing(ProjectDbCoreAdapter.connect_rw(ws_leg)) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gate_telemetry';").fetchone()
 
     assert record_gate_telemetry_hit(ws_new, "PreToolUse", "u7_forbidden_filename", "blocked") is True

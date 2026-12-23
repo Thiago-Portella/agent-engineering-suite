@@ -246,7 +246,7 @@ def test_jit_pending_queue_wal_caps_ttl_readonly_fastpath_and_custom_store_isola
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """0028-c4: JitNotesStateAdapter (cap, TTL, truncamento 8192, RO fast-path, schema v4) e isolamento custom_store."""
-    assert PRESENCE_SCHEMA_VERSION == 4
+    assert PRESENCE_SCHEMA_VERSION == 5
     custom_store = PresenceStoreAdapter(tmp_path / "custom_jit_queue.db")
     default_store = PresenceStoreAdapter()
     q = JitNotesStateAdapter(custom_store)

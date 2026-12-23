@@ -167,6 +167,7 @@ print(json.dumps({{"loaded_forbidden": loaded_forbidden}}))
         "PLUGIN_DATA": str(pdata),
         "SUITE_DISABLE_BG_SPAWN": "1",
     }
+    env.pop("PYTHONPATH", None)  # isola probe de sitecustomize.py externo (ex.: runner de diff-coverage)
     proc = subprocess.run(
         [sys.executable, "-B", "-c", probe_script],
         env=env,

@@ -21,21 +21,23 @@ from suite.policies.change_impact_policy import (
     parse_project_sql_versions,
     relativize_to_workspace,
 )
-from suite.policies.project_schema_ddl import PROJECT_SCHEMA_SQL
+from suite.policies.project_schema_ddl import PROJECT_DB_USER_VERSION, PROJECT_SCHEMA_SQL
 from suite.services.verification_service import evaluate_stop_gate
 
+_FUTURE_DB_USER_VERSION = PROJECT_DB_USER_VERSION + 1
 
-def _seed_v14_workspace(ws: Path) -> tuple[Path, Path, bytes]:
+
+def _seed_future_workspace(ws: Path) -> tuple[Path, Path, bytes]:
     db_path = ProjectDbCoreAdapter.project_db_path(ws)
     sql_path = ProjectDbCoreAdapter.project_sql_path(ws)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(str(db_path))) as conn:
         conn.execute("PRAGMA synchronous = OFF;")
         conn.executescript(PROJECT_SCHEMA_SQL)
-        conn.execute("PRAGMA user_version = 14;")
+        conn.execute(f"PRAGMA user_version = {_FUTURE_DB_USER_VERSION};")
         conn.commit()
-    hdr = "-- agent-engineering-suite project store (schema_version=1, user_version=14)"
-    sql_path.write_text(f"{hdr}\nBEGIN TRANSACTION;\n-- SENTINEL_R3_V14\nCOMMIT;\n", encoding="utf-8", newline="\n")
+    hdr = f"-- agent-engineering-suite project store (schema_version=1, user_version={_FUTURE_DB_USER_VERSION})"
+    sql_path.write_text(f"{hdr}\nBEGIN TRANSACTION;\n-- SENTINEL_R3_FUTURE\nCOMMIT;\n", encoding="utf-8", newline="\n")
     return db_path, sql_path, sql_path.read_bytes()
 
 
@@ -84,19 +86,19 @@ def test_r3_schema_downgrade_fail_closed_in_stop_gate_hook_dispatcher_and_cli_ve
     tmp_path: Path, isolated_plugin_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert isolated_plugin_data.is_dir()
-    ws_v14 = tmp_path / "ws_r3_v14"
-    (ws_v14 / "src").mkdir(parents=True)
-    _, sql_v14, orig_sql = _seed_v14_workspace(ws_v14)
-    tiny_py = ws_v14 / "src" / "tiny.py"
+    ws_future = tmp_path / "ws_r3_future"
+    (ws_future / "src").mkdir(parents=True)
+    _, sql_future, orig_sql = _seed_future_workspace(ws_future)
+    tiny_py = ws_future / "src" / "tiny.py"
     tiny_py.write_text("# Role: policy\ndef calc() -> int:\n    return 1\n# l4\n# l5\n", encoding="utf-8")
 
     # Arrange: 1 arquivo pequeno (5L, is_new_file=False) já verificado -> need_reviews=False -> alcança linha 242
     store = PresenceStoreAdapter()
     vstore = VerificationStoreAdapter(store)
-    vstore.mark_tree_dirty("r3-stop-v14", str(tiny_py), is_new_file=False, repo_root=str(ws_v14))
-    _, dig = vstore.compute_candidate_entries_and_digest([str(tiny_py)], workspace=ws_v14)
-    vstore.mark_tree_verified("r3-stop-v14", "pytest", dig, mutants_survived=0)
-    stop_payload = {"terminationReason": "NO_TOOL_CALL", "conversationId": "r3-stop-v14", "workspacePaths": [str(ws_v14)]}
+    vstore.mark_tree_dirty("r3-stop-future", str(tiny_py), is_new_file=False, repo_root=str(ws_future))
+    _, dig = vstore.compute_candidate_entries_and_digest([str(tiny_py)], workspace=ws_future)
+    vstore.mark_tree_verified("r3-stop-future", "pytest", dig, mutants_survived=0)
+    stop_payload = {"terminationReason": "NO_TOOL_CALL", "conversationId": "r3-stop-future", "workspacePaths": [str(ws_future)]}
 
     # Act & Assert: evaluate_stop_gate e hook_dispatcher.main(["stop"]) falham fechado (nunca allow)
     stop_res = evaluate_stop_gate(stop_payload, store=store)
@@ -114,14 +116,14 @@ def test_r3_schema_downgrade_fail_closed_in_stop_gate_hook_dispatcher_and_cli_ve
     assert "Traceback" not in hook_cap.err
 
     # Act & Assert: suite-cli verify retorna exit 1, JSON válido {"ok": false, "error": ...} e zero Traceback
-    rc_verify = suite_cli.main(["verify", "--workspace", str(ws_v14), "--conv-id", "r3-v14"])
+    rc_verify = suite_cli.main(["verify", "--workspace", str(ws_future), "--conv-id", "r3-future"])
     ver_cap = capsys.readouterr()
     ver_out = json.loads(ver_cap.out)
     assert rc_verify == 1
     assert ver_out["ok"] is False
     assert "downgrade" in ver_out["error"].lower()
     assert "Traceback" not in ver_cap.err
-    assert sql_v14.read_bytes() == orig_sql
+    assert sql_future.read_bytes() == orig_sql
 
 
 def test_r3_wal_uncheckpointed_invalidation_bom_unicode_and_ipc_server_close(
@@ -129,18 +131,18 @@ def test_r3_wal_uncheckpointed_invalidation_bom_unicode_and_ipc_server_close(
 ) -> None:
     assert isolated_plugin_data.is_dir()
 
-    # 1. WAL sem checkpoint: aquece _db_stat_key com v13, altera user_version=14 só no -wal e valida SchemaDowngradeError
+    # 1. WAL sem checkpoint: aquece _db_stat_key na versão atual, altera user_version futuro só no -wal e valida SchemaDowngradeError
     ws_wal = tmp_path / "ws_r3_wal"
     db_wal = ProjectDbCoreAdapter.project_db_path(ws_wal)
     wal_sidecar = Path(f"{db_wal}-wal")
-    with closing(pdca._open_initialized_rw(db_wal)) as conn_v13:
-        assert str(conn_v13.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
+    with closing(pdca._open_initialized_rw(db_wal)) as conn_cur:
+        assert str(conn_cur.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
         assert pdca._is_db_initialized(db_wal) is True
         db_stat_before = (db_wal.stat().st_size, db_wal.stat().st_mtime_ns)
-        with closing(sqlite3.connect(str(db_wal))) as conn_v14:
-            conn_v14.execute("PRAGMA wal_autocheckpoint = 0;")
-            conn_v14.execute("PRAGMA user_version = 14;")
-            conn_v14.commit()
+        with closing(sqlite3.connect(str(db_wal))) as conn_future:
+            conn_future.execute("PRAGMA wal_autocheckpoint = 0;")
+            conn_future.execute(f"PRAGMA user_version = {_FUTURE_DB_USER_VERSION};")
+            conn_future.commit()
         assert wal_sidecar.is_file() and wal_sidecar.stat().st_size > 0
         assert (db_wal.stat().st_size, db_wal.stat().st_mtime_ns) == db_stat_before
         assert pdca._is_db_initialized(db_wal) is False

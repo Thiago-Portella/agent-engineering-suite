@@ -3,7 +3,7 @@
 Engenharia em Loop Fechado **SQLite-first** (`.agents/project.db` + `.agents/project.sql`), **Rigor Crítico Matemático**, Orquestração, `[PRESENCE-MESH]` e Telemetria MCP.
 
 ## 1. SQLite-First, Modo Leve & 5 Movimentos
-- **14 Tabelas Canônicas:** Todo estado (visão, specs, `spec_vision_links`, critérios, decisões, módulos, DAG, `knowledge_notes`, lacunas, revisões, `review_verifications`, `gate_telemetry`) vive em `.agents/project.db` (WAL) + `.agents/project.sql`. Hooks injetam `[PROJECT-NOTES]`, `[PROJECT-NOTES-JIT]`, `[BLAST-RADIUS-JIT]`, Auto-Learning e Auto-Checkpoint. `README.md` é o único Markdown público.
+- **15 Tabelas Canônicas:** Todo estado (visão, specs, `spec_vision_links`, `spec_dependencies`, critérios, decisões, módulos, DAG, `knowledge_notes`, lacunas, revisões, `review_verifications`, `gate_telemetry`) vive em `.agents/project.db` (WAL) + `.agents/project.sql`. Hooks injetam `[PROJECT-NOTES]`, `[PROJECT-NOTES-JIT]`, `[BLAST-RADIUS-JIT]`, Auto-Learning e Auto-Checkpoint. `README.md` é o único Markdown público.
 - **Modo Leve (`1–3` / `< 4` arquivos):** Use `Approach` direto sem spec formal nem `task-manager`. Mantêm-se obrigatórios `suite-cli verify` completo e dupla revisão cega nos gatilhos reais do harness (`>= 30` linhas alteradas, configs críticas de runtime, `>= 2` módulos ou módulo novo).
 - **Fluxo Completo (`>= 4` arquivos, contrato ou arquitetura) — 5 Movimentos:** (a) condições/motivos; (b) alternativas `Rejected`; (c) Spec coesa (`<= 8` critérios, `domain_scope` único, `spec_vision_links`); (d) exemplo concreto; (e) registro via `project_upsert_spec` / `project_upsert_criterion` / `project_record_decision`.
 
@@ -28,7 +28,7 @@ Engenharia em Loop Fechado **SQLite-first** (`.agents/project.db` + `.agents/pro
 | **Curadoria SQLite** | `orchestrator` (`context-setup`) | Direto via MCP `project_*` (`init`/`harvest`/`compress`) |
 | **Docs externos** | `external-scout` (`external-research`) | Context7 opcional → `search_web` (cache 7d) |
 | **DAG `>= 4` arquivos** | `task-manager` (`task-breakdown`) | DAG SQLite-first (`tasks ready`/`complete`, arquivos disjuntos) |
-| **Ondas & Workflows** | `parallel-execution` / `run_workflow` | `dag_wave.py`, `blind_review_gate.py`, `audit_fanout.py` (`try/except` por item, `flash` em leitura) |
+| **Ondas & Workflows** | `parallel-execution` / `run_workflow` | `dag_wave.py`, `spec_wave.py` (Sub-Orchestrators `max_depth=1`), `blind_review_gate.py`, `audit_fanout.py` (`try/except` por item, `flash` em leitura) |
 | **Implementação** | `coder` (`code-execution`) | Subtarefa focada + testes rápidos (`verify` fica com `test-engineer`) |
 | **Docs públicos** | `doc-writer` | Dono único de `README.md` e validação de links |
 | **TDD & Certificação** | `test-engineer` (`test-generation`) | TDD, QA real/E2E e `suite-cli verify` |

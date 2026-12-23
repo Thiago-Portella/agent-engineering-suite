@@ -60,7 +60,7 @@ def test_c1_schema_repair_by_hash_and_version_with_plugin_data_backup(
     db_path, sql_path = ProjectDbCoreAdapter.project_db_path(ws), ProjectDbCoreAdapter.project_sql_path(ws)
     _seed_legacy_obsolete_db(db_path, sql_path)
     assert db_path.stat().st_mtime > sql_path.stat().st_mtime
-    assert is_db_divergent_from_sql(db_path, sql_path, 13) is True
+    assert is_db_divergent_from_sql(db_path, sql_path, 14) is True
 
     before_agents = sorted(p.name for p in (ws / ".agents").iterdir())
     res_ro = ProjectDbCoreAdapter.execute_readonly_query(
@@ -69,20 +69,20 @@ def test_c1_schema_repair_by_hash_and_version_with_plugin_data_backup(
     assert res_ro["ok"] is True and res_ro["rows"] == [{"id": "0016-s1", "domain_scope": "project-db-repair"}]
     assert sorted(p.name for p in (ws / ".agents").iterdir()) == before_agents
 
-    repaired = ensure_schema_synced_with_repair(db_path, sql_path, 13)
+    repaired = ensure_schema_synced_with_repair(db_path, sql_path, 14)
     assert repaired is True
     with closing(ProjectDbCoreAdapter.connect_rw(ws)) as conn:
         user_ver = int(conn.execute("PRAGMA user_version;").fetchone()[0])
         spec_row = conn.execute("SELECT id, domain_scope FROM specs WHERE id = '0016-s1'").fetchone()
         integrity = [str(r[0]) for r in conn.execute("PRAGMA integrity_check;").fetchall()]
         fk_issues = conn.execute("PRAGMA foreign_key_check;").fetchall()
-    assert user_ver == 13
+    assert user_ver == 14
     assert spec_row is not None and spec_row["domain_scope"] == "project-db-repair"
     assert integrity == ["ok"] and fk_issues == []
     backup_dir = isolated_plugin_data / "project_db_backups"
     assert backup_dir.is_dir() and any(backup_dir.glob("*.db"))
     assert not any("backup" in p.name.lower() for p in (ws / ".agents").iterdir())
-    assert is_db_divergent_from_sql(db_path, sql_path, 13) is False
+    assert is_db_divergent_from_sql(db_path, sql_path, 14) is False
 
 
 @pytest.mark.parametrize("event_name", ["pre-tool", "stop", "session-start", "pre-invocation", "post-tool"])

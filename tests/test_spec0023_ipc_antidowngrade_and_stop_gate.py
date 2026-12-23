@@ -37,7 +37,7 @@ def test_c1_schema_user_version_header_and_legacy_compatibility(tmp_path: Path, 
     from suite.policies.project_schema_ddl import PROJECT_DB_USER_VERSION
 
     assert PROJECT_SCHEMA_VERSION == 1
-    assert PROJECT_DB_USER_VERSION == 13
+    assert PROJECT_DB_USER_VERSION == 14
     assert isolated_plugin_data.is_dir()
     ws = tmp_path / "ws_c1_ok"
     ws.mkdir()
@@ -45,16 +45,16 @@ def test_c1_schema_user_version_header_and_legacy_compatibility(tmp_path: Path, 
     sql_path = ProjectDbCoreAdapter.export_deterministic_sql(ws)
     first_line = sql_path.read_text(encoding="utf-8").splitlines()[0]
     assert "schema_version=1" in first_line
-    assert "user_version=13" in first_line
+    assert "user_version=14" in first_line
     integrity = ProjectDbCoreAdapter.check_integrity(ws)
     assert integrity["ok"] is True and integrity["integrity_check"] == ["ok"]
     assert integrity["foreign_key_check"] == []
     # Header legado sem user_version continua compatível sem levantar SchemaDowngradeError
     db_path = ProjectDbCoreAdapter.project_db_path(ws)
     sql_path.write_text("-- agent-engineering-suite project store (schema_version=1)\nBEGIN TRANSACTION;\nCOMMIT;\n", encoding="utf-8", newline="\n")
-    assert isinstance(is_db_divergent_from_sql(db_path, sql_path, expected_user_version=13), bool)
+    assert isinstance(is_db_divergent_from_sql(db_path, sql_path, expected_user_version=14), bool)
     exported = ProjectDbCoreAdapter.export_deterministic_sql(ws)
-    assert "user_version=13" in exported.read_text(encoding="utf-8").splitlines()[0]
+    assert "user_version=14" in exported.read_text(encoding="utf-8").splitlines()[0]
 
 
 def test_c1_anti_downgrade_fail_closed_preserves_sql_and_telemetry_safe(tmp_path: Path, isolated_plugin_data: Path) -> None:
@@ -63,14 +63,14 @@ def test_c1_anti_downgrade_fail_closed_preserves_sql_and_telemetry_safe(tmp_path
 
     cases = (
         ("both_v99", 99, "-- agent-engineering-suite project store (schema_version=1, user_version=99)"),
-        ("sql_v99", 13, "-- agent-engineering-suite project store (schema_version=1, user_version=99)"),
-        ("db_v99", 99, "-- agent-engineering-suite project store (schema_version=1, user_version=13)"),
+        ("sql_v99", 14, "-- agent-engineering-suite project store (schema_version=1, user_version=99)"),
+        ("db_v99", 99, "-- agent-engineering-suite project store (schema_version=1, user_version=14)"),
     )
     for label, db_ver, header in cases:
         ws = tmp_path / f"ws_{label}"
         db_path, sql_path, orig_bytes = _seed_store_with_versions(ws, db_ver=db_ver, sql_header=header, sentinel=f"SENTINEL_{label}")
         with pytest.raises(SchemaDowngradeError):
-            is_db_divergent_from_sql(db_path, sql_path, expected_user_version=13)
+            is_db_divergent_from_sql(db_path, sql_path, expected_user_version=14)
         with pytest.raises(SchemaDowngradeError):
             ProjectDbCoreAdapter.export_deterministic_sql(ws)
         assert sql_path.read_bytes() == orig_bytes
@@ -91,7 +91,7 @@ def test_c2_ipc_fingerprint_freshness_and_stale_descriptor_fallback(isolated_plu
 
     fp = compute_suite_code_fingerprint()
     assert isinstance(fp.get("src_root"), str) and len(fp["src_root"]) > 0
-    assert fp.get("schema_user_version") == 13
+    assert fp.get("schema_user_version") == 14
     assert isinstance(fp.get("code_fingerprint"), str) and len(fp["code_fingerprint"]) == 64
     assert all(c in "0123456789abcdef" for c in fp["code_fingerprint"])
     assert compute_suite_code_fingerprint() == fp
@@ -100,7 +100,7 @@ def test_c2_ipc_fingerprint_freshness_and_stale_descriptor_fallback(isolated_plu
     assert is_ipc_descriptor_fresh({"port": 54321, "token": "tok-abc", "pid": 1234}, expected=fp) is False
     assert is_ipc_descriptor_fresh({**valid_desc, "code_fingerprint": "0" * 64}, expected=fp) is False
     assert is_ipc_descriptor_fresh({**valid_desc, "src_root": "/outra/arvore/src"}, expected=fp) is False
-    assert is_ipc_descriptor_fresh({**valid_desc, "schema_user_version": 12}, expected=fp) is False
+    assert is_ipc_descriptor_fresh({**valid_desc, "schema_user_version": 13}, expected=fp) is False
     assert is_ipc_descriptor_fresh({**valid_desc, "schema_user_version": True}, expected=fp) is False
     assert is_ipc_descriptor_fresh({}, expected=fp) is False
     srv = start_hook_ipc_server(lambda ev, pl: {"decision": "allow", "ev": ev, "cid": pl.get("conversationId")})

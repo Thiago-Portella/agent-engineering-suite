@@ -222,7 +222,7 @@ def run_all_tests() -> int:
         return 1
     run_tmp = Path(os.environ.get("SUITE_DATA_DIR") or tempfile.gettempdir()) / "suite_test_runner"
     run_tmp.mkdir(parents=True, exist_ok=True)
-    n_workers = min(2, max(1, os.cpu_count() or 2), len(test_files))
+    n_workers = min(3, max(1, os.cpu_count() or 2), len(test_files))
     weighted = sorted(((_estimate_test_weight(rel), rel) for rel in test_files), key=lambda item: (-item[0], item[1]))
     shards: list[list[str]] = [[] for _ in range(n_workers)]
     loads = [0] * n_workers

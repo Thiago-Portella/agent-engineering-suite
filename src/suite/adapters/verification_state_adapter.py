@@ -13,7 +13,7 @@ from suite.adapters.mutation_batch_adapter import MUTABLE_ROLE_RE, PURE_ROLE_RE,
 from suite.adapters.mutation_runner_adapter import ALLOWED_TEST_RUNNERS, parse_safe_test_argv, resolve_execution_cwd, run_isolated_mutation_trial
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_scale_config_adapter import load_project_scale_config
-from suite.adapters.repo_root_adapter import detect_workspace_stack
+from suite.adapters.repo_root_adapter import detect_workspace_stack, find_git_toplevel_fast, has_git_marker, read_git_ref_fast
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
 from suite.adapters.static_analysis_adapter import run_repo_static_checks
@@ -86,6 +86,62 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
             fallback.append(sub.resolve())
             if len(fallback) >= 1500: break
     return fallback
+
+def _is_hex_sha40(value: str) -> bool:
+    return len(value) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+def _read_gitdir_head_fast(top: Path) -> str:
+    if not (git_file := top / ".git").is_file(): return ""
+    try:
+        line = git_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not line.lower().startswith("gitdir:") or not (raw_gdir := line[7:].strip()): return ""
+        gdir = Path(raw_gdir) if Path(raw_gdir).is_absolute() else (top / raw_gdir).resolve(strict=False)
+        raw = (gdir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+        if _is_hex_sha40(raw): return raw.lower()
+        if raw.startswith("ref: refs/") and ".." not in raw:
+            common = gdir.parent.parent if gdir.parent.name.lower() == "worktrees" else gdir
+            ref_file = common / Path(*raw[5:].strip().split("/"))
+            if ref_file.is_file() and _is_hex_sha40(sha := ref_file.read_text(encoding="utf-8", errors="ignore").strip()): return sha.lower()
+    except OSError as exc: append_diagnostic_log("verification", f"Falha ao ler HEAD rápido do gitdir '{top}': {exc}")
+    return ""
+
+def read_git_head_sha(workspace_dir: str | Path) -> str:
+    """Resolve o SHA-1 de 40 hex minúsculos de HEAD (.git rápido sem subprocesso + fallback git rev-parse)."""
+    if not workspace_dir or not (root := Path(workspace_dir)).is_dir(): return ""
+    if not os.environ.get("GIT_DIR"):
+        if not has_git_marker(root): return ""
+        if top_raw := find_git_toplevel_fast(root):
+            top = Path(top_raw)
+            if (fast := read_git_ref_fast(top, "HEAD")) and _is_hex_sha40(fast): return fast.lower()
+            if wt_fast := _read_gitdir_head_fast(top): return wt_fast
+            if (top / ".git").is_dir() and not (top / ".git" / "HEAD").is_file(): return ""
+    try:
+        proc = run_silent(["git", "rev-parse", "--verify", "HEAD"], cwd=root, timeout=5.0)
+        if proc.returncode == 0 and _is_hex_sha40(sha := proc.stdout.strip()): return sha.lower()
+    except OSError as exc: append_diagnostic_log("verification", f"Falha em git rev-parse HEAD ({root}): {exc}")
+    return ""
+
+def inspect_git_head_transition_code_files(workspace_dir: str | Path, pre_head: str, post_head: str) -> list[tuple[Path, bool]]:
+    """Lista [(caminho_resolvido, is_added)] de arquivos rastreados alterados entre pre_head e post_head."""
+    pre, post = str(pre_head or "").strip().lower(), str(post_head or "").strip().lower()
+    if not workspace_dir or not (_is_hex_sha40(pre) and _is_hex_sha40(post)) or pre == post or not (root := Path(workspace_dir)).is_dir(): return []
+    base_root = Path(top_raw) if (not os.environ.get("GIT_DIR") and (top_raw := find_git_toplevel_fast(root))) else root
+    base_res = base_root.resolve()
+    try:
+        proc = run_silent(["git", "-c", "core.quotePath=false", "diff-tree", "-r", "--name-status", "--no-commit-id", "--no-renames", "-z", pre, post], cwd=base_root, timeout=5.0)
+    except OSError as exc: append_diagnostic_log("verification", f"Falha em git diff-tree ({base_root}): {exc}"); return []
+    if proc.returncode != 0 or not proc.stdout: return []
+    tokens, idx, seen, found = proc.stdout.split("\x00"), 0, set(), []
+    while idx + 1 < len(tokens):
+        if not (status := tokens[idx].strip()): idx += 1; continue
+        raw_rel, idx = tokens[idx + 1], idx + 2
+        if status.startswith("D") or not raw_rel: continue
+        rel_posix = raw_rel.strip().replace("\\", "/")
+        cand = (base_root / rel_posix).resolve()
+        rel_check = cand.relative_to(base_res).as_posix() if cand.is_relative_to(base_res) else rel_posix
+        if str(cand) not in seen and cand.is_file() and is_dirty_tracked_file(rel_check):
+            seen.add(str(cand)); found.append((cand, status.startswith("A")))
+    return found
 
 def execute_mutation_trial(
     target_file: str, test_command: str, max_mutants: int = 10, timeout_sec: int = 20, allowed_root: Path | None = None,
@@ -287,4 +343,4 @@ def execute_full_workspace_verification(
         return _fail_verify(cmd_label, f"Smoke real falhou: {smoke_err}", static_passed=True, survived_details=survived_details, smoke_cmd=smoke_cmd, diff_coverage=diff_cov)
     return {"ok": True, "command": cmd_label, "mutants_survived": 0, "survived_details": survived_details, "static_passed": True, "smoke_passed": bool(smoke_res.get("ok", False)), "smoke_cmd": smoke_cmd, "diff_coverage": diff_cov, "error": ""}
 
-__all__ = ["ALLOWED_TEST_RUNNERS", "MUTABLE_ROLE_RE", "PURE_ROLE_RE", "execute_full_workspace_verification", "execute_mutation_trial", "inspect_git_modified_code_files", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent"]
+__all__ = ["ALLOWED_TEST_RUNNERS", "MUTABLE_ROLE_RE", "PURE_ROLE_RE", "execute_full_workspace_verification", "execute_mutation_trial", "inspect_git_head_transition_code_files", "inspect_git_modified_code_files", "read_git_head_sha", "read_target_file_snapshot", "resolve_real_python_executable", "run_silent"]

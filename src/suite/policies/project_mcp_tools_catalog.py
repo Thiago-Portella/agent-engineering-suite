@@ -28,6 +28,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
             "Executa consulta SQL estritamente somente-leitura no banco estruturado "
             "(params: workspace, sql, params, limit). Tabelas: project_meta, vision_items, "
             "specs(id,title,milestone,scope_kind,domain_scope,status,updated_at), spec_vision_links, "
+            "spec_dependencies(spec_id,depends_on_spec_id), "
             "acceptance_criteria(id,spec_id,given_when_then,status,entry_point,e2e_evidence), "
             "decisions(id,title,rationale,status,approved_by_human,updated_at), "
             "modules(path,role,summary,line_count), "
@@ -67,7 +68,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "project_upsert_spec",
-        "description": "Cria ou atualiza uma especificação formal (Proposal/Behaviour/Tech) com escopo e alternativas rejeitadas (params: workspace, id, title, milestone, scope_kind, domain_scope, vision_item_ids, proposal, tech_notes, rejected_alternatives, status).",
+        "description": "Cria ou atualiza uma especificação formal (Proposal/Behaviour/Tech) com escopo e alternativas rejeitadas (params: workspace, id, title, milestone, scope_kind, domain_scope, vision_item_ids, depends_on_specs, proposal, tech_notes, rejected_alternatives, status).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -78,6 +79,7 @@ PROJECT_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "scope_kind": {"type": "string", "enum": ["user_facing", "foundation_scope"], "default": "user_facing"},
                 "domain_scope": {"type": "string", "default": ""},
                 "vision_item_ids": {"type": "array", "items": {"type": "string"}},
+                "depends_on_specs": {"type": "array", "items": {"type": "string"}},
                 "proposal": {"type": "string", "default": ""},
                 "tech_notes": {"type": "string", "default": ""},
                 "rejected_alternatives": {"type": "array", "items": {"type": "string"}},

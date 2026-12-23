@@ -105,6 +105,40 @@ def run_silent(
         )
 
 
+def run_silent_bytes(
+    argv: list[str],
+    cwd: str | Path | None = None,
+    env: dict[str, str] | None = None,
+    input_bytes: bytes | None = None,
+    timeout: float | None = 30.0,
+) -> subprocess.CompletedProcess[bytes]:
+    """Executa subprocesso silencioso em modo binário (text=False, zero janela de console)."""
+    kwargs: dict[str, Any] = {
+        "check": False,
+        "shell": False,
+        "capture_output": True,
+        "text": False,
+        "timeout": timeout,
+        **_win32_silent_kwargs(),
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if env is not None:
+        kwargs["env"] = env
+    if input_bytes is not None:
+        kwargs["input"] = input_bytes
+    try:
+        return subprocess.run(argv, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raw_out = exc.stdout if isinstance(exc.stdout, bytes) else b""
+        return subprocess.CompletedProcess(
+            args=argv,
+            returncode=124,
+            stdout=raw_out,
+            stderr=f"Timeout após {timeout}s".encode("utf-8"),
+        )
+
+
 def spawn_silent_background(argv: list[str], cwd: str | Path | None = None) -> bool:
     """Inicia processo assíncrono em segundo plano sem abrir ou piscar janela no Windows."""
     kwargs: dict[str, Any] = {

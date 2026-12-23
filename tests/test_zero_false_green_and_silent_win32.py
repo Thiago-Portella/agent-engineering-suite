@@ -238,3 +238,33 @@ def test_scenario_11_venv_self_heal_no_windowsapps_and_zero_console_window_ast(t
     healed = sync_venv_blocking(plugin_root=plug, data_dir=pdata, runner=_fake_runner)
     assert healed["ok"] is True and healed["ready"] is True
     assert any("ensurepip" in c for c in calls)
+
+    # Valida modo binário in-process (kwargs opcionais e timeout fail-closed 124)
+    seen_kw: list[dict[str, object]] = []
+    run_bytes = silent_subprocess_adapter.run_silent_bytes
+    sp_mod = silent_subprocess_adapter.subprocess
+    orig_sp_run = sp_mod.run
+    try:
+        def _fake_bytes_run(argv: list[str], **kw: object):
+            seen_kw.append(dict(kw))
+            if argv == ["timeout-bytes"]:
+                raise sp_mod.TimeoutExpired(argv, 1.5, output=b"partial")
+            if argv == ["timeout-none"]:
+                raise sp_mod.TimeoutExpired(argv, 1.5, output=None)
+            return sp_mod.CompletedProcess(argv, 0, stdout=b"ok\x00", stderr=b"")
+
+        sp_mod.run = _fake_bytes_run  # type: ignore[assignment] -- stub in-process
+        r0 = run_bytes(["echo"])
+        assert r0.returncode == 0 and r0.stdout == b"ok\x00"
+        assert seen_kw[-1]["text"] is False and seen_kw[-1]["shell"] is False and seen_kw[-1]["check"] is False
+        assert "cwd" not in seen_kw[-1] and "env" not in seen_kw[-1] and "input" not in seen_kw[-1]
+
+        r1 = run_bytes(["cat"], cwd=tmp_path, env={"X": "1"}, input_bytes=b"abc\x00", timeout=5.0)
+        assert r1.returncode == 0 and seen_kw[-1]["cwd"] == str(tmp_path) and seen_kw[-1]["env"] == {"X": "1"} and seen_kw[-1]["input"] == b"abc\x00"
+
+        rt1 = run_bytes(["timeout-bytes"], timeout=1.5)
+        assert rt1.returncode == 124 and rt1.stdout == b"partial" and b"1.5s" in rt1.stderr
+        rt2 = run_bytes(["timeout-none"], timeout=1.5)
+        assert rt2.returncode == 124 and rt2.stdout == b""
+    finally:
+        sp_mod.run = orig_sp_run

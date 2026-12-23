@@ -52,7 +52,7 @@ def test_c1_auto_repair_triggers_automatically_via_ensure_db_and_connect_rw(tmp_
     _seed_legacy_obsolete_db(db_path, sql_path)
     assert ProjectDbCoreAdapter.ensure_db(ws) == db_path
     with closing(sqlite3.connect(str(db_path))) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert conn.execute("SELECT id FROM specs WHERE id = '0016-auto'").fetchone() is not None
         assert [str(r[0]) for r in conn.execute("PRAGMA integrity_check;").fetchall()] == ["ok"]
         assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
@@ -105,7 +105,7 @@ def test_c1_wal_snapshot_backup_preserves_uncheckpointed_rows_and_corrupt_fallba
     ProjectDbCoreAdapter.ensure_db(ws_src)
     assert _newest_backup(src_db).read_bytes() == corrupt_bytes
     with closing(sqlite3.connect(str(src_db))) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert [str(r[0]) for r in conn.execute("PRAGMA integrity_check;").fetchall()] == ["ok"]
 
 
@@ -123,7 +123,7 @@ def test_c1_concurrent_repair_double_checked_locking_single_rebuild(tmp_path: Pa
     def _worker() -> None:
         try:
             barrier.wait(timeout=3.0)
-            results.append(ensure_schema_synced_with_repair(db_path, sql_path, 13, rebuild_fn=_tracked_rebuild))
+            results.append(ensure_schema_synced_with_repair(db_path, sql_path, 14, rebuild_fn=_tracked_rebuild))
         except Exception as exc:
             errors.append(exc)
 
@@ -133,7 +133,7 @@ def test_c1_concurrent_repair_double_checked_locking_single_rebuild(tmp_path: Pa
     assert all(not t.is_alive() for t in threads) and errors == []
     assert len(calls) == 1 and sorted(results) == [False, True]
     with closing(sqlite3.connect(str(db_path))) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 13
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 14
         assert [str(r[0]) for r in conn.execute("PRAGMA integrity_check;").fetchall()] == ["ok"]
 
 

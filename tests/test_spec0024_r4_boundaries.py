@@ -179,7 +179,7 @@ def test_r4_node_run_nvgt_zip_cleanup_and_presence_v3_to_v4_race(tmp_path: Path)
     for t in threads: t.join()
     assert errors == []
     with closing(sqlite3.connect(str(db_path))) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 4
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
         assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]; assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(verification_trees);").fetchall()}
         assert {"last_verified_static_passed", "last_verified_smoke_passed", "last_verified_smoke_cmd"}.issubset(cols)

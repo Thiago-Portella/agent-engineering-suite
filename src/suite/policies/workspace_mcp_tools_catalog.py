@@ -10,7 +10,7 @@ WORKSPACE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
             "Gerencia snapshots Git isolados em refs/suite-checkpoints/<sessao>/<label> "
             "(save, list, rewind com safety-checkpoint automático e dry_run) e worktrees "
             "isolados em $PLUGIN_DATA/worktrees/ (worktree_ensure, worktree_list, worktree_remove) "
-            "(params: action, workspace, session_id, label, ref, dry_run, worktree_path)."
+            "(params: action, workspace, session_id, label, ref, dry_run, worktree_path, spec_id, branch)."
         ),
         "inputSchema": {
             "type": "object",
@@ -32,6 +32,8 @@ WORKSPACE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
                 "ref": {"type": "string", "default": ""},
                 "dry_run": {"type": "boolean", "default": False},
                 "worktree_path": {"type": "string", "default": ""},
+                "spec_id": {"type": "string", "default": ""},
+                "branch": {"type": "string", "default": ""},
             },
             "required": ["action"],
         },

@@ -13,6 +13,7 @@ from suite.adapters.project_legacy_scanner_adapter import (
     collect_legacy_project_artifacts,
     retire_legacy_paths,
 )
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree
 from suite.adapters.review_verification_adapter import (
     upsert_criterion_atomic,
     upsert_spec_with_vision_links,
@@ -40,7 +41,7 @@ def project_init(
     norm_source = normalize_project_roots(source_roots, "source_roots") if source_roots is not None else None
     norm_test = normalize_project_roots(test_roots, "test_roots") if test_roots is not None else None
     norm_sensitive = normalize_sensitive_paths(sensitive_paths) if sensitive_paths is not None else None
-    db_path = _CORE.ensure_db(workspace, force_rebuild_from_sql=bool(rebuild_from_sql))
+    db_path = _CORE.ensure_db(workspace, force_rebuild_from_sql=bool(rebuild_from_sql), prefer_canonical=True)
     updated_meta: dict[str, str] = {}
     wrote = False
     exported = False
@@ -63,14 +64,18 @@ def project_init(
         if wrote and not exported:
             _CORE.export_deterministic_sql(workspace)
     integrity = _CORE.check_integrity(workspace)
-    return {
+    deferred = _CORE.is_sql_export_deferred(workspace)
+    result: dict[str, Any] = {
         "ok": bool(integrity["ok"]),
         "db_path": str(db_path),
-        "sql_path": str(sql_path),
+        "sql_path": "" if deferred else str(sql_path),
         "rebuilt_from_sql": bool(rebuild_from_sql),
         "meta_updated": updated_meta,
         "integrity": integrity,
     }
+    if deferred:
+        result["sql_deferred"] = True
+    return result
 
 
 def project_query(
@@ -92,9 +97,9 @@ def project_upsert_vision(
 
 
 def project_upsert_spec(
-    workspace: str = ".", *, spec_id: str = "", title: str = "", milestone: str = "", scope_kind: str = "user_facing", domain_scope: str = "", vision_item_ids: list[str] | None = None, proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft"
+    workspace: str = ".", *, spec_id: str = "", title: str = "", milestone: str = "", scope_kind: str = "user_facing", domain_scope: str = "", vision_item_ids: list[str] | None = None, depends_on_specs: list[str] | None = None, proposal: str = "", tech_notes: str = "", rejected_alternatives: list[str] | str = "[]", status: str = "draft"
 ) -> dict[str, Any]:
-    """Cria ou atualiza atomicamente uma especificação formal em specs, domain_scope e spec_vision_links."""
+    """Cria ou atualiza atomicamente uma especificação formal em specs, domain_scope, spec_vision_links e spec_dependencies."""
     return upsert_spec_with_vision_links(
         workspace,
         spec_id=spec_id,
@@ -103,6 +108,7 @@ def project_upsert_spec(
         scope_kind=scope_kind,
         domain_scope=domain_scope,
         vision_item_ids=vision_item_ids,
+        depends_on_specs=depends_on_specs,
         proposal=proposal,
         tech_notes=tech_notes,
         rejected_alternatives=rejected_alternatives,
@@ -170,9 +176,10 @@ def _parse_module_summaries(raw: Any) -> dict[str, str] | None:
 
 
 def project_sync_modules(workspace: str = ".", *, summaries: dict[str, str] | str | None = None) -> dict[str, Any]:
-    """Sincroniza módulos reais encontrados no disco com a tabela modules e exporta project.sql."""
+    """Sincroniza módulos reais encontrados no disco com a tabela modules (incremental em worktree secundário)."""
     parsed_summaries = _parse_module_summaries(summaries)
-    return _WRITER.sync_modules(workspace, scan_disk_modules(workspace), summaries=parsed_summaries)
+    prune_missing = not is_secondary_git_worktree(workspace)
+    return _WRITER.sync_modules(workspace, scan_disk_modules(workspace), summaries=parsed_summaries, prune_missing=prune_missing)
 
 
 def project_upsert_note(
@@ -216,9 +223,10 @@ def project_migrate_legacy(workspace: str = ".", *, retire_legacy_files: bool = 
         if wrote and not exported:
             _CORE.export_deterministic_sql(workspace)
     retired = retire_legacy_paths(workspace, artifacts["legacy_paths"]) if retire_legacy_files else []
-    return {
+    deferred = _CORE.is_sql_export_deferred(workspace)
+    result: dict[str, Any] = {
         "ok": True,
-        "sql_path": str(sql_path),
+        "sql_path": "" if deferred else str(sql_path),
         "migrated": {
             "meta": 2,
             "vision_items": len(artifacts["vision_items"]),
@@ -232,6 +240,9 @@ def project_migrate_legacy(workspace: str = ".", *, retire_legacy_files: bool = 
         "legacy_paths_found": artifacts["legacy_paths"],
         "retired_paths": retired,
     }
+    if deferred:
+        result["sql_deferred"] = True
+    return result
 
 
 def dispatch_project_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -244,7 +255,7 @@ def dispatch_project_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name == "project_upsert_vision":
         return project_upsert_vision(ws, item_id=args.get("id") or args.get("item_id", ""), milestone=args.get("milestone", ""), domain=args.get("domain", ""), title=args.get("title", ""), description=args.get("description", ""), status=args.get("status", "planned"))
     if name == "project_upsert_spec":
-        return project_upsert_spec(ws, spec_id=args.get("id") or args.get("spec_id", ""), title=args.get("title", ""), milestone=args.get("milestone", ""), scope_kind=args.get("scope_kind", "user_facing"), domain_scope=args.get("domain_scope", ""), vision_item_ids=args.get("vision_item_ids"), proposal=args.get("proposal", ""), tech_notes=args.get("tech_notes", ""), rejected_alternatives=args.get("rejected_alternatives", "[]"), status=args.get("status", "draft"))
+        return project_upsert_spec(ws, spec_id=args.get("id") or args.get("spec_id", ""), title=args.get("title", ""), milestone=args.get("milestone", ""), scope_kind=args.get("scope_kind", "user_facing"), domain_scope=args.get("domain_scope", ""), vision_item_ids=args.get("vision_item_ids"), depends_on_specs=args.get("depends_on_specs"), proposal=args.get("proposal", ""), tech_notes=args.get("tech_notes", ""), rejected_alternatives=args.get("rejected_alternatives", "[]"), status=args.get("status", "draft"))
     if name == "project_upsert_criterion":
         return project_upsert_criterion(ws, criterion_id=args.get("id") or args.get("criterion_id", ""), spec_id=args.get("spec_id", ""), given_when_then=args.get("given_when_then", ""), status=args.get("status", "pending"), entry_point=args.get("entry_point", ""), e2e_evidence=args.get("e2e_evidence", ""), vision_item_id=args.get("vision_item_id"), allow_oversized_decision_id=args.get("allow_oversized_decision_id", ""))
     if name == "project_record_decision":

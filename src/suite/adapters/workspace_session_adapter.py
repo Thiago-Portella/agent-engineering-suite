@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.plugin_data_paths import presence_db_path
+from suite.adapters.repo_root_adapter import resolve_project_store_root
 from suite.policies.session_bundle_policy import validate_session_id
 
 
@@ -50,7 +51,8 @@ def has_project_db_store(workspace: str) -> bool:
     ws_root = Path(workspace)
     if not ws_root.is_dir():
         return False
-    agents_dir = ws_root / ".agents"
+    store_root = Path(resolve_project_store_root(workspace))
+    agents_dir = store_root / ".agents"
     if agents_dir.is_symlink() or not agents_dir.is_dir():
         return False
     for fname in ("project.db", "project.sql"):

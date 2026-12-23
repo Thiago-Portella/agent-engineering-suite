@@ -12,7 +12,7 @@ from pathlib import Path
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.policies.antigravity_runtime_binding_policy import (
     extract_brain_dir_and_conv_from_transcript_path,
-    is_bindable_specific_role,
+    is_bindable_subagent_role,
     is_safe_session_id,
     parse_parent_transcript_invoke_bindings,
     parse_workflow_task_log_for_child,
@@ -155,7 +155,8 @@ def _scan_parent_task_logs(tasks_dir: Path, child_conv_id: str) -> str:
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     for _, _, log_path in candidates[:MAX_TASK_LOGS_TO_SCAN]:
         if text := _safe_read_bounded(log_path, tasks_dir, max_bytes=MAX_TASK_LOG_HEAD_BYTES, from_tail=False):
-            if is_bindable_specific_role(role := parse_workflow_task_log_for_child(text, child_conv_id)):
+            role = parse_workflow_task_log_for_child(text, child_conv_id, allow_sub_orchestrator=True)
+            if is_bindable_subagent_role(role, allow_sub_orchestrator=True):
                 return role
     return ""
 
@@ -189,11 +190,12 @@ def resolve_child_role_from_parent_logs(
         if sysgen is None:
             continue
         if (tasks_dir := _safe_child_dir(sysgen, "tasks")) is not None:
-            if is_bindable_specific_role(role := _scan_parent_task_logs(tasks_dir, clean_child)):
+            role = _scan_parent_task_logs(tasks_dir, clean_child)
+            if is_bindable_subagent_role(role, allow_sub_orchestrator=True):
                 return clean_parent, role
         if text := _read_sysgen_transcript_tail(sysgen):
-            for cid, role in parse_parent_transcript_invoke_bindings(text).items():
-                if cid.lower() == child_lower and is_bindable_specific_role(role):
+            for cid, role in parse_parent_transcript_invoke_bindings(text, allow_sub_orchestrator=True).items():
+                if cid.lower() == child_lower and is_bindable_subagent_role(role, allow_sub_orchestrator=True):
                     return clean_parent, role
     return None
 
@@ -211,5 +213,9 @@ def resolve_post_tool_invoke_bindings_from_transcript(
     if sysgen is None or not (text := _read_sysgen_transcript_tail(sysgen)):
         return []
     parent_lower = clean_parent.lower()
-    bindings = parse_parent_transcript_invoke_bindings(text, target_step_idx=step_idx)
-    return sorted((cid, role) for cid, role in bindings.items() if cid.lower() != parent_lower and is_bindable_specific_role(role))
+    bindings = parse_parent_transcript_invoke_bindings(text, target_step_idx=step_idx, allow_sub_orchestrator=True)
+    return sorted(
+        (cid, role)
+        for cid, role in bindings.items()
+        if cid.lower() != parent_lower and is_bindable_subagent_role(role, allow_sub_orchestrator=True)
+    )

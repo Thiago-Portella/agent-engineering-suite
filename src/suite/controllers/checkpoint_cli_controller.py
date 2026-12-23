@@ -47,6 +47,8 @@ def register_checkpoint_subparser(subparsers: argparse._SubParsersAction) -> Non
     p_we = csub.add_parser("worktree-ensure", help="Provisiona worktree isolado em $PLUGIN_DATA/worktrees/")
     _add_ws(p_we)
     p_we.add_argument("--session-id", default="default")
+    p_we.add_argument("--spec-id", default="", help="Spec alvo para criar branch feat/<spec_id> no worktree")
+    p_we.add_argument("--branch", default="", help="Branch Git explícita para o worktree (sobrescreve --spec-id)")
 
     p_wl = csub.add_parser("worktree-list", help="Lista worktrees gerenciados em $PLUGIN_DATA/worktrees/")
     _add_ws(p_wl)
@@ -78,6 +80,12 @@ def dispatch_checkpoint_cli(args: argparse.Namespace) -> dict[str, Any]:
     worktree_path = str(getattr(args, "worktree_path", "") or "").strip()
     if worktree_path:
         payload["worktree_path"] = worktree_path
+    raw_spec_id = getattr(args, "spec_id", None)
+    if isinstance(raw_spec_id, str) and raw_spec_id != "":
+        payload["spec_id"] = raw_spec_id
+    raw_branch = getattr(args, "branch", None)
+    if isinstance(raw_branch, str) and raw_branch != "":
+        payload["branch"] = raw_branch
 
     from suite.services.checkpoint_service import dispatch_checkpoint_tool
 

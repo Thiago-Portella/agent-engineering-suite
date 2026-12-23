@@ -105,8 +105,8 @@ def test_catalog_contains_exact_clean_10_agents_and_12_skills_without_local_path
         if ag_path.stem == "orchestrator":
             assert "swarm" not in declared_tools
             assert "invoke_subagent" in declared_tools and "run_workflow" in declared_tools
-    assert len(subagents_checked) == 9
-    assert "doc-writer" in subagents_checked and "context-manager" not in subagents_checked
+    assert len(subagents_checked) == 10
+    assert "orchestrator" in subagents_checked and "doc-writer" in subagents_checked and "context-manager" not in subagents_checked
 
     # Zero caminhos locais fixos ou prefixos legados oac- nos nomes
     for md_file in [*(ROOT / "agents").glob("*.md"), *(ROOT / "skills").rglob("*.md"), ROOT / "rules" / "AGENTS.md"]:

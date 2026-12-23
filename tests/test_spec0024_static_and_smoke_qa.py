@@ -174,7 +174,7 @@ def test_c3_project_meta_static_and_smoke_commands(tmp_path: Path) -> None:
 def test_c3_isolated_smoke_probe_and_verify_receipt_v4(tmp_path: Path, isolated_plugin_data: Path) -> None:
     from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
 
-    assert PRESENCE_SCHEMA_VERSION == 4
+    assert PRESENCE_SCHEMA_VERSION == 5
     ws = tmp_path / "ws_smoke"
     ws.mkdir()
     app_py, sentinel, seen = ws / "app.py", ws / "sentinel.txt", {}
@@ -195,7 +195,7 @@ def test_c3_isolated_smoke_probe_and_verify_receipt_v4(tmp_path: Path, isolated_
     assert execute_isolated_smoke_probe(ws, cmd_override="python -c 'print(1)'", runner=_fake_runner)["ok"] is False
     store = PresenceStoreAdapter()
     with closing(store.connect()) as conn:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 4
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 5
         assert [tuple(r) for r in conn.execute("PRAGMA integrity_check;").fetchall()] == [("ok",)]
         assert conn.execute("PRAGMA foreign_key_check;").fetchall() == []
         conn.execute(

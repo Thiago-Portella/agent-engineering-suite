@@ -114,6 +114,23 @@ def missing_or_stale_reviews(
     return pending
 
 
+def should_require_reviews_after_integration(
+    requires_reviews: bool,
+    pending_reviews: list[str] | tuple[str, ...],
+    integration_assessment: Mapping[str, Any] | None,
+) -> tuple[bool, list[str], str]:
+    """Aplica certificação em 2 níveis fail-closed: dispensa revisão duplicada só em merge limpo certificado."""
+    pending_list = list(pending_reviews)
+    if (
+        requires_reviews
+        and pending_list
+        and isinstance(integration_assessment, Mapping)
+        and integration_assessment.get("skip_topo_reviews") is True
+    ):
+        return False, [], str(integration_assessment.get("reason") or "clean_merge_of_approved_sub_orchestrators")
+    return bool(requires_reviews), pending_list, ""
+
+
 _WF_RESULT_KEYS = ("toolResult", "tool_result", "toolResponse", "tool_response", "toolOutput", "tool_output", "response", "result", "output", "content", "text")
 _WF_SUB_ENVELOPE_KEYS = ("task", "workflow", "result", "output", "response")
 _BG_WORKFLOW_STATUSES = frozenset({"running", "background", "queued"})

@@ -14,6 +14,7 @@ from suite.adapters.project_schema_repair_adapter import (
     assert_no_schema_downgrade, compute_sql_sha256, ensure_schema_synced_with_repair,
     is_db_divergent_from_sql, read_applied_sql_sha256, record_applied_sql_sha256,
 )
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree, resolve_project_store_root
 from suite.policies.project_schema_ddl import (
     DUMP_TABLE_ORDER,
     PROJECT_DB_USER_VERSION,
@@ -31,7 +32,7 @@ _DbStatKey = tuple[str, int, int, int, int, tuple[int, int] | None]
 _INITIALIZED_PROJECT_DBS: set[_DbStatKey] = set()
 _LAST_SQL_EXPORT: dict[str, tuple[int, int, str]] = {}
 
-def _resolve_root(workspace: str | Path) -> Path: return Path(os.path.abspath(os.path.expanduser(str(workspace))))
+def _resolve_root(workspace: str | Path, *, prefer_canonical: bool = False) -> Path: return Path(resolve_project_store_root(workspace, prefer_canonical=prefer_canonical))
 def _db_stat_key(db_path: Path) -> _DbStatKey | None:
     try: st = db_path.stat()
     except OSError as exc:
@@ -227,21 +228,26 @@ class ProjectDbCoreAdapter:
     """Adaptador central de armazenamento SQLite WAL + dump SQL determinístico por workspace."""
 
     @staticmethod
-    def project_db_path(workspace: str | Path) -> Path: return _resolve_root(workspace) / ".agents" / "project.db"
+    def project_db_path(workspace: str | Path, *, prefer_canonical: bool = False) -> Path: return _resolve_root(workspace, prefer_canonical=prefer_canonical) / ".agents" / "project.db"
     @staticmethod
-    def project_sql_path(workspace: str | Path) -> Path: return _resolve_root(workspace) / ".agents" / "project.sql"
+    def project_sql_path(workspace: str | Path, *, prefer_canonical: bool = False) -> Path: return _resolve_root(workspace, prefer_canonical=prefer_canonical) / ".agents" / "project.sql"
+    @staticmethod
+    def is_sql_export_deferred(workspace: str | Path) -> bool: return is_secondary_git_worktree(workspace)
     @classmethod
     def has_project_store(cls, workspace: str | Path) -> bool:
-        return cls.project_db_path(workspace).is_file() or cls.project_sql_path(workspace).is_file()
+        agents_dir = _resolve_root(workspace) / ".agents"
+        return (agents_dir / "project.db").is_file() or (agents_dir / "project.sql").is_file()
     @classmethod
-    def ensure_db(cls, workspace: str | Path, *, force_rebuild_from_sql: bool = False) -> Path:
-        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
+    def ensure_db(cls, workspace: str | Path, *, force_rebuild_from_sql: bool = False, prefer_canonical: bool = False) -> Path:
+        agents_dir = _resolve_root(workspace, prefer_canonical=prefer_canonical) / ".agents"
+        db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
         if not ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, force=force_rebuild_from_sql, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True) and not _is_db_initialized(db_path):
             _open_initialized_rw(db_path).close()
         return db_path
     @classmethod
     def connect_rw(cls, workspace: str | Path) -> sqlite3.Connection:
-        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
+        agents_dir = _resolve_root(workspace) / ".agents"
+        db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
         if ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True):
             conn = sqlite3.connect(str(db_path))
             try: return _configure_rw_connection(conn)
@@ -249,7 +255,8 @@ class ProjectDbCoreAdapter:
         return _open_initialized_rw(db_path)
     @classmethod
     def connect_ro(cls, workspace: str | Path) -> sqlite3.Connection:
-        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
+        agents_dir = _resolve_root(workspace) / ".agents"
+        db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
         if db_path.is_file() and not _sql_is_newer(db_path, sql_path):
             if not is_db_divergent_from_sql(db_path, sql_path, _PROJECT_DB_USER_VERSION): return _open_file_ro(db_path)
         else:
@@ -276,8 +283,19 @@ class ProjectDbCoreAdapter:
         return {"ok": True, "columns": columns, "rows": rows, "row_count": len(rows), "truncated": len(fetched) > bounded_limit}
     @classmethod
     def export_deterministic_sql(cls, workspace: str | Path, *, conn: sqlite3.Connection | None = None) -> Path:
-        db_path, sql_path = cls.project_db_path(workspace), cls.project_sql_path(workspace)
-        if conn is None: db_path = cls.ensure_db(workspace)
+        agents_dir = _resolve_root(workspace) / ".agents"
+        db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
+        if conn is None:
+            if not ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True) and not _is_db_initialized(db_path):
+                _open_initialized_rw(db_path).close()
+        if cls.is_sql_export_deferred(workspace):
+            active = conn if conn is not None else _open_file_ro(db_path)
+            try:
+                assert_no_schema_downgrade(db_path, sql_path, _PROJECT_DB_USER_VERSION, conn=active)
+                _mark_db_initialized(db_path)
+            finally:
+                if conn is None: active.close()
+            return sql_path
         with _project_store_lock(sql_path.parent):
             lines = [f"-- agent-engineering-suite project store (schema_version={PROJECT_SCHEMA_VERSION}, user_version={_PROJECT_DB_USER_VERSION})", "BEGIN TRANSACTION;"]
             active = conn if conn is not None else _open_file_ro(db_path)

@@ -74,39 +74,106 @@ def read_git_ref_fast(repo_root: str | Path, ref_name: str) -> str | None:
     return sha if len(sha) == 40 and all(c in "0123456789abcdefABCDEF" for c in sha) else None
 
 
-def _resolve_gitdir_pointer(git_file: Path) -> str:
+def _extract_gitdir_main_root_path(git_file: Path, *, exclude_submodules: bool = False) -> Path | None:
     try:
         content = git_file.read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
         append_diagnostic_log("repo_root", f"Falha ao ler ponteiro .git {git_file}: {exc}")
-        return ""
+        return None
     for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.lower().startswith("gitdir:"):
-            target = stripped[7:].strip()
-            gitdir_path = Path(target)
-            if not gitdir_path.is_absolute():
-                gitdir_path = (git_file.parent / gitdir_path).resolve(strict=False)
-            parts = list(gitdir_path.parts)
-            for idx in range(len(parts) - 1, -1, -1):
-                if parts[idx].lower() == ".git" and idx > 0:
-                    return canonicalize_fs_path(Path(*parts[:idx]))
-            return canonicalize_fs_path(gitdir_path.parent)
-    return ""
+        if not (stripped := line.strip()).lower().startswith("gitdir:"):
+            continue
+        if not (target := stripped[7:].strip()):
+            return None
+        gdir = Path(target) if Path(target).is_absolute() else (git_file.parent / target).resolve(strict=False)
+        parts = gdir.parts
+        for idx in range(len(parts) - 1, 0, -1):
+            if parts[idx].lower() == ".git":
+                tail = tuple(p.lower() for p in parts[idx + 1 :])
+                if exclude_submodules and "modules" in tail:
+                    return None
+                if len(tail) >= 2 and tail[0] == "worktrees" and "modules" not in tail:
+                    return Path(*parts[:idx])
+        if not (cfile := gdir / "commondir").is_file():
+            return None
+        try:
+            raw_c = cfile.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError as exc:
+            append_diagnostic_log("repo_root", f"Falha ao ler commondir {cfile}: {exc}")
+            return None
+        cpath = (Path(raw_c) if Path(raw_c).is_absolute() else (gdir / raw_c).resolve(strict=False)) if raw_c else None
+        return cpath.parent if (cpath is not None and cpath.name.lower() == ".git" and len(cpath.parts) > 1) else None
+    return None
 
 
-def _resolve_worktree_marker(marker_file: Path) -> str:
+def _resolve_gitdir_pointer(git_file: Path) -> str:
+    root = _extract_gitdir_main_root_path(git_file)
+    return canonicalize_fs_path(root) if root is not None else ""
+
+
+def _extract_worktree_marker_path(marker_file: Path) -> Path | None:
     try:
         raw = marker_file.read_text(encoding="utf-8", errors="ignore").strip()
     except OSError as exc:
         append_diagnostic_log("repo_root", f"Falha ao ler .worktree_root {marker_file}: {exc}")
-        return ""
+        return None
     if not raw:
-        return ""
+        return None
     candidate = Path(raw)
     if not candidate.is_absolute():
         candidate = (marker_file.parent / candidate).resolve(strict=False)
-    return canonicalize_fs_path(candidate)
+    return candidate
+
+
+def _resolve_worktree_marker(marker_file: Path) -> str:
+    candidate = _extract_worktree_marker_path(marker_file)
+    return canonicalize_fs_path(candidate) if candidate is not None else ""
+
+
+def _find_secondary_worktree_main_root(workspace: str | Path) -> Path | None:
+    """Retorna a raiz do repositório principal quando workspace pertence a um worktree Git secundário."""
+    raw = str(workspace or "").strip()
+    if not raw:
+        return None
+    cur = os.path.abspath(os.path.expanduser(raw))
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        marker = os.path.join(cur, ".worktree_root")
+        if os.path.isfile(marker):
+            main_root = _extract_worktree_marker_path(Path(marker))
+            if main_root is not None and canonicalize_fs_path(main_root) != canonicalize_fs_path(cur):
+                return Path(os.path.abspath(str(main_root)))
+            return None
+        git_entry = os.path.join(cur, ".git")
+        if os.path.exists(git_entry):
+            if os.path.isdir(git_entry):
+                return None
+            if os.path.isfile(git_entry):
+                main_root = _extract_gitdir_main_root_path(Path(git_entry), exclude_submodules=True)
+                if main_root is not None and canonicalize_fs_path(main_root) != canonicalize_fs_path(cur):
+                    return Path(os.path.abspath(str(main_root)))
+                return None
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def is_secondary_git_worktree(workspace: str | Path) -> bool:
+    """Retorna True quando workspace pertence a um worktree Git secundário com raiz principal válida."""
+    main_root = _find_secondary_worktree_main_root(workspace)
+    return main_root is not None and main_root.is_dir()
+
+
+def resolve_project_store_root(workspace: str | Path, *, prefer_canonical: bool = False) -> str:
+    """Resolve a raiz do store .agents/project.{db,sql}, centralizando na raiz principal em worktrees secundários."""
+    ws_abs = os.path.abspath(os.path.expanduser(str(workspace or ".")))
+    main_root = _find_secondary_worktree_main_root(ws_abs)
+    if main_root is not None and main_root.is_dir():
+        if prefer_canonical or (main_root / ".agents" / "project.db").is_file() or (main_root / ".agents" / "project.sql").is_file():
+            return str(main_root)
+    return ws_abs
 
 
 def resolve_repo_root(workspace_paths: list[str] | None) -> tuple[str, str]:
@@ -128,19 +195,18 @@ def resolve_repo_root(workspace_paths: list[str] | None) -> tuple[str, str]:
         if git_entry.is_dir():
             return canonicalize_fs_path(parent), workspace_canon
         if git_entry.is_file():
-            root_from_git = _resolve_gitdir_pointer(git_entry)
-            if root_from_git:
-                return root_from_git, workspace_canon
+            return (_resolve_gitdir_pointer(git_entry) or canonicalize_fs_path(parent)), workspace_canon
     return workspace_canon, workspace_canon
 
 
 def _detect_path_project_root(abs_path: str) -> str | None:
     """Resolve a raiz real (.git/.worktree_root ou, fora de Git, .agents/project.{db,sql}) de um caminho absoluto."""
-    cur = Path(abs_path)
-    parents = (cur, *cur.parents)
+    parents = (cur := Path(abs_path), *cur.parents)
     for parent in parents:
-        if (parent / ".worktree_root").is_file() or (parent / ".git").exists():
+        if (parent / ".worktree_root").is_file():
             return resolve_repo_root([abs_path])[0]
+        if (parent / ".git").exists():
+            return canonicalize_fs_path(parent)
     for parent in parents:
         if (parent / ".agents" / "project.db").is_file() or (parent / ".agents" / "project.sql").is_file():
             return canonicalize_fs_path(parent)
@@ -148,17 +214,16 @@ def _detect_path_project_root(abs_path: str) -> str | None:
 
 
 def resolve_touched_repo_root(touched: list[str], ws_canon: str = "", repo_root: str = "") -> str | None:
-    """Retorna a raiz real comum quando todos os arquivos tocados absolutos pertencem a outro repositório."""
+    """Retorna a raiz real comum quando todos os arquivos tocados absolutos pertencem a outro repositório ou worktree."""
     roots: set[str] = set()
     for raw in touched:
         if not (text := str(raw or "").strip()):
             continue
-        if not Path(text).is_absolute():
+        if not Path(text).is_absolute() or not (root := _detect_path_project_root(text)) or (ws_canon and is_canonical_subpath(ws_canon, root)):
             return None
         canon_p = canonicalize_fs_path(text)
-        if (ws_canon and is_canonical_subpath(canon_p, ws_canon)) or (repo_root and is_canonical_subpath(canon_p, repo_root)):
-            return None
-        if not (root := _detect_path_project_root(text)) or (ws_canon and is_canonical_subpath(ws_canon, root)):
+        in_ws = (ws_canon and is_canonical_subpath(canon_p, ws_canon)) or (repo_root and is_canonical_subpath(canon_p, repo_root))
+        if in_ws and not (is_secondary_git_worktree(root) and root != ws_canon and root != repo_root):
             return None
         roots.add(root)
         if len(roots) > 1:

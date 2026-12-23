@@ -39,8 +39,20 @@ Executa ondas paralelas seguras sobre subtarefas decompostas no grafo DAG (`task
 | Workflow (`ScriptPath`) | Uso Canônico | Contrato de Execução |
 | :--- | :--- | :--- |
 | `skills/parallel-execution/scripts/dag_wave.py` | Ondas disjuntas vindas de `tasks_ready` | Dispara `coder` em `parallel()` com `workspace="inherit"`, `model="inherit"` e `schema` tipado; retorna `{completed, failed}`. |
+| `skills/parallel-execution/scripts/spec_wave.py` | Ondas paralelas de specs disjuntas via Sub-Orchestrators | Valida `max_parallel_specs` (padrão `2`, teto `3`), `spec_dependencies` e `target_globs`, provisiona worktree `feat/<spec_id>` e dispara `orchestrator` com `try/except` isolado. |
 | `skills/closed-loop-engineering/scripts/blind_review_gate.py` | Fechamento de entrega macro (Invocação Cega mecânica) | Constrói prompts mínimos apenas com `workspace` e `spec_id` (ignorando campos extras), roda `spec-reviewer` + `security-reviewer` em `parallel()` e retorna vereditos tipados. |
 | `skills/context-discovery/scripts/audit_fanout.py` | Leitura/auditoria em leque sobre `N` partições | Roda partições em `parallel()` com `model="flash"` default (sobrescrevível via `Args.model`), filtra itens limpos e retorna `{findings, errors}`. |
+
+## Padrão Anti-Funil em Ondas do DAG
+- **Onda 1 micro-contratos `value`/`port` → Onda 2 máxima largura paralela:** Evite concentrar fundação, schemas e serviços numa única subtarefa monolítica que serializa o restante do DAG em 1 único `coder`. Separe contratos leves (`value`/`port`) na Onda 1 para liberar múltiplos `coder`s disjuntos em paralelo na Onda 2.
+
+## Ondas de Specs Paralelas (`spec_wave.py`) & Integração em 2 Níveis
+1. **Planejamento Acíclico & Teto:** Execute specs disjuntas em paralelo via `skills/parallel-execution/scripts/spec_wave.py` respeitando `max_parallel_specs` (padrão `2`, teto rígido `3`), arestas acíclicas em `spec_dependencies` (`depends_on_specs`) e `target_globs` sem sobreposição.
+2. **Worktree `feat/<spec_id>` & `.agents/project.db` Central:** Cada spec recebe worktree isolado na branch `feat/<spec_id>` (via `workspace_checkpoint`) e compartilha o `.agents/project.db` (WAL) central na raiz canônica **sem reescrever `.agents/project.sql` no worktree** (zero conflito de merge), usando `project_sync_modules` incremental.
+3. **Trava Física `max_depth=1`:** Cada Sub-Orchestrator opera com `root_session_id` isolado no `presence_mesh.db` e é bloqueado fisicamente em `PreToolUse` (`max_depth=1`) de invocar outro `orchestrator` ou `spec_wave.py`; entrega `verify` + dupla revisão cega + commit local na branch `feat/<spec_id>` (sem `git push`).
+4. **Fase de Integração em 2 Níveis no Topo:**
+   - **Nível 1 (Merge limpo):** Com todos os Sub-Orchestrators `APPROVED`, sem código novo de wiring nem resolução não-trivial de conflito, o Topo faz merge + `project_sync_modules` na raiz (regenerando `.agents/project.sql`) + `verify` integrado verde, dispensando retrabalho de revisão cega duplicada.
+   - **Nível 2 (Wiring/conflito novo ou pendência):** Qualquer código novo de wiring, edição manual pós-merge ou filho não-`APPROVED` exige fail-closed `verify` integrado + dupla revisão cega completa (`blind_review_gate.py`).
 
 ### Isolamento `try/except` em `parallel()` e Fan-Out de Tarefas de Usuário
 - **Contra *fail-fast* em `parallel()`:** por padrão, uma exceção em um ramo cancela irmãos em andamento. Envolva cada chamada `await agent(...)` em `try/except` dentro da corrotina do item para capturar falhas parciais sem descartar os resultados válidos dos demais ramos.

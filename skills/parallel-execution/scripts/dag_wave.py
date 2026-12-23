@@ -19,7 +19,13 @@ MECHANICAL_FLASH_ROLES: frozenset[str] = frozenset({"context-scout", "task-manag
 
 
 def _resolve_task_type(task: dict[str, Any]) -> str:
-    return str(task.get("suggested_agent") or task.get("type_name") or "coder").strip() or "coder"
+    resolved = str(task.get("suggested_agent") or task.get("type_name") or "coder").strip() or "coder"
+    if resolved.lower() == "orchestrator":
+        raise ValueError(
+            "dag_wave.py não permite tipo 'orchestrator' (max_depth=1): "
+            "Sub-Orchestrators devem ser lançados pelo Topo via spec_wave.py."
+        )
+    return resolved
 
 
 def _resolve_task_model(task: dict[str, Any], type_name: str) -> str:

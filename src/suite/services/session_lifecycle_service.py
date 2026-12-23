@@ -14,8 +14,8 @@ from suite.adapters.session_runtime_state_adapter import (
 from suite.adapters.verification_store_adapter import VerificationStoreAdapter
 from suite.adapters.workspace_session_adapter import has_mvi_context_dir, has_project_db_store, read_session_manifest
 from suite.policies.orchestrator_guard_policy import (
-    detect_orchestrator_session, evaluate_orchestrator_mcp_access, extract_mcp_server_and_tool,
-    format_commit_reminder, has_explicit_orchestrator_identity, should_trigger_mvi_stop_guard,
+    detect_orchestrator_session, evaluate_orchestrator_mcp_access, evaluate_sub_orchestrator_recursion_guard,
+    extract_mcp_server_and_tool, format_commit_reminder, has_explicit_orchestrator_identity, should_trigger_mvi_stop_guard,
 )
 from suite.policies.session_bundle_policy import CLOSED_SESSION_STATUSES, validate_artifact_path, validate_session_id
 from suite.services.verification_service import EDIT_TOOLS
@@ -117,6 +117,13 @@ def enforce_pre_tool_orchestrator_mcp_guard(payload: dict[str, Any], store: Pres
     effective_role = "orchestrator" if flags["explicit_orchestrator"] else stored_role
     is_orch = detect_orchestrator_session(payload, effective_role, flags["has_spawned_subagent"], flags["has_direct_edit"])
     tool_name, args = _extract_tool_and_args(payload)
+    if tool_name in {"invoke_subagent", "run_workflow", "swarm"}:
+        parent_root = shared.get_parent_root_id(conv_id) or (
+            shared.get_parent_root_id(root_id) if root_id != conv_id else ""
+        )
+        allowed_depth, depth_reason = evaluate_sub_orchestrator_recursion_guard(parent_root, tool_name, args)
+        if not allowed_depth:
+            return {"decision": "deny", "reason": depth_reason}
     if conv_id == root_id:
         mcp_target = extract_mcp_server_and_tool(tool_name, args)
         if mcp_target is not None:

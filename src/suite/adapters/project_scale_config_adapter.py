@@ -158,12 +158,13 @@ def _stat_pair(path: Path) -> tuple[int, int] | None:
 
 def _store_stat_fingerprint(ws_path: Path) -> tuple[int, ...] | None:
     """Retorna fingerprint (mtime_ns, size) de project.db, project.db-wal e project.sql, ou None se ausentes."""
-    agents_dir = ws_path / ".agents"
-    db_st = _stat_pair(agents_dir / "project.db")
-    sql_st = _stat_pair(agents_dir / "project.sql")
+    db_path = ProjectDbCoreAdapter.project_db_path(ws_path)
+    sql_path = ProjectDbCoreAdapter.project_sql_path(ws_path)
+    db_st = _stat_pair(db_path)
+    sql_st = _stat_pair(sql_path)
     if db_st is None and sql_st is None:
         return None
-    wal_st = _stat_pair(agents_dir / "project.db-wal")
+    wal_st = _stat_pair(db_path.with_name("project.db-wal"))
     return (*(db_st or (-1, -1)), *(wal_st or (-1, -1)), *(sql_st or (-1, -1)))
 
 
@@ -176,7 +177,7 @@ def load_project_scale_config(workspace: str | Path) -> ProjectScaleConfig:
     fingerprint = _store_stat_fingerprint(ws_path)
     if fingerprint is None:
         return defaults
-    cache_key = str(ws_path)
+    cache_key = str(ProjectDbCoreAdapter.project_db_path(ws_path).parent.parent)
     use_cache = ProjectDbCoreAdapter.connect_ro == _DEFAULT_CONNECT_RO
     if use_cache:
         cached = _SCALE_CONFIG_CACHE.get(cache_key)

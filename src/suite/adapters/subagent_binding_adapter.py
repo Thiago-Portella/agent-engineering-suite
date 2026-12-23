@@ -140,18 +140,19 @@ def query_reconciliation_context(
     if direct is not None and (direct_role := normalize_agent_role(direct[1])) not in GENERIC_SPAWN_ROLES:
         return True, direct_role, str(direct[0]), []
     row = conn.execute(
-        "SELECT root_session_id, agent_role, started_at FROM agent_sessions WHERE conversation_id = ?",
+        "SELECT root_session_id, parent_root_id, agent_role, started_at FROM agent_sessions WHERE conversation_id = ?",
         (clean_conv,),
     ).fetchone()
     if row is not None:
         existing_root = str(row["root_session_id"] or "")
+        existing_parent = str(row["parent_root_id"] or "").strip()
         existing_role = normalize_agent_role(row["agent_role"])
         existing_started = float(row["started_at"] or 0.0)
     else:
-        existing_root, existing_role, existing_started = "", "", 0.0
+        existing_root, existing_parent, existing_role, existing_started = "", "", "", 0.0
 
     conv_low, root_low = clean_conv.lower(), existing_root.lower()
-    if (root_low == conv_low and existing_role == "orchestrator") or _has_established_top_markers(conn, clean_conv):
+    if (root_low == conv_low and existing_role == "orchestrator" and not existing_parent) or _has_established_top_markers(conn, clean_conv):
         return False, existing_role, existing_root, []
 
     candidates: list[str] = []
@@ -164,7 +165,7 @@ def query_reconciliation_context(
             candidates.append(cand)
 
     spawn_cutoff = now_ts - spawn_grace_sec
-    if root_low == conv_low and existing_role == "main":
+    if root_low == conv_low and (existing_role == "main" or (existing_role == "orchestrator" and bool(existing_parent))):
         for sp in conn.execute(
             "SELECT parent_id, root_session_id FROM subagent_spawns "
             "WHERE repo_root = ? AND spawned_at >= ? AND spawned_at <= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
@@ -298,6 +299,8 @@ class SubagentBindingAdapter:
         clean_child, clean_root = (child_conv_id or "").strip(), (root_session_id or "").strip()
         if not clean_child or not clean_root:
             raise ValueError("child_conv_id e root_session_id não podem ser vazios.")
+        if normalize_agent_role(agent_role) == "orchestrator" and clean_child.lower() != clean_root.lower():
+            return self.store.register_sub_orchestrator_spawn(clean_root, clean_child, now_ts=now_ts)
         with closing(self.store.connect()) as conn:
             ensure_bindings_schema(conn)
             conn.execute("BEGIN IMMEDIATE")
@@ -316,7 +319,7 @@ class SubagentBindingAdapter:
                     (clean_child, clean_root, norm_role, now_ts),
                 )
                 cur = conn.execute(
-                    "UPDATE agent_sessions SET root_session_id = ?, agent_role = ? WHERE conversation_id = ?",
+                    "UPDATE agent_sessions SET root_session_id = ?, parent_root_id = '', agent_role = ? WHERE conversation_id = ?",
                     (clean_root, norm_role, clean_child),
                 )
                 conn.execute("COMMIT")

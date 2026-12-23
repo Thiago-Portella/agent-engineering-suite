@@ -23,6 +23,7 @@ _SAFE_TOKEN_RE = re.compile(r"[^a-z0-9]+")
 _STAGE_RULES: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {
     "PreToolUse": (
         (("presence", "mesh", "pendente", "contatar"), "presence_mesh"),
+        (("sub_orchestrator_max_depth", "max_depth=1", "sub-orchestrator recursion"), "sub_orchestrator_max_depth"),
         (("orchestrator", "mcp", "servidor externo"), "orchestrator_mcp_guard"),
         (("readonly", "read-only", "somente-leitura", "sandbox"), "readonly_sandbox"),
         (("red_green", "red-green", "tdd", "failing test"), "red_green_lock"),

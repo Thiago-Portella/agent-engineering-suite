@@ -151,6 +151,7 @@ def register_project_subparser(subparsers: argparse._SubParsersAction) -> None:
     p_spc.add_argument("--id", required=True)
     for flag in ("--title", "--milestone", "--domain-scope", "--proposal", "--tech-notes"): p_spc.add_argument(flag, default="")
     p_spc.add_argument("--scope-kind", default="user_facing"); p_spc.add_argument("--vision-item-ids", default=None)
+    p_spc.add_argument("--depends-on-specs", default=None)
     p_spc.add_argument("--rejected-alternatives-json", default="[]"); p_spc.add_argument("--status", default="draft")
 
     p_crt = psub.add_parser("upsert-criterion", help="Cria ou atualiza critério de aceitação")
@@ -242,7 +243,8 @@ def dispatch_project_cli(args: argparse.Namespace) -> dict[str, Any]:
     elif action == "upsert-spec":
         rejected = parse_json_arg(args.rejected_alternatives_json, flag="--rejected-alternatives-json", expected_type=list)
         vision_ids = _parse_str_list_arg(args.vision_item_ids, flag="--vision-item-ids")
-        payload.update(id=args.id, title=args.title, milestone=args.milestone, scope_kind=args.scope_kind, domain_scope=args.domain_scope, vision_item_ids=vision_ids, proposal=args.proposal, tech_notes=args.tech_notes, rejected_alternatives=rejected if rejected is not None else [], status=args.status)
+        dep_specs = _parse_str_list_arg(getattr(args, "depends_on_specs", None), flag="--depends-on-specs")
+        payload.update(id=args.id, title=args.title, milestone=args.milestone, scope_kind=args.scope_kind, domain_scope=args.domain_scope, vision_item_ids=vision_ids, depends_on_specs=dep_specs, proposal=args.proposal, tech_notes=args.tech_notes, rejected_alternatives=rejected if rejected is not None else [], status=args.status)
     elif action == "upsert-criterion":
         payload.update(id=args.id, spec_id=args.spec_id, given_when_then=args.given_when_then, status=args.status, entry_point=args.entry_point, e2e_evidence=args.e2e_evidence, vision_item_id=args.vision_item_id, allow_oversized_decision_id=args.allow_oversized_decision_id)
     elif action == "record-decision":

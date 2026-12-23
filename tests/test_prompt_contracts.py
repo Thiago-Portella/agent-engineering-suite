@@ -182,7 +182,7 @@ def test_repository_markdown_links_are_all_valid() -> None:
 
 def test_oac_v2_prompt_patterns_subagent_boundaries_and_templates() -> None:
     subagents = [p for p in sorted((ROOT / "agents").glob("*.md")) if "subagent: true" in p.read_text(encoding="utf-8")]
-    assert len(subagents) == 9
+    assert len(subagents) == 10
     for path in subagents:
         frontmatter = path.read_text(encoding="utf-8").split("---", 2)[1]
         desc_lines = [ln for ln in frontmatter.splitlines() if ln.strip().startswith("description:")]

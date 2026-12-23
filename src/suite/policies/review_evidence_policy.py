@@ -159,6 +159,7 @@ def evaluate_project_math_gates(
     db_modules: set[str],
     spec_vision_links_by_spec: dict[str, set[str] | list[str]] | None = None,
     target_spec_id: str | None = None,
+    allow_extra_db_modules: bool = False,
 ) -> tuple[bool, list[str]]:
     """Avalia lacunas bloqueantes, rigor de specs ativas, critérios e sincronia de módulos."""
     failures: list[str] = []
@@ -227,7 +228,8 @@ def evaluate_project_math_gates(
         if not _extract_spec_vision_links(spec_id, spec, spec_vision_links_by_spec):
             failures.append(f"Spec ativa '{spec_id}' sem vínculo de visão cadastrado em spec_vision_links")
 
-    missing_in_db, stale_in_db = sorted(disk_modules - db_modules), sorted(db_modules - disk_modules)
+    missing_in_db = sorted(disk_modules - db_modules)
+    stale_in_db = [] if allow_extra_db_modules else sorted(db_modules - disk_modules)
     if missing_in_db:
         failures.append(f"Módulos em disco ausentes no banco ({len(missing_in_db)}): {', '.join(missing_in_db)}")
     if stale_in_db:

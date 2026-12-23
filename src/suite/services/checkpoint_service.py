@@ -1,8 +1,7 @@
 # Role: service
 """Serviço de orquestração para checkpoints Git isolados, rewind reversível e auto-worktree."""
 
-import re
-import time
+import re, time
 from typing import Any, Iterable
 
 from suite.adapters.git_checkpoint_adapter import AUTO_CHECKPOINT_TIMEOUT_SEC, delete_checkpoint_ref, list_checkpoint_refs, rewind_to_checkpoint_ref, save_checkpoint_ref
@@ -15,10 +14,9 @@ from suite.adapters.repo_root_adapter import canonicalize_fs_path, has_git_marke
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.policies.checkpoint_policy import AUTO_SESSION_LABEL, DEFAULT_MAX_AUTO_CHECKPOINTS, build_checkpoint_ref, plan_auto_checkpoint_cap, plan_checkpoint_and_worktree_cleanup
 from suite.policies.path_identity_policy import is_canonical_subpath
+from suite.policies.spec_wave_policy import normalize_spec_branch
 
-_AUTO_CHECKPOINT_WRITE_TOOLS: frozenset[str] = frozenset({
-    "write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content",
-})
+_AUTO_CHECKPOINT_WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 _MIN_PRUNE_BUDGET_SEC = 0.2
 
 
@@ -170,7 +168,12 @@ def dispatch_checkpoint_tool(
 
     if action in {"worktree_ensure", "worktree"}:
         session_id = str(args.get("session_id") or "default").strip() or "default"
-        return ensure_session_worktree(workspace, session_id, data_dir=data_dir, runner=runner)
+        raw_br, raw_sp = args.get("branch"), args.get("spec_id")
+        try:
+            branch_name = raw_br if raw_br not in (None, "") else ("" if raw_sp in (None, "") else normalize_spec_branch(raw_sp))
+        except ValueError as exc:
+            return {"ok": False, "skipped": False, "error": str(exc)}
+        return ensure_session_worktree(workspace, session_id, data_dir=data_dir, runner=runner, branch_name=branch_name)
 
     if action == "worktree_list":
         raw_session = str(args.get("session_id") or "").strip()

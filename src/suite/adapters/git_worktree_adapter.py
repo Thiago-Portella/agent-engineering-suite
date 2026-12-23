@@ -10,7 +10,7 @@ from typing import Any, Callable
 from suite.adapters.plugin_data_paths import append_diagnostic_log, worktrees_dir
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, find_git_toplevel_fast, has_git_marker, read_git_ref_fast, resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import run_silent
-from suite.policies.checkpoint_policy import build_worktree_spec, sanitize_checkpoint_segment
+from suite.policies.checkpoint_policy import build_worktree_spec, sanitize_checkpoint_segment, validate_worktree_branch_name
 
 GitRunner = Callable[..., Any]
 _DEFAULT_TIMEOUT = 20.0
@@ -51,22 +51,30 @@ def _validate_managed_path(candidate: Path, wt_root: Path) -> Path | None:
     return cand_res
 
 
-def _is_worktree_detached(wt_path: Path, data_dir: Path | str | None = None) -> bool:
+def _read_worktree_head_state(wt_path: Path, data_dir: Path | str | None = None) -> tuple[bool, str]:
     git_file = wt_path / ".git"
     if not git_file.is_file():
-        return False
+        return False, ""
     try:
         line = git_file.read_text(encoding="utf-8", errors="ignore").strip()
         if not line.lower().startswith("gitdir:"):
-            return False
+            return False, ""
         gdir = Path(line[7:].strip())
         if not gdir.is_absolute():
             gdir = (wt_path / gdir).resolve(strict=False)
         head_txt = (gdir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
-        return bool(head_txt) and not head_txt.startswith("ref: ")
+        if head_txt.startswith("ref: refs/heads/"):
+            return False, head_txt[len("ref: refs/heads/") :]
+        return (bool(head_txt) and not head_txt.startswith("ref: ")), ""
     except OSError as exc:
         append_diagnostic_log("git_worktree", f"Falha ao inspecionar HEAD do worktree {wt_path}: {exc}", data_dir=data_dir)
-        return False
+        return False, ""
+
+
+def _resolve_main_root_from_toplevel(toplevel: str) -> str:
+    if (Path(toplevel) / ".git").is_file():
+        return resolve_repo_root([toplevel])[0]
+    return toplevel
 
 
 def resolve_git_repo_root(
@@ -77,24 +85,24 @@ def resolve_git_repo_root(
         if not has_git_marker(workspace):
             return None, "Workspace fora de repositório Git."
         if (fast_top := find_git_toplevel_fast(workspace)) is not None:
-            if (Path(fast_top) / ".git").is_file():
-                main_root, _ = resolve_repo_root([fast_top])
-                return main_root, ""
-            return fast_top, ""
+            return _resolve_main_root_from_toplevel(fast_top), ""
     top_proc = _run_git(["rev-parse", "--show-toplevel"], workspace, runner=runner)
     if top_proc.returncode != 0 or not top_proc.stdout.strip():
         err = top_proc.stderr.strip() or "Workspace fora de repositório Git."
         append_diagnostic_log("git_worktree", f"Fora de repo Git ({workspace}): {err}", data_dir=data_dir)
         return None, err
-    return top_proc.stdout.strip(), ""
+    return _resolve_main_root_from_toplevel(top_proc.stdout.strip()), ""
 
 
 def ensure_session_worktree(
-    workspace: str, session_id: str, *, data_dir: Path | str | None = None, runner: GitRunner = run_silent
+    workspace: str, session_id: str, *, data_dir: Path | str | None = None, runner: GitRunner = run_silent, branch_name: str = ""
 ) -> dict[str, Any]:
     """Provisiona ou reutiliza git worktree isolado em $PLUGIN_DATA/worktrees/<repo_hash>/<sessao>."""
     try:
         safe_session = sanitize_checkpoint_segment(session_id)
+        if not isinstance(branch_name, str):
+            raise ValueError("Nome de branch inválido para worktree.")
+        safe_branch = validate_worktree_branch_name(branch_name) if branch_name else ""
     except ValueError as exc:
         return {"ok": False, "skipped": False, "error": str(exc)}
     repo_root, err = resolve_git_repo_root(workspace, data_dir=data_dir, runner=runner)
@@ -107,7 +115,7 @@ def ensure_session_worktree(
             return _reject(f"Repo sem HEAD ({repo_root}): {h_err}", data_dir, skipped=True, reason="missing_head")
 
     repo_hash = _compute_repo_hash(repo_root)
-    spec = build_worktree_spec(repo_hash, safe_session)
+    spec = build_worktree_spec(repo_hash, safe_session, branch_name=safe_branch)
     wt_root = worktrees_dir(data_dir)
     wt_root.mkdir(parents=True, exist_ok=True)
     target = wt_root / spec["rel_dir"]
@@ -116,16 +124,29 @@ def ensure_session_worktree(
         return _reject(f"Destino de worktree inválido ou inseguro: {target}", data_dir, skipped=False)
 
     if safe_target.is_dir() and (safe_target / ".git").exists():
-        detached = _is_worktree_detached(safe_target, data_dir=data_dir)
-        return {"ok": True, "reused": True, "worktree_path": str(safe_target), "branch": "" if detached else spec["branch"], "detached": detached, "repo_hash": repo_hash, "session_id": spec["session_id"]}
+        detached, actual_branch = _read_worktree_head_state(safe_target, data_dir=data_dir)
+        if safe_branch and (detached or actual_branch != safe_branch):
+            return _reject(f"Worktree existente em {safe_target} diverge da branch solicitada '{safe_branch}' (atual={actual_branch!r}, detached={detached}).", data_dir, skipped=False)
+        return {"ok": True, "reused": True, "worktree_path": str(safe_target), "branch": "" if detached else (actual_branch or spec["branch"]), "detached": detached, "repo_hash": repo_hash, "session_id": spec["session_id"]}
 
     detached = False
     safe_target.parent.mkdir(parents=True, exist_ok=True)
-    add_proc = _run_git(["worktree", "add", "-B", spec["branch"], str(safe_target), "HEAD"], repo_root, runner=runner)
-    if add_proc.returncode != 0:
-        _run_git(["worktree", "prune"], repo_root, runner=runner)
-        add_proc = _run_git(["worktree", "add", "--detach", str(safe_target), "HEAD"], repo_root, runner=runner)
-        detached = add_proc.returncode == 0
+    if safe_branch:
+        def _add_explicit_branch() -> Any:
+            if _run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{safe_branch}"], repo_root, runner=runner).returncode == 0:
+                return _run_git(["worktree", "add", str(safe_target), safe_branch], repo_root, runner=runner)
+            return _run_git(["worktree", "add", "-b", safe_branch, str(safe_target), "HEAD"], repo_root, runner=runner)
+
+        add_proc = _add_explicit_branch()
+        if add_proc.returncode != 0:
+            _run_git(["worktree", "prune"], repo_root, runner=runner)
+            add_proc = _add_explicit_branch()
+    else:
+        add_proc = _run_git(["worktree", "add", "-B", spec["branch"], str(safe_target), "HEAD"], repo_root, runner=runner)
+        if add_proc.returncode != 0:
+            _run_git(["worktree", "prune"], repo_root, runner=runner)
+            add_proc = _run_git(["worktree", "add", "--detach", str(safe_target), "HEAD"], repo_root, runner=runner)
+            detached = add_proc.returncode == 0
     if add_proc.returncode != 0:
         msg = add_proc.stderr.strip() or "Falha ao provisionar git worktree."
         return _reject(f"worktree add falhou em {repo_root}: {msg}", data_dir, skipped=False)
