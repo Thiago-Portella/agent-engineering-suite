@@ -15,15 +15,26 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
-if "__file__" in globals():
-    _SRC_DIR = Path(__file__).resolve().parents[3] / "src"
-    if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
-        sys.path.insert(0, str(_SRC_DIR))
 
+def _bootstrap_suite_src() -> None:
+    cands = [Path(__file__).resolve().parents[3] / "src"] if "__file__" in globals() else []
+    cands.extend(Path(env_root) / "src" for env_root in (os.environ.get("SUITE_PLUGIN_ROOT"), os.environ.get("CLAUDE_PLUGIN_ROOT")) if env_root)
+    cands.append(Path.home() / ".gemini" / "config" / "plugins" / "agent-engineering-suite" / "src")
+    cands.extend(Path(str(ws)) / "src" for ws in (globals().get("WORKSPACES") or ()) if ws)
+    for cand in (*cands, Path.cwd() / "src"):
+        if (cand / "suite" / "policies" / "spec_wave_policy.py").is_file():
+            resolved = str(cand.resolve())
+            if resolved not in sys.path:
+                sys.path.insert(0, resolved)
+            break
+
+
+_bootstrap_suite_src()
 from suite.policies.spec_wave_policy import DEFAULT_MAX_PARALLEL_SPECS, validate_spec_wave_plan
 
 _SUCCESS_STATUSES: frozenset[str] = frozenset({"ok", "completed"})

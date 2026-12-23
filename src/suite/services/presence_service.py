@@ -158,6 +158,8 @@ class PresenceCoordService:
             return {}
         eff_ws = self.graph.get_effective_workspace_path(conv_id, repo_root) or ws_path
         peers = self.graph.list_active_peers(conv_id, repo_root, now_ts, effective_ws=eff_ws)
+        if my_parent := self.store.get_parent_root_id(conv_id):
+            peers = [p for p in peers if not (p.get("parent_root_id") == my_parent and not p.get("touched_files"))]
         if not peers:
             return {}
         digest = self._peers_digest(peers)
