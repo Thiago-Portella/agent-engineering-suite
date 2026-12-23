@@ -53,6 +53,7 @@ Executa ondas paralelas seguras sobre subtarefas decompostas no grafo DAG (`task
 4. **Fase de Integração em 2 Níveis no Topo:**
    - **Nível 1 (Merge limpo):** Com todos os Sub-Orchestrators `APPROVED`, sem código novo de wiring nem resolução não-trivial de conflito, o Topo faz merge + `project_sync_modules` na raiz (regenerando `.agents/project.sql`) + `verify` integrado verde, dispensando retrabalho de revisão cega duplicada.
    - **Nível 2 (Wiring/conflito novo ou pendência):** Qualquer código novo de wiring, edição manual pós-merge ou filho não-`APPROVED` exige fail-closed `verify` integrado + dupla revisão cega completa (`blind_review_gate.py`).
+   - **Proteção de `.agents/project.db` em `sql_deferred`:** Durante ondas paralelas, **nunca** execute `git checkout -- .agents/project.sql` antes de `project_sync_modules` na raiz canônica (que exporta `.agents/project.sql` a partir do `.agents/project.db` central).
 
 ### Isolamento `try/except` em `parallel()` e Fan-Out de Tarefas de Usuário
 - **Contra *fail-fast* em `parallel()`:** por padrão, uma exceção em um ramo cancela irmãos em andamento. Envolva cada chamada `await agent(...)` em `try/except` dentro da corrotina do item para capturar falhas parciais sem descartar os resultados válidos dos demais ramos.

@@ -200,7 +200,7 @@ def _install_shared_sql_state_cache() -> None:
     def _fast_record(db_path: Path, sql_path: Path) -> None:
         if not _using_shared_pdata(): orig_record(db_path, sql_path); return
         if not sql_path.is_file() or not (digest := _fast_compute(sql_path)): return
-        _SHARED_SQL_SHA[_fast_ws_key(db_path)] = digest; psra._invalidate_sync_cache(db_path)
+        _SHARED_SQL_SHA[_fast_ws_key(db_path)] = digest; psra.clear_deferred_sql_pending(db_path)
         if (st := _stat_or_none(db_path)) is not None and (st.st_dev, st.st_ino) in v14_inos: v14_sigs[(st.st_dev, st.st_ino)] = (st.st_size, st.st_mtime_ns)
     def _fast_read(db_path: Path) -> str: return _SHARED_SQL_SHA.get(_fast_ws_key(db_path), "") if _using_shared_pdata() else orig_read(db_path)
     def _fast_is_div(db_path: Path, sql_path: Path, expected_user_version: int = 14) -> bool:

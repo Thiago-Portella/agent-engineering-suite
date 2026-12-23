@@ -12,7 +12,8 @@ from urllib.parse import quote
 from suite.adapters.project_schema_repair_adapter import (
     SchemaDowngradeError as SchemaDowngradeError, _raise_if_downgrade, _sql_is_newer,
     assert_no_schema_downgrade, compute_sql_sha256, ensure_schema_synced_with_repair,
-    is_db_divergent_from_sql, read_applied_sql_sha256, record_applied_sql_sha256,
+    has_deferred_sql_pending, is_db_divergent_from_sql, mark_deferred_sql_pending,
+    read_applied_sql_sha256, record_applied_sql_sha256,
 )
 from suite.adapters.repo_root_adapter import is_secondary_git_worktree, resolve_project_store_root
 from suite.policies.project_schema_ddl import (
@@ -250,14 +251,19 @@ class ProjectDbCoreAdapter:
         db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
         if ensure_schema_synced_with_repair(db_path, sql_path, _PROJECT_DB_USER_VERSION, rebuild_fn=_rebuild_db_unlocked, check_sql_mtime=True):
             conn = sqlite3.connect(str(db_path))
-            try: return _configure_rw_connection(conn)
+            try: conn = _configure_rw_connection(conn)
             except Exception: conn.close(); raise
-        return _open_initialized_rw(db_path)
+        else:
+            conn = _open_initialized_rw(db_path)
+        if cls.is_sql_export_deferred(workspace):
+            try: mark_deferred_sql_pending(db_path)
+            except Exception: conn.close(); raise
+        return conn
     @classmethod
     def connect_ro(cls, workspace: str | Path) -> sqlite3.Connection:
         agents_dir = _resolve_root(workspace) / ".agents"
         db_path, sql_path = agents_dir / "project.db", agents_dir / "project.sql"
-        if db_path.is_file() and not _sql_is_newer(db_path, sql_path):
+        if db_path.is_file() and (has_deferred_sql_pending(db_path) or not _sql_is_newer(db_path, sql_path)):
             if not is_db_divergent_from_sql(db_path, sql_path, _PROJECT_DB_USER_VERSION): return _open_file_ro(db_path)
         else:
             assert_no_schema_downgrade(db_path, sql_path, _PROJECT_DB_USER_VERSION)
@@ -293,6 +299,8 @@ class ProjectDbCoreAdapter:
             try:
                 assert_no_schema_downgrade(db_path, sql_path, _PROJECT_DB_USER_VERSION, conn=active)
                 _mark_db_initialized(db_path)
+                with _project_store_lock(sql_path.parent):
+                    mark_deferred_sql_pending(db_path)
             finally:
                 if conn is None: active.close()
             return sql_path
@@ -319,7 +327,7 @@ class ProjectDbCoreAdapter:
                     if st_sql.st_mtime > (db_mtime := db_path.stat().st_mtime):
                         os.utime(sql_path, (db_mtime, db_mtime)); st_sql = sql_path.stat()
                     _remember_sql_export(sql_key, (st_sql.st_size, st_sql.st_mtime_ns, payload))
-                    if read_applied_sql_sha256(db_path) != compute_sql_sha256(sql_path):
+                    if has_deferred_sql_pending(db_path) or read_applied_sql_sha256(db_path) != compute_sql_sha256(sql_path):
                         record_applied_sql_sha256(db_path, sql_path)
                     return sql_path
             _write_sql_payload(sql_path, payload)

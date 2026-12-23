@@ -29,12 +29,22 @@ class SchemaDowngradeError(ValueError):
 def _sql_is_newer(db_path: Path, sql_path: Path) -> bool:
     if not sql_path.is_file(): return False
     if not db_path.is_file(): return True
-    try: return sql_path.stat().st_mtime > db_path.stat().st_mtime + _MTIME_EPSILON_SEC
+    try:
+        db_mtime = db_path.stat().st_mtime
+        wal_path = Path(f"{db_path}-wal")
+        try:
+            wal_st = wal_path.stat()
+            db_mtime = max(db_mtime, wal_st.st_mtime if wal_st.st_size > 0 else db_path.stat().st_mtime)
+        except FileNotFoundError:
+            db_mtime = max(db_mtime, db_path.stat().st_mtime)
+        return sql_path.stat().st_mtime > db_mtime + _MTIME_EPSILON_SEC
     except OSError as exc:
         _LOGGER.debug("Falha transitória ao comparar mtime de '%s': %s", db_path.name, exc)
         return True
 
-def _sync_check_cache_key(db_path: Path, sql_path: Path, expected_user_version: int) -> tuple[Any, ...] | None:
+def _sync_check_cache_key(
+    db_path: Path, sql_path: Path, expected_user_version: int, deferred_pending: bool
+) -> tuple[Any, ...] | None:
     try: db_st, sql_st = db_path.stat(), sql_path.stat()
     except OSError as exc:
         _LOGGER.debug("Falha transitória ao inspecionar stat de '%s': %s", db_path.name, exc); return None
@@ -55,6 +65,7 @@ def _sync_check_cache_key(db_path: Path, sql_path: Path, expected_user_version: 
     return (
         (os.path.normcase(os.path.abspath(str(db_path))), db_st.st_dev, db_st.st_ino, db_st.st_size, db_st.st_mtime_ns),
         (sql_st.st_dev, sql_st.st_ino, sql_st.st_size, sql_st.st_mtime_ns), wal_sig, state_sig, expected_user_version,
+        deferred_pending,
     )
 
 def _remember_sync_ok(cache_key: tuple[Any, ...]) -> None:
@@ -78,6 +89,33 @@ def workspace_state_key(db_path: Path) -> str:
 def _state_file_path(db_path: Path) -> Path:
     return project_sql_state_dir() / f"{workspace_state_key(db_path)}.sha256"
 
+def _deferred_marker_path(db_path: Path) -> Path:
+    return project_sql_state_dir() / f"{workspace_state_key(db_path)}.deferred"
+
+def has_deferred_sql_pending(db_path: Path) -> bool:
+    """Indica se há escritas em .agents/project.db pendentes de exportação para .agents/project.sql."""
+    return _deferred_marker_path(db_path).is_file()
+
+def mark_deferred_sql_pending(db_path: Path) -> None:
+    """Registra em $PLUGIN_DATA que .agents/project.db possui alterações diferidas ainda não exportadas."""
+    marker = _deferred_marker_path(db_path)
+    if not marker.is_file():
+        _atomic_write_text(marker, "1\n")
+    _invalidate_sync_cache(db_path)
+
+def clear_deferred_sql_pending(db_path: Path) -> None:
+    """Remove marcador de exportação diferida após sincronizar ou reconstruir .agents/project.sql."""
+    marker = _deferred_marker_path(db_path)
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            marker.unlink(missing_ok=True)
+            break
+        except PermissionError:
+            if attempt >= _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_BACKOFF_SEC)
+    _invalidate_sync_cache(db_path)
+
 def _atomic_write_text(target: Path, text: str) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
@@ -97,7 +135,7 @@ def _atomic_write_text(target: Path, text: str) -> None:
 def record_applied_sql_sha256(db_path: Path, sql_path: Path) -> None:
     """Persiste atomicamente em $PLUGIN_DATA o SHA-256 do .agents/project.sql sincronizado no .db."""
     if not sql_path.is_file() or not (digest := compute_sql_sha256(sql_path)): return
-    _atomic_write_text(_state_file_path(db_path), digest + "\n"); _invalidate_sync_cache(db_path)
+    _atomic_write_text(_state_file_path(db_path), digest + "\n"); clear_deferred_sql_pending(db_path)
 
 def read_applied_sql_sha256(db_path: Path) -> str:
     """Lê o último SHA-256 registrado em $PLUGIN_DATA para o workspace do db_path (ou '' se ausente)."""
@@ -198,7 +236,8 @@ def is_db_divergent_from_sql(
         if has_db: _raise_if_downgrade(_probe_db_user_version(db_path), None, expected_user_version)
         return False
     if not has_db: _raise_if_downgrade(None, _probe_sql_user_version(sql_path), expected_user_version); return True
-    cache_key = _sync_check_cache_key(db_path, sql_path, expected_user_version)
+    deferred_pending = has_deferred_sql_pending(db_path)
+    cache_key = _sync_check_cache_key(db_path, sql_path, expected_user_version, deferred_pending)
     if cache_key is not None and cache_key in _SYNC_CHECK_CACHE: return _SYNC_CHECK_CACHE[cache_key]
     sql_ver = _probe_sql_user_version(sql_path); _raise_if_downgrade(None, sql_ver, expected_user_version)
     try:
@@ -214,13 +253,17 @@ def is_db_divergent_from_sql(
     except SchemaDowngradeError: raise
     except (sqlite3.Error, OSError, ValueError) as exc:
         _LOGGER.debug("Divergência estrutural ou erro ao inspecionar '%s': %s", db_path.name, exc); return True
-    applied_sha = read_applied_sql_sha256(db_path)
-    if applied_sha and applied_sha != compute_sql_sha256(sql_path): return True
+    if not deferred_pending:
+        applied_sha = read_applied_sql_sha256(db_path)
+        if applied_sha and applied_sha != compute_sql_sha256(sql_path): return True
     if cache_key is not None: _remember_sync_ok(cache_key)
     return False
 
+def _should_repair_by_mtime(db_path: Path, sql_path: Path, check_sql_mtime: bool) -> bool:
+    return check_sql_mtime and not has_deferred_sql_pending(db_path) and _sql_is_newer(db_path, sql_path)
+
 def _needs_repair(db_path: Path, sql_path: Path, expected_user_version: int, *, check_sql_mtime: bool) -> bool:
-    return (check_sql_mtime and _sql_is_newer(db_path, sql_path)) or is_db_divergent_from_sql(db_path, sql_path, expected_user_version)
+    return _should_repair_by_mtime(db_path, sql_path, check_sql_mtime) or is_db_divergent_from_sql(db_path, sql_path, expected_user_version)
 
 def ensure_schema_synced_with_repair(
     db_path: Path, sql_path: Path, expected_user_version: int = PROJECT_DB_USER_VERSION,
@@ -238,7 +281,7 @@ def ensure_schema_synced_with_repair(
             return False
         _invalidate_sync_cache(db_path)
         checked_in_lock = False
-        if not force and not (check_sql_mtime and _sql_is_newer(db_path, sql_path)):
+        if not force and not _should_repair_by_mtime(db_path, sql_path, check_sql_mtime):
             if not is_db_divergent_from_sql(db_path, sql_path, expected_user_version): return False
             checked_in_lock = True
         if not checked_in_lock: assert_no_schema_downgrade(db_path, sql_path, expected_user_version)
