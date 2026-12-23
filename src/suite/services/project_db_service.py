@@ -4,20 +4,24 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 from suite.adapters.module_scanner_adapter import normalize_project_roots, scan_disk_modules
+from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.project_db_write_adapter import ProjectDbWriteAdapter
 from suite.adapters.project_legacy_scanner_adapter import (
     collect_legacy_project_artifacts,
     retire_legacy_paths,
 )
-from suite.adapters.repo_root_adapter import is_secondary_git_worktree
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree, resolve_project_store_root
 from suite.adapters.review_verification_adapter import (
     upsert_criterion_atomic,
     upsert_spec_with_vision_links,
 )
+from suite.adapters.silent_subprocess_adapter import run_silent
+from suite.adapters.verification_state_adapter import read_git_head_sha
 from suite.policies.sensitive_path_policy import normalize_sensitive_paths
 from suite.services.task_workspace_service import save_feature_tasks
 
@@ -175,11 +179,51 @@ def _parse_module_summaries(raw: Any) -> dict[str, str] | None:
     return result
 
 
+def _collect_worktree_changed_paths(workspace: str) -> set[str] | None:
+    """Coleta caminhos relativos alterados/novos no worktree (merge-base..HEAD + working tree)."""
+    ws_dir = os.path.realpath(os.path.abspath(os.path.expanduser(str(workspace or "."))))
+    git_base = ["git", "-c", "core.quotepath=false", "-C", ws_dir]
+    changed: set[str] = set()
+    try:
+        main_root = resolve_project_store_root(workspace, prefer_canonical=True)
+        main_head = read_git_head_sha(main_root)
+        if not main_head:
+            append_diagnostic_log("project_sync_modules", f"HEAD principal indisponível para worktree {ws_dir}")
+            return None
+        mb_proc = run_silent([*git_base, "merge-base", main_head, "HEAD"], timeout=10.0)
+        mb_sha = mb_proc.stdout.strip()
+        if mb_proc.returncode != 0 or len(mb_sha) != 40 or any(c not in "0123456789abcdefABCDEF" for c in mb_sha):
+            append_diagnostic_log("project_sync_modules", f"Falha git merge-base ({mb_proc.returncode}) em {ws_dir}: {mb_proc.stderr.strip() or mb_sha}")
+            return None
+        for cmd in (
+            [*git_base, "diff", "--name-only", f"{mb_sha}..HEAD"],
+            [*git_base, "diff", "--name-only", "HEAD"],
+            [*git_base, "diff", "--name-only", "--cached"],
+            [*git_base, "ls-files", "--others", "--exclude-standard"],
+        ):
+            proc = run_silent(cmd, timeout=10.0)
+            if proc.returncode != 0:
+                append_diagnostic_log("project_sync_modules", f"Falha git ({proc.returncode}) em {ws_dir}: {proc.stderr.strip()}")
+                return None
+            changed.update(n for ln in proc.stdout.splitlines() if (n := ln.replace("\\", "/").strip()))
+    except OSError as exc:
+        append_diagnostic_log("project_sync_modules", f"Erro OSError ao coletar diff do worktree {ws_dir}: {exc}")
+        return None
+    return changed
+
+
 def project_sync_modules(workspace: str = ".", *, summaries: dict[str, str] | str | None = None) -> dict[str, Any]:
     """Sincroniza módulos reais encontrados no disco com a tabela modules (incremental em worktree secundário)."""
     parsed_summaries = _parse_module_summaries(summaries)
-    prune_missing = not is_secondary_git_worktree(workspace)
-    return _WRITER.sync_modules(workspace, scan_disk_modules(workspace), summaries=parsed_summaries, prune_missing=prune_missing)
+    is_sec = is_secondary_git_worktree(workspace)
+    scoped_paths = _collect_worktree_changed_paths(workspace) if is_sec else None
+    return _WRITER.sync_modules(
+        workspace,
+        scan_disk_modules(workspace),
+        summaries=parsed_summaries,
+        prune_missing=not is_sec,
+        scoped_paths=scoped_paths,
+    )
 
 
 def project_upsert_note(

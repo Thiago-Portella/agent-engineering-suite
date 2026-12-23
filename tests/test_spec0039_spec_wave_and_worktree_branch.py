@@ -428,7 +428,7 @@ def test_spec_wave_workflow_isolated_failure_unapproved_and_fail_closed() -> Non
     # 4) Rejeições fail-closed antes de qualquer chamada a agent().
     def _ok_agent(_p: str, _kw: dict[str, Any]) -> dict[str, Any]: return {"status": "ok", "verified_ok": True, "reviews_approved": True, "summary": "ok"}
 
-    for bad in ({"workspace": "/repo", "max_parallel_specs": 4, "specs": [{"spec_id": "s1"}]}, {"workspace": "/repo", "specs": [{"spec_id": "s1", "depends_on_specs": ["s0"]}]}, {"workspace": "/repo", "specs": [{"spec_id": "s1", "target_globs": ["src/a/**"]}, {"spec_id": "s2", "target_globs": ["src/a/foo.py"]}]}, {"workspace": "/repo\nINJECT", "specs": [{"spec_id": "s1"}]}):
+    for bad in ({"workspace": "/repo", "check_db_deps": False, "max_parallel_specs": 4, "specs": [{"spec_id": "s1"}]}, {"workspace": "/repo", "check_db_deps": False, "specs": [{"spec_id": "s1", "depends_on_specs": ["s0"]}]}, {"workspace": "/repo", "check_db_deps": False, "specs": [{"spec_id": "s1", "target_globs": ["src/a/**"]}, {"spec_id": "s2", "target_globs": ["src/a/foo.py"]}]}, {"workspace": "/repo\nINJECT", "specs": [{"spec_id": "s1"}]}):
         with pytest.raises(ValueError): _exec_spec_wave(bad, _ok_agent)
 
     # 5) Dependência pendente vinda do DB bloqueia antes de provisionar worktree ou invocar agent().
@@ -451,6 +451,8 @@ def test_spec_wave_workflow_isolated_failure_unapproved_and_fail_closed() -> Non
         _exec_spec_wave({"workspace": "/repo", "specs": [{"spec_id": "s1"}]}, _ok_agent, call_tool_fn=lambda _t, p: {"ok": False, "error": ""} if "spec_dependencies" in str(p.get("sql") or "") else {"ok": True, "rows": []})
 
     invoked_without_tool: list[str] = []
-    for no_tool_args in ({"workspace": "/repo", "auto_worktree": True, "check_db_deps": False, "specs": [{"spec_id": "s1"}]}, {"workspace": "/repo", "auto_worktree": True, "check_db_deps": True, "specs": [{"spec_id": "s1"}]}, {"workspace": "/repo", "auto_worktree": False, "check_db_deps": True, "specs": [{"spec_id": "s1"}]}):
+    for no_tool_args in ({"workspace": "/repo", "auto_worktree": True, "check_db_deps": True, "specs": [{"spec_id": "s1"}]}, {"workspace": "/repo", "auto_worktree": False, "check_db_deps": True, "specs": [{"spec_id": "s1"}]}):
         with pytest.raises(RuntimeError): _exec_spec_wave(no_tool_args, lambda p, kw: invoked_without_tool.append(p) or _ok_agent(p, kw))
-    assert invoked_without_tool == []
+    ns_no_wt, calls_no_wt, _ = _exec_spec_wave({"workspace": "/repo", "auto_worktree": True, "check_db_deps": False, "specs": [{"spec_id": "s1"}]}, lambda p, kw: invoked_without_tool.append(p) or _ok_agent(p, kw))
+    assert calls_no_wt == [] and invoked_without_tool == []
+    assert ns_no_wt["result"]["ready_for_integration"] is False and [f["spec_id"] for f in ns_no_wt["result"]["failed"]] == ["s1"]

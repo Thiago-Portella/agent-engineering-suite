@@ -202,10 +202,11 @@ class ProjectDbWriteAdapter:
             res = self._upsert_gap_in_tx(conn, gap_id=gap_id, title=title, detail=detail, spec_id=spec_id, criterion_id=criterion_id, vision_item_id=vision_item_id, blocking=blocking, target_milestone=target_milestone, status=status, now=_utc_now())
         return {"ok": True, **res, **self._sql_meta(workspace)}
 
-    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None, *, export: bool = True, prune_missing: bool | None = None) -> dict[str, Any]:
+    def sync_modules(self, workspace: str | Path, scanned_modules: list[dict[str, Any]], summaries: dict[str, str] | None = None, *, export: bool = True, prune_missing: bool | None = None, scoped_paths: set[str] | frozenset[str] | None = None) -> dict[str, Any]:
         now = _utc_now()
         effective_prune = (not is_secondary_git_worktree(workspace)) if prune_missing is None else bool(prune_missing)
         norm_summaries = {k.replace("\\", "/").strip(): str(v).strip() for k, v in (summaries or {}).items()}
+        norm_scoped = {str(p).replace("\\", "/").strip() for p in scoped_paths if str(p).strip()} if scoped_paths is not None else None
         disk_entries: list[tuple[str, str, int, str | None]] = []
         disk_paths: set[str] = set()
         for item in scanned_modules:
@@ -218,10 +219,14 @@ class ProjectDbWriteAdapter:
             disk_entries.append((path, role, line_count, explicit))
             disk_paths.add(path)
         changed = False
+        synced_count = 0
         with self._write_tx(workspace, export=False) as conn:
             existing = {str(r["path"]): (str(r["role"]), str(r["summary"]), int(r["line_count"]), str(r["status"])) for r in conn.execute("SELECT path, role, summary, line_count, status FROM modules;").fetchall()}
             for path, role, line_count, explicit in disk_entries:
                 prev = existing.get(path)
+                if norm_scoped is not None and prev is not None and path not in norm_scoped:
+                    continue
+                synced_count += 1
                 summary = explicit if (explicit is not None and explicit != "") else (prev[1] if prev else "")
                 if prev == (role, summary, line_count, "active"):
                     continue
@@ -235,7 +240,7 @@ class ProjectDbWriteAdapter:
                 if conn.in_transaction:
                     conn.execute("COMMIT;")
                 self.core.export_deterministic_sql(workspace, conn=conn)
-        return {"ok": True, "synced": len(disk_entries), "removed": removed, "incremental": not effective_prune, **self._sql_meta(workspace)}
+        return {"ok": True, "synced": synced_count, "removed": removed, "incremental": not effective_prune, **self._sql_meta(workspace)}
 
     def upsert_note(self, workspace: str | Path, *, note_id: str, kind: str, topic: str, body: str, priority: str = "medium", path_globs: list[str] | tuple[str, ...] | str | None = None, export: bool = True) -> dict[str, Any]:
         nid, knd = validate_non_empty(note_id, "note_id"), validate_enum(kind, VALID_NOTE_KINDS, "kind")
