@@ -6,7 +6,7 @@ from contextlib import closing
 from typing import Any
 
 from suite.adapters.presence_store_adapter import (
-    ACTIVE_HEARTBEAT_TTL_SECONDS, IDLE_FILE_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, PresenceStoreAdapter,
+    ACTIVE_HEARTBEAT_TTL_SECONDS, IDLE_FILE_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, WORKFLOW_SPAWN_GRACE_SECONDS, _WF_ALL_SQL, PresenceStoreAdapter,
 )
 from suite.adapters.repo_root_adapter import canonicalize_fs_path, is_secondary_git_worktree
 
@@ -58,7 +58,7 @@ class PresenceGraphAdapter:
         with closing(self.store.connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                conn.execute("DELETE FROM subagent_spawns WHERE spawned_at < ? OR remaining_slots <= 0", (now_ts - SUBAGENT_GRACE_SECONDS * 2,))
+                conn.execute(f"DELETE FROM subagent_spawns WHERE remaining_slots <= 0 OR (agent_role IN {_WF_ALL_SQL} AND spawned_at < ?) OR (agent_role NOT IN {_WF_ALL_SQL} AND spawned_at < ?)", (now_ts - WORKFLOW_SPAWN_GRACE_SECONDS, now_ts - SUBAGENT_GRACE_SECONDS * 2))
                 conn.execute(
                     "INSERT INTO subagent_spawns (parent_id, root_session_id, agent_role, remaining_slots, repo_root, spawned_at) VALUES (?, ?, ?, ?, ?, ?)",
                     (parent_id, root_id, norm_role, safe_slots, repo_root, now_ts),
@@ -140,9 +140,9 @@ class PresenceGraphAdapter:
                     seen.add(low)
                     cands.append(cand)
             for sp in conn.execute(
-                "SELECT parent_id, root_session_id FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND spawned_at <= ? "
-                "AND remaining_slots > 0 AND agent_role IN ('orchestrator', 'sub_orchestrator_wf') ORDER BY spawned_at DESC",
-                (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, max_spawn_ts),
+                "SELECT parent_id, root_session_id FROM subagent_spawns WHERE repo_root = ? AND spawned_at <= ? AND remaining_slots > 0 "
+                "AND ((agent_role = 'sub_orchestrator_wf' AND spawned_at >= ?) OR (agent_role = 'orchestrator' AND spawned_at >= ?)) ORDER BY spawned_at DESC",
+                (repo_root, max_spawn_ts, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS, now_ts - SUBAGENT_GRACE_SECONDS),
             ).fetchall():
                 _add(sp["parent_id"])
                 _add(sp["root_session_id"])

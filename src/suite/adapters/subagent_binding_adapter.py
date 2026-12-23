@@ -131,6 +131,7 @@ def query_reconciliation_context(
     *,
     spawn_grace_sec: float,
     heartbeat_ttl_sec: float,
+    workflow_grace_sec: float = 1800.0,
 ) -> tuple[bool, str, str, list[str]]:
     """Retorna (has_specific_direct, existing_role, existing_root, candidate_parents[:6]) sem I/O em sessões estabelecidas."""
     clean_conv = (conversation_id or "").strip()
@@ -164,12 +165,13 @@ def query_reconciliation_context(
             seen.add(low)
             candidates.append(cand)
 
-    spawn_cutoff = now_ts - spawn_grace_sec
+    spawn_cutoff, wf_cutoff = now_ts - spawn_grace_sec, now_ts - workflow_grace_sec
+    wf_filter = "((agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm', 'sub_orchestrator_wf') AND spawned_at >= ?) OR spawned_at >= ?)"
     if root_low == conv_low and (existing_role == "main" or (existing_role == "orchestrator" and bool(existing_parent))):
         for sp in conn.execute(
             "SELECT parent_id, root_session_id FROM subagent_spawns "
-            "WHERE repo_root = ? AND spawned_at >= ? AND spawned_at <= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
-            (repo_root, spawn_cutoff, existing_started + 5.0),
+            f"WHERE repo_root = ? AND {wf_filter} AND spawned_at <= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
+            (repo_root, wf_cutoff, spawn_cutoff, existing_started + 5.0),
         ).fetchall():
             _add(sp["parent_id"])
             _add(sp["root_session_id"])
@@ -179,8 +181,8 @@ def query_reconciliation_context(
         _add(existing_root)
         for sp in conn.execute(
             "SELECT parent_id, root_session_id FROM subagent_spawns "
-            "WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 ORDER BY spawned_at DESC",
-            (repo_root, spawn_cutoff),
+            f"WHERE repo_root = ? AND {wf_filter} AND remaining_slots > 0 ORDER BY spawned_at DESC",
+            (repo_root, wf_cutoff, spawn_cutoff),
         ).fetchall():
             _add(sp["parent_id"])
             _add(sp["root_session_id"])

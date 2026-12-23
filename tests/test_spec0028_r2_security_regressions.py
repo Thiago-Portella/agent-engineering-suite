@@ -231,7 +231,12 @@ def test_r2_gap3_main_hotpath_zero_io_and_established_session_anti_hijack(
     for sid in ("m-spawn", "m-edit", "m-orch", "m-child", "m-own-sp", "m-zero-flags", "m-skew", "m-old"):
         mstore.upsert_session(sid, repo, repo, "m", "t", "ACTIVE", m_t0)
     with closing(mstore.connect()) as conn:
-        conn.execute("INSERT INTO subagent_spawns (parent_id, root_session_id, agent_role, remaining_slots, repo_root, spawned_at) VALUES ('peer-spawn', 'peer-spawn', 'subagent', 4, ?, ?), ('peer-expired', 'peer-expired', 'subagent', 4, ?, ?), ('m-own-sp', 'm-own-sp', 'coder', 1, ?, ?);", (repo, m_t0 - 1.0, repo, now - 130.0, repo, now))
+        conn.execute(
+            "INSERT INTO subagent_spawns (parent_id, root_session_id, agent_role, remaining_slots, repo_root, spawned_at) "
+            "VALUES ('peer-spawn', 'peer-spawn', 'subagent', 4, ?, ?), ('peer-expired', 'peer-expired', 'subagent', 4, ?, ?), "
+            "('peer-expired-coder', 'peer-expired-coder', 'coder', 1, ?, ?), ('m-own-sp', 'm-own-sp', 'coder', 1, ?, ?);",
+            (repo, m_t0 - 1.0, repo, now - 1810.0, repo, now - 130.0, repo, now),
+        )
         conn.execute("INSERT INTO session_runtime_flags (root_session_id, explicit_orchestrator, has_spawned_subagent, has_direct_edit) VALUES ('m-spawn', 0, 1, 0), ('m-edit', 0, 0, 1), ('m-orch', 1, 0, 0), ('m-zero-flags', 0, 0, 0);")
         conn.execute("INSERT INTO agent_sessions (conversation_id, root_session_id, agent_role, repo_root, workspace_path, model_name, current_task, status, started_at, last_heartbeat_at) VALUES ('child-of-m', 'm-child', 'coder', ?, ?, 'm', '', 'ACTIVE', ?, ?), ('ch-gen', 'parent-x', 'subagent', ?, ?, 'm', '', 'ACTIVE', ?, ?), ('ch-spec', 'parent-x', 'coder', ?, ?, 'm', '', 'ACTIVE', ?, ?);", (repo, repo, now, now, repo, repo, now, now, repo, repo, now, now))
         conn.commit()

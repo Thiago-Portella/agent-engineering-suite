@@ -12,7 +12,9 @@ from suite.policies.agent_gate_policy import GENERIC_SPAWN_ROLES, is_top_level_a
 
 _LOGGER = logging.getLogger(__name__)
 PRESENCE_SCHEMA_VERSION = 5
-ACTIVE_HEARTBEAT_TTL_SECONDS, IDLE_FILE_TTL_SECONDS, SUBAGENT_GRACE_SECONDS = 180.0, 1200.0, 120.0
+ACTIVE_HEARTBEAT_TTL_SECONDS, IDLE_FILE_TTL_SECONDS, SUBAGENT_GRACE_SECONDS, WORKFLOW_SPAWN_GRACE_SECONDS = 180.0, 1200.0, 120.0, 1800.0
+_WF_POOL_SQL = "('', 'main', 'subagent', 'run_workflow', 'swarm')"
+_WF_ALL_SQL = "('', 'main', 'subagent', 'run_workflow', 'swarm', 'sub_orchestrator_wf')"
 _DbStatKey = tuple[str, int, int, int, int]
 _INITIALIZED_DBS: set[_DbStatKey] = set()
 
@@ -115,7 +117,7 @@ class PresenceStoreAdapter:
 
     def _consume_sub_orchestrator_spawn(self, conn: sqlite3.Connection, conv_id: str, repo_root: str, now_ts: float, *, roles: tuple[str, ...], prefer_role: str = "") -> str:
         ph = ",".join("?" for _ in roles)
-        rows = conn.execute(f"SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND root_session_id != ? AND remaining_slots > 0 AND agent_role IN ({ph}) ORDER BY CASE WHEN agent_role = ? THEN 0 ELSE 1 END ASC, spawned_at ASC", (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, conv_id, conv_id, *roles, prefer_role)).fetchall()
+        rows = conn.execute(f"SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND ((agent_role = 'sub_orchestrator_wf' AND spawned_at >= ?) OR (agent_role != 'sub_orchestrator_wf' AND spawned_at >= ?)) AND parent_id != ? AND root_session_id != ? AND remaining_slots > 0 AND agent_role IN ({ph}) ORDER BY CASE WHEN agent_role = ? THEN 0 ELSE 1 END ASC, spawned_at ASC", (repo_root, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS, now_ts - SUBAGENT_GRACE_SECONDS, conv_id, conv_id, *roles, prefer_role)).fetchall()
         for row in rows:
             if not self._is_depth1_session(conn, str(row["root_session_id"] or row["parent_id"])):
                 return self._consume_spawn_slot(conn, row)
@@ -123,7 +125,7 @@ class PresenceStoreAdapter:
 
     def _try_promote_detached_sub_orchestrator(self, conn: sqlite3.Connection, conv_id: str, repo_root: str, now_ts: float, norm_explicit: str, *, is_workflow_child: bool) -> str:
         if is_workflow_child and (norm_explicit in GENERIC_SPAWN_ROLES or norm_explicit == "orchestrator"):
-            if norm_explicit != "orchestrator" and conn.execute("SELECT 1 FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 AND agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm') LIMIT 1", (repo_root, now_ts - SUBAGENT_GRACE_SECONDS)).fetchone() is not None:
+            if norm_explicit != "orchestrator" and conn.execute(f"SELECT 1 FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 AND agent_role IN {_WF_POOL_SQL} LIMIT 1", (repo_root, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS)).fetchone() is not None:
                 return ""
             roles = ("orchestrator", "sub_orchestrator_wf") if norm_explicit == "orchestrator" else ("sub_orchestrator_wf",)
             return self._consume_sub_orchestrator_spawn(conn, conv_id, repo_root, now_ts, roles=roles, prefer_role="sub_orchestrator_wf")
@@ -132,7 +134,7 @@ class PresenceStoreAdapter:
         return ""
 
     def _find_root_from_spawn_or_tree(self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float) -> str:
-        spawn = conn.execute("SELECT parent_id, root_session_id FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 AND agent_role != 'sub_orchestrator_wf' ORDER BY spawned_at ASC LIMIT 1", (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, conversation_id)).fetchone()
+        spawn = conn.execute(f"SELECT parent_id, root_session_id FROM subagent_spawns WHERE repo_root = ? AND ((agent_role IN {_WF_POOL_SQL} AND spawned_at >= ?) OR spawned_at >= ?) AND parent_id != ? AND remaining_slots > 0 AND agent_role != 'sub_orchestrator_wf' ORDER BY spawned_at ASC LIMIT 1", (repo_root, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS, now_ts - SUBAGENT_GRACE_SECONDS, conversation_id)).fetchone()
         if spawn is not None:
             return str(spawn["root_session_id"] or spawn["parent_id"])
         top_active = conn.execute("SELECT DISTINCT root_session_id FROM agent_sessions WHERE repo_root = ? AND conversation_id != ? AND status = 'ACTIVE' AND last_heartbeat_at >= ? AND current_task != ''", (repo_root, conversation_id, now_ts - ACTIVE_HEARTBEAT_TTL_SECONDS)).fetchall()
@@ -140,7 +142,7 @@ class PresenceStoreAdapter:
 
     def _consume_generic_workflow_spawn(self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, now_ts: float, *, forbid_depth1_parent: bool = False) -> tuple[str, str] | None:
         order_sql = "spawned_at ASC" if forbid_depth1_parent else "CASE WHEN agent_role = 'sub_orchestrator_wf' THEN 1 ELSE 0 END ASC, spawned_at ASC"
-        rows = conn.execute(f"SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND root_session_id != ? AND remaining_slots > 0 AND agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm', 'sub_orchestrator_wf') ORDER BY {order_sql}", (repo_root, now_ts - SUBAGENT_GRACE_SECONDS, conversation_id, conversation_id)).fetchall()
+        rows = conn.execute(f"SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND root_session_id != ? AND remaining_slots > 0 AND agent_role IN {_WF_ALL_SQL} ORDER BY {order_sql}", (repo_root, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS, conversation_id, conversation_id)).fetchall()
         for row in rows:
             cand_root = str(row["root_session_id"] or row["parent_id"])
             is_sub_wf = str(row["agent_role"] or "").strip().lower() == "sub_orchestrator_wf"
@@ -153,19 +155,19 @@ class PresenceStoreAdapter:
             return root_id, ("subagent" if raw_role == "main" else raw_role)
         return None
 
-    def _consume_spawn_for_direct_binding(self, conn: sqlite3.Connection, direct_root: str, resolved_role: str, repo_root: str, cutoff: float, *, is_workflow_child: bool) -> None:
+    def _consume_spawn_for_direct_binding(self, conn: sqlite3.Connection, direct_root: str, resolved_role: str, repo_root: str, cutoff: float, wf_cutoff: float, *, is_workflow_child: bool) -> None:
         matched = conn.execute("SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 AND (root_session_id = ? OR parent_id = ?) AND agent_role = ? ORDER BY spawned_at ASC LIMIT 1", (repo_root, cutoff, direct_root, direct_root, resolved_role)).fetchone()
         if matched is None and is_workflow_child:
-            matched = conn.execute("SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 AND (root_session_id = ? OR parent_id = ?) AND agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm', 'sub_orchestrator_wf') ORDER BY spawned_at ASC LIMIT 1", (repo_root, cutoff, direct_root, direct_root)).fetchone()
+            matched = conn.execute(f"SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND remaining_slots > 0 AND (root_session_id = ? OR parent_id = ?) AND agent_role IN {_WF_ALL_SQL} ORDER BY spawned_at ASC LIMIT 1", (repo_root, wf_cutoff, direct_root, direct_root)).fetchone()
         if matched is not None: self._consume_spawn_slot(conn, matched)
 
     def _resolve_root_and_role_for_new_session(self, conn: sqlite3.Connection, conversation_id: str, repo_root: str, current_task: str, now_ts: float, explicit_role: str = "", *, is_workflow_child: bool = False) -> tuple[str, str, str]:
         norm_explicit = normalize_agent_role(explicit_role) if (explicit_role or "").strip() else ""
-        cutoff = now_ts - SUBAGENT_GRACE_SECONDS
+        cutoff, wf_cutoff = now_ts - SUBAGENT_GRACE_SECONDS, now_ts - WORKFLOW_SPAWN_GRACE_SECONDS
         if (direct := lookup_binding(conn, conversation_id)) is not None:
             resolved_role = resolve_preserved_role(norm_explicit, direct[1])
             if direct[0] != conversation_id:
-                self._consume_spawn_for_direct_binding(conn, direct[0], resolved_role, repo_root, cutoff, is_workflow_child=is_workflow_child)
+                self._consume_spawn_for_direct_binding(conn, direct[0], resolved_role, repo_root, cutoff, wf_cutoff, is_workflow_child=is_workflow_child)
                 if resolved_role == "orchestrator" and not self._is_depth1_session(conn, direct[0]):
                     return conversation_id, "orchestrator", direct[0]
             return direct[0], resolved_role, ""
@@ -181,14 +183,14 @@ class PresenceStoreAdapter:
                         return conversation_id, "orchestrator", parent_root
             return conversation_id, norm_explicit, ""
         if norm_explicit not in GENERIC_SPAWN_ROLES:
-            matched = conn.execute("SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 AND (agent_role = ? OR agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm')) ORDER BY CASE WHEN agent_role = ? THEN 0 ELSE 1 END ASC, spawned_at ASC LIMIT 1", (repo_root, cutoff, conversation_id, norm_explicit, norm_explicit)).fetchone()
+            matched = conn.execute(f"SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND parent_id != ? AND remaining_slots > 0 AND ((agent_role = ? AND spawned_at >= ?) OR (agent_role IN {_WF_POOL_SQL} AND spawned_at >= ?)) ORDER BY CASE WHEN agent_role = ? THEN 0 ELSE 1 END ASC, spawned_at ASC LIMIT 1", (repo_root, conversation_id, norm_explicit, cutoff, wf_cutoff, norm_explicit)).fetchone()
             root_id = self._consume_spawn_slot(conn, matched) if matched is not None else self._find_root_from_spawn_or_tree(conn, conversation_id, repo_root, now_ts)
             return root_id, norm_explicit, ""
         if is_workflow_child and (wf_match := self._consume_generic_workflow_spawn(conn, conversation_id, repo_root, now_ts)) is not None:
             return (conversation_id, "orchestrator", wf_match[0]) if wf_match[1] == "orchestrator" else (wf_match[0], wf_match[1], "")
         if current_task:
             return conversation_id, "main", ""
-        spawn = conn.execute("SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND spawned_at >= ? AND parent_id != ? AND remaining_slots > 0 AND agent_role != 'sub_orchestrator_wf' ORDER BY CASE WHEN agent_role IN ('', 'main', 'subagent', 'run_workflow', 'swarm') THEN 1 ELSE 0 END ASC, spawned_at ASC LIMIT 1", (repo_root, cutoff, conversation_id)).fetchone()
+        spawn = conn.execute(f"SELECT rowid, parent_id, root_session_id, agent_role, remaining_slots FROM subagent_spawns WHERE repo_root = ? AND ((agent_role IN {_WF_POOL_SQL} AND spawned_at >= ?) OR spawned_at >= ?) AND parent_id != ? AND remaining_slots > 0 AND agent_role != 'sub_orchestrator_wf' ORDER BY CASE WHEN agent_role IN {_WF_POOL_SQL} THEN 1 ELSE 0 END ASC, spawned_at ASC LIMIT 1", (repo_root, wf_cutoff, cutoff, conversation_id)).fetchone()
         if spawn is not None:
             sp_role = normalize_agent_role(spawn["agent_role"])
             if sp_role == "orchestrator":
@@ -288,7 +290,7 @@ class PresenceStoreAdapter:
                 p_repo, p_ws = (str(p_row["repo_root"]), str(p_row["workspace_path"])) if p_row else ("", "")
                 req_repo, req_ws = (repo_root or "").strip(), (workspace_path or "").strip()
                 conn.execute("DELETE FROM subagent_direct_bindings WHERE child_conversation_id = ?", (clean_child,))
-                if not ex_parent and (orch_sp := conn.execute("SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE (root_session_id = ? OR parent_id = ?) AND spawned_at >= ? AND remaining_slots > 0 AND agent_role IN ('orchestrator', 'sub_orchestrator_wf') ORDER BY CASE WHEN agent_role = 'orchestrator' THEN 0 ELSE 1 END ASC, spawned_at ASC LIMIT 1", (parent_root, clean_parent, ts - SUBAGENT_GRACE_SECONDS)).fetchone()) is not None:
+                if not ex_parent and (orch_sp := conn.execute("SELECT rowid, parent_id, root_session_id, remaining_slots FROM subagent_spawns WHERE (root_session_id = ? OR parent_id = ?) AND ((agent_role = 'sub_orchestrator_wf' AND spawned_at >= ?) OR (agent_role = 'orchestrator' AND spawned_at >= ?)) AND remaining_slots > 0 ORDER BY CASE WHEN agent_role = 'orchestrator' THEN 0 ELSE 1 END ASC, spawned_at ASC LIMIT 1", (parent_root, clean_parent, ts - WORKFLOW_SPAWN_GRACE_SECONDS, ts - SUBAGENT_GRACE_SECONDS)).fetchone()) is not None:
                     self._consume_spawn_slot(conn, orch_sp)
                 if existing is not None:
                     conn.execute("UPDATE agent_sessions SET root_session_id = ?, parent_root_id = ?, agent_role = 'orchestrator', repo_root = ?, workspace_path = ?, last_heartbeat_at = ? WHERE conversation_id = ?", (clean_child, parent_root, req_repo or existing["repo_root"] or p_repo, req_ws or existing["workspace_path"] or p_ws, ts, clean_child))
@@ -311,7 +313,7 @@ class PresenceStoreAdapter:
     def get_reconciliation_context(self, conversation_id: str, repo_root: str, now_ts: float) -> tuple[bool, str, str, list[str]]:
         """Retorna (has_specific_direct, existing_role, existing_root, candidate_parents[:6]) em 1 conexão."""
         with closing(self.connect()) as conn:
-            return query_reconciliation_context(conn, conversation_id, repo_root, now_ts, spawn_grace_sec=SUBAGENT_GRACE_SECONDS, heartbeat_ttl_sec=ACTIVE_HEARTBEAT_TTL_SECONDS)
+            return query_reconciliation_context(conn, conversation_id, repo_root, now_ts, spawn_grace_sec=SUBAGENT_GRACE_SECONDS, heartbeat_ttl_sec=ACTIVE_HEARTBEAT_TTL_SECONDS, workflow_grace_sec=WORKFLOW_SPAWN_GRACE_SECONDS)
 
     def get_session_identity(self, conversation_id: str) -> tuple[str, str]:
         """Retorna (root_session_id, agent_role) reconciliando subagent_direct_bindings e agent_sessions."""
