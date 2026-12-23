@@ -11,7 +11,7 @@ from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.repo_root_adapter import resolve_repo_root
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
-from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_project_venv_python, resolve_project_venv_python, sanitize_env_path
+from suite.adapters.verify_command_adapter import guard_executable_not_in_workspace, is_trusted_workspace_venv_python, resolve_project_venv_python, sanitize_env_path
 from suite.policies.code_hygiene_policy import is_test_code_file
 from suite.policies.mutation_policy import generate_single_ast_mutants
 from suite.policies.mutation_scope_policy import (
@@ -265,7 +265,7 @@ def run_isolated_mutation_trial(
     exe_p = Path(argv[0]) if argv else None
     safe_exe = exe_p is not None and exe_p.is_absolute() and (
         (not exe_p.resolve(strict=False).is_relative_to(run_cwd) and not exe_p.parent.resolve(strict=False).is_relative_to(run_cwd))
-        or is_trusted_project_venv_python(exe_p, run_cwd)
+        or is_trusted_workspace_venv_python(exe_p, run_cwd)
     )
     py_prefix_dirs = (str(exe_p.parent), *(str(exe_p.parent / s) for s in ("Scripts", "bin") if (exe_p.parent / s).is_dir())) if safe_exe else ()
     base_env["PATH"] = sanitize_env_path(run_cwd, prepend_dirs=py_prefix_dirs)
@@ -275,6 +275,23 @@ def run_isolated_mutation_trial(
     effective_runner, target_names = runner or run_silent, derive_target_module_names(target_path, run_cwd)
     early_stop = bool(fast) if stop_on_first_survivor is None else bool(stop_on_first_survivor)
     pass_env, stop_event, orig_py_path = _runner_accepts_env(effective_runner), threading.Event(), base_env.get("PYTHONPATH", "")
+    baseline_lock, baseline_err_box = threading.Lock(), []
+
+    def _check_baseline_error() -> str:
+        with baseline_lock:
+            if baseline_err_box: return baseline_err_box[0]
+            with tempfile.TemporaryDirectory(prefix="suite_mut_base_") as bdir:
+                b_root = Path(bdir)
+                b_hyp = b_root / "hyp"
+                b_hyp.mkdir(parents=True, exist_ok=True)
+                b_env = {**base_env, "COVERAGE_FILE": str(b_root / ".coverage"), "HYPOTHESIS_STORAGE_DIRECTORY": str(b_hyp)}
+                try:
+                    bproc = effective_runner(argv, cwd=run_cwd, env=b_env, timeout=float(timeout_sec)) if pass_env else effective_runner(argv, cwd=run_cwd, timeout=float(timeout_sec))
+                    err = f"pytest falhou na coleta/ambiente mesmo sem mutação (exit {bproc.returncode})" if bproc.returncode != 0 else ""
+                except OSError as exc:
+                    err = f"pytest baseline falhou (sem mutação): {exc}"
+            baseline_err_box.append(err)
+            return err
 
     def _run_one(mutant: dict[str, Any]) -> tuple[str, dict[str, Any] | str]:
         if stop_event.is_set(): return ("skipped", "")
@@ -296,6 +313,8 @@ def run_isolated_mutation_trial(
         if _is_pytest_argv(argv) and proc.returncode in (3, 4, 5):
             stop_event.set()
             return ("error", f"pytest falhou sem executar testes (exit {proc.returncode})")
+        if _is_pytest_argv(argv) and proc.returncode == 2:
+            if base_err := _check_baseline_error(): stop_event.set(); return ("error", base_err)
         return ("killed", {})
 
     survived, killed, executed, error_msg = [], 0, 0, ""

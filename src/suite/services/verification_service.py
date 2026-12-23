@@ -9,7 +9,7 @@ from suite.adapters.integration_merge_adapter import assess_topo_integration_mer
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.presence_store_adapter import PresenceStoreAdapter
 from suite.adapters.project_scale_config_adapter import load_project_scale_config, resolve_workspace_relative_path
-from suite.adapters.repo_root_adapter import canonicalize_fs_path, detect_workspace_stack, is_artifact_path, is_secondary_git_worktree, resolve_repo_root, resolve_touched_repo_root
+from suite.adapters.repo_root_adapter import canonicalize_fs_path, detect_workspace_stack, find_git_toplevel_fast, is_artifact_path, is_secondary_git_worktree, resolve_repo_root, resolve_touched_repo_root
 from suite.adapters.tmp_workspace_adapter import resolve_workspace_target_path
 from suite.adapters.tree_sitter_adapter import summarize_polyglot_syntax
 from suite.adapters.verification_state_adapter import _collect_workspace_test_map, inspect_git_head_transition_code_files, inspect_git_modified_code_files, read_git_head_sha, read_target_file_snapshot
@@ -25,9 +25,7 @@ from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.stack_command_policy import is_full_verification_command, suggest_verification_command
 from suite.policies.test_rigor_policy import collect_python_file_warnings, find_untested_modules_ast
 from suite.services.project_gate_service import evaluate_project_stop_gate, read_project_sensitive_paths
-from suite.services.review_certification_service import (
-    collect_candidate_code_files, collect_prod_candidate_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check,
-)
+from suite.services.review_certification_service import collect_candidate_code_files, collect_prod_candidate_files, collect_shell_watch_files, group_disk_violations, run_incremental_mutation_check
 
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "write_to_file", "create_file", "replace_file_content", "multi_replace_file_content"})
 ASYNC_WAIT_TOOLS = frozenset({"schedule", "invoke_subagent", "run_workflow", "swarm", "ask_question"})
@@ -102,19 +100,21 @@ def check_file_gates(file_path: str, content: str | None = None, is_new_file: bo
     new_flag = (not exists) if is_new_file is None else is_new_file
     if ws_str:
         repo_root, ws_canon = resolve_repo_root([ws_str])
+        scan_root = ws_str
         rel_path = _rel(file_path, ws_canon, repo_root)
         exempt_globs = _load_exempt_globs(ws_str, repo_root)
     else:
         repo_root, _ = resolve_repo_root([file_path])
-        rel_path = _rel(file_path, None, repo_root)
-        exempt_globs = _load_exempt_globs(repo_root)
+        scan_root = find_git_toplevel_fast(file_path) or repo_root
+        rel_path = _rel(file_path, scan_root, repo_root)
+        exempt_globs = _load_exempt_globs(scan_root, repo_root)
     syntax_summary = summarize_polyglot_syntax(rel_path, effective_text)
     old_syn = summarize_polyglot_syntax(rel_path, disk_text) if exists and disk_text else None
     violations = validate_code_hygiene(
         rel_path, effective_text, is_new_file=new_flag, existing_content=disk_text if exists else "",
         syntax_summary=syntax_summary, existing_syntax_summary=old_syn, exempt_globs=exempt_globs,
     )
-    warnings = _untested_module_warnings(rel_path, disk_target, ws_str or repo_root) if (exists or content is not None) else []
+    warnings = _untested_module_warnings(rel_path, disk_target, scan_root) if (exists or content is not None) else []
     if extract_stem_and_suffix(rel_path)[1] == ".py":
         warnings.extend(collect_python_file_warnings(effective_text, is_test_file=is_test_code_file(rel_path)))
     return {"ok": len(violations) == 0, "file_path": file_path, "violations": violations, "warnings": warnings}

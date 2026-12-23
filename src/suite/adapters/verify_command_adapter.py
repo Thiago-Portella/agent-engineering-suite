@@ -11,6 +11,7 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter, SchemaDowngradeError
+from suite.adapters.repo_root_adapter import is_secondary_git_worktree, resolve_project_store_root
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable
 from suite.policies.smoke_execution_policy import validate_smoke_cmd_tokens
 from suite.policies.verify_command_policy import validate_static_cmd_tokens, validate_verify_cmd_tokens
@@ -23,16 +24,12 @@ _WIN_DEFAULT_PATHEXT = (".exe", ".cmd", ".bat", ".com")
 _TRUSTED_NODE_BINS = frozenset({"tsc", "eslint"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _PYVENV_CFG_MAX_BYTES = 8192
-_VENV_ROOT_NAMES = (".venv", "venv")
-_VENV_BIN_DIRS = ("Scripts", "bin")
-_VENV_PY_NAMES_NT = frozenset({"python.exe"})
-_VENV_PY_NAMES_POSIX = frozenset({"python", "python3"})
-
+_VENV_ROOT_NAMES, _VENV_BIN_DIRS = (".venv", "venv"), ("Scripts", "bin")
+_VENV_PY_NAMES_NT, _VENV_PY_NAMES_POSIX = frozenset({"python.exe"}), frozenset({"python", "python3"})
 
 def is_shutil_which_patched() -> bool:
     """Indica se shutil.which foi substituído em runtime (ex.: monkeypatch de teste)."""
     return shutil.which is not _ORIG_SHUTIL_WHICH
-
 
 def find_python_sibling_tool(tool_name: str) -> str | None:
     """Resolve executável irmão do Python gerenciado (py_dir, Scripts/ ou bin/)."""
@@ -47,7 +44,6 @@ def find_python_sibling_tool(tool_name: str) -> str | None:
                 if (cand := base_dir / cand_name).is_file(): return str(cand)
     return None
 
-
 def split_command_tokens(raw_cmd: str) -> list[str]:
     """Tokeniza comando sem shell preservando argumentos entre aspas no Windows e POSIX."""
     tokens = shlex.split(raw_cmd, posix=(os.name != "nt"))
@@ -55,7 +51,6 @@ def split_command_tokens(raw_cmd: str) -> list[str]:
         # No Windows com posix=False, shlex preserva aspas externas nos argumentos.
         return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in {'"', "'"} else t for t in tokens]
     return tokens
-
 
 def _norm_str(path: str | Path) -> str:
     norm = os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
@@ -179,7 +174,6 @@ def _is_symlink_or_reparse(path: Path) -> bool:
         return True
     return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
-
 def _read_valid_pyvenv_home(venv_root: Path) -> tuple[bool, Path | None]:
     """Valida pyvenv.cfg PEP 405 e extrai diretório home absoluto não-UNC/não-symlink quando válido."""
     cfg = venv_root / "pyvenv.cfg"
@@ -249,24 +243,32 @@ def is_trusted_project_venv_python(exe_path: Path, ws_root: Path) -> bool:
         append_diagnostic_log("verify_command", f"Falha ao validar Python .venv '{exe_path}': {exc}")
         return False
 
+def _venv_search_roots(ws_res: Path) -> tuple[Path, ...]:
+    """Retorna ws_res e, em worktree Git secundário, a raiz do repositório principal."""
+    if not is_secondary_git_worktree(ws_res): return (ws_res,)
+    main_res = Path(resolve_project_store_root(ws_res, prefer_canonical=True)).resolve()
+    return (ws_res, main_res) if main_res != ws_res else (ws_res,)
+
+def is_trusted_workspace_venv_python(exe_path: Path, ws_root: Path) -> bool:
+    """Valida Python PEP-405 confiável em .venv/venv do workspace (ou repo principal em worktree)."""
+    try: roots = _venv_search_roots(Path(ws_root).resolve())
+    except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao resolver ws_root '{ws_root}' para .venv: {exc}"); roots = ()
+    return any(is_trusted_project_venv_python(exe_path, root) for root in roots)
 
 def resolve_project_venv_python(ws_root: Path) -> str | None:
     """Resolve o primeiro interpretador Python PEP-405 confiável em .venv ou venv do projeto."""
-    try: ws_res = Path(ws_root).resolve()
-    except OSError as exc:
-        append_diagnostic_log("verify_command", f"Falha ao resolver ws_root '{ws_root}' para .venv: {exc}")
-        return None
+    try: roots = _venv_search_roots(Path(ws_root).resolve())
+    except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao resolver ws_root '{ws_root}' para .venv: {exc}"); return None
     rel_cands = (("Scripts", "python.exe"),) if os.name == "nt" else (("bin", "python"), ("bin", "python3"))
-    for venv_name in _VENV_ROOT_NAMES:
-        for bin_dir, exe_name in rel_cands:
-            cand = ws_res / venv_name / bin_dir / exe_name
-            if is_trusted_project_venv_python(cand, ws_res): return str(cand)
+    for root in roots:
+        for venv_name in _VENV_ROOT_NAMES:
+            for bin_dir, exe_name in rel_cands:
+                if is_trusted_project_venv_python(cand := root / venv_name / bin_dir / exe_name, root): return str(cand)
     return None
-
 
 def _is_trusted_abs_exe(exe_path: Path, ws_root: Path, *, allow_node_bin: bool, allow_project_venv: bool = False) -> bool:
     """Libera somente o Python confiável (symlink e destino), .venv PEP-405 opcional e node_modules/.bin contido."""
-    if allow_project_venv and is_trusted_project_venv_python(exe_path, ws_root): return True
+    if allow_project_venv and is_trusted_workspace_venv_python(exe_path, ws_root): return True
     try: exe_res = exe_path.resolve()
     except OSError as exc: append_diagnostic_log("verify_command", f"Falha ao resolver executável '{exe_path}': {exc}"); return False
     if any(exe_res.is_relative_to(d) for d in _trusted_python_dirs()): return True
