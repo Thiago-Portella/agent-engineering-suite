@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import threading
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,7 @@ import pytest
 from suite.adapters import mutation_runner_adapter as mra
 from suite.adapters import verification_state_adapter as vsa
 from suite.adapters import verify_command_adapter as vca
+from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable
 from suite.services import verification_service as vs
 
@@ -329,3 +331,90 @@ def test_execute_full_workspace_verification_dev_py_uses_main_repo_venv_in_secon
     assert cap_runs[-1][0][3] == "check"
     assert str(real_py) in rv_no_venv["command"]
     assert cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(real_py.parent)
+
+
+def test_verify_cmd_python_resolves_main_repo_venv_in_secondary_worktree(
+    fast_git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Arrange: repo principal com .venv PEP-405, tools/dev.py, project_meta.verify_cmd e worktree secundário sem .venv
+    main_repo = fast_git_repo.resolve()
+    main_venv_py = _make_trusted_pep405_venv(main_repo, ".venv")
+    wt_dir = _create_secondary_worktree(main_repo, tmp_path / "wt_verify_cmd", "feat/wt-verify-cmd")
+    for root in (main_repo, wt_dir):
+        (root / "tools").mkdir(parents=True, exist_ok=True)
+        (root / "tools" / "dev.py").write_text("print('ok')\n", encoding="utf-8")
+    (wt_dir / "src").mkdir(parents=True, exist_ok=True)
+    (wt_dir / "src" / "mod_policy.py").write_text(
+        "# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (wt_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (wt_dir / "tests" / "test_mod_policy.py").write_text(
+        "# Role: adapter\nfrom mod_policy import calc\ndef test_calc():\n    assert calc(1) == 2\n",
+        encoding="utf-8",
+    )
+    with closing(ProjectDbCoreAdapter.connect_rw(main_repo)) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO project_meta (key, value, updated_at) VALUES (?, ?, ?);",
+            ("verify_cmd", "python tools/dev.py check", "2026-01-01T00:00:00Z"),
+        )
+        conn.commit()
+    assert ProjectDbCoreAdapter.check_integrity(main_repo)["ok"] is True
+    assert not (wt_dir / ".venv").exists()
+
+    # Act & Assert 1: resolve_project_verify_command resolve .venv do repo principal no worktree secundário
+    argv, err = vca.resolve_project_verify_command(wt_dir)
+    assert err is None
+    assert argv is not None
+    assert Path(argv[0]).resolve() == main_venv_py.resolve()
+    assert argv[1:] == ["tools/dev.py", "check"]
+    assert vca.guard_executable_not_in_workspace(argv[0], wt_dir, allow_node_bin=True, allow_project_venv=True) is None
+
+    # Act & Assert 2: execute_full_workspace_verification propaga o .venv resolvido e o PATH sem stub de resolve/guard
+    cap_runs: list[tuple[list[str], dict[str, str]]] = []
+    for attr, fn in (
+        ("run_repo_static_checks", lambda *a, **kw: {"ok": True, "error": ""}),
+        ("execute_isolated_smoke_probe", lambda *a, **kw: {"ok": True, "command": "smoke"}),
+        ("measure_changed_line_numbers_by_file", lambda *a, **kw: {"src/mod_policy.py": {2, 3}}),
+        ("execute_mutation_trial", lambda *a, **kw: {"success": True, "survived": []}),
+        (
+            "measure_python_diff_coverage",
+            lambda *a, **kw: {
+                "ok": True,
+                "available": True,
+                "ratio": 1.0,
+                "min_ratio": 0.8,
+                "covered_lines": 2,
+                "total_lines": 2,
+                "uncovered_by_file": {},
+            },
+        ),
+        (
+            "run_silent",
+            lambda argv_in, cwd, env, timeout: (
+                cap_runs.append((list(argv_in), dict(env))),
+                SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n", stderr=""),
+            )[1],
+        ),
+    ):
+        monkeypatch.setattr(vsa, attr, fn)
+    monkeypatch.setenv("PATH", "")
+
+    rv = vsa.execute_full_workspace_verification(str(wt_dir), ["src/mod_policy.py"], [])
+    assert rv["ok"] is True, rv
+    assert Path(cap_runs[-1][0][0]).resolve() == main_venv_py.resolve()
+    assert cap_runs[-1][0][1:] == ["tools/dev.py", "check"]
+    assert cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(main_venv_py.parent)
+
+    # Act & Assert 3: contraprovas anti-regressão de _normalize_executable (default e ws_root=None)
+    suite_py = vca.resolve_real_python_executable()
+    assert vca._normalize_executable(["python", "-V"], ws_root=wt_dir)[0] == suite_py
+    assert vca._normalize_executable(["python", "-V"], ws_root=None, prefer_project_venv=True)[0] == suite_py
+
+    # Act & Assert 4: fallback sem .venv no worktree nem no repo principal usa resolve_real_python_executable()
+    shutil.rmtree(main_repo / ".venv")
+    argv_fb, err_fb = vca.resolve_project_verify_command(wt_dir)
+    assert err_fb is None
+    assert argv_fb is not None
+    assert argv_fb[0] == suite_py
+    assert argv_fb[1:] == ["tools/dev.py", "check"]

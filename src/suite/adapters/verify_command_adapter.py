@@ -300,7 +300,7 @@ def guard_executable_not_in_workspace(
     if _is_trusted_abs_exe(exe_path, ws_root, allow_node_bin=allow_node_bin, allow_project_venv=allow_project_venv): return None
     return f"Executável bloqueado: binário absoluto em workspace/CWD não permitido ('{raw}')."
 
-def _normalize_executable(argv: list[str], ws_root: Path | None = None) -> list[str]:
+def _normalize_executable(argv: list[str], ws_root: Path | None = None, *, prefer_project_venv: bool = False) -> list[str]:
     """Normaliza executáveis (Python real, ferramentas .venv, wrappers .cmd e qualquer executável relativo nu)."""
     if not argv: return argv
     normalized, head = list(argv), argv[0]
@@ -310,7 +310,7 @@ def _normalize_executable(argv: list[str], ws_root: Path | None = None) -> list[
     head_base = head_low[:-4] if head_low.endswith(".exe") else head_low
     is_bare = not head_path.is_absolute() and not any(sep in head for sep in ("/", "\\", ":"))
     extra_excl = (ws_root,) if ws_root is not None else ()
-    if head_base in _PYTHON_NAMES: normalized[0] = resolve_real_python_executable()
+    if head_base in _PYTHON_NAMES: normalized[0] = (resolve_project_venv_python(ws_root) if (prefer_project_venv and ws_root is not None) else None) or resolve_real_python_executable()
     elif head_base in _PY_SIBLING_TOOLS:
         if found := ((None if is_shutil_which_patched() else find_python_sibling_tool(head_base)) or which_without_cwd(head_base, extra_exclude_dirs=extra_excl)):
             normalized[0] = found
@@ -323,7 +323,7 @@ def _normalize_executable(argv: list[str], ws_root: Path | None = None) -> list[
 
 def resolve_project_meta_command(
     ws_root: Path, key: str, *, validator: Callable[[list[str]], tuple[bool, str]] = validate_verify_cmd_tokens,
-    normalize_executable: bool = True,
+    normalize_executable: bool = True, prefer_project_venv: bool = False,
 ) -> tuple[list[str] | None, str | None]:
     """Lê chave em project_meta (RO), valida tokens e opcionalmente normaliza o executável sem shell=True."""
     root = Path(ws_root).resolve()
@@ -339,9 +339,9 @@ def resolve_project_meta_command(
     except ValueError as exc: return None, f"{key} inválido (erro de aspas/sintaxe): {exc}"
     ok, reason = validator(tokens)
     if not ok: return None, reason
-    return (_normalize_executable(tokens, ws_root=root) if normalize_executable else tokens), None
+    return (_normalize_executable(tokens, ws_root=root, prefer_project_venv=prefer_project_venv) if normalize_executable else tokens), None
 def resolve_project_verify_command(ws_root: Path) -> tuple[list[str] | None, str | None]:
-    return resolve_project_meta_command(ws_root, "verify_cmd", validator=validate_verify_cmd_tokens, normalize_executable=True)
+    return resolve_project_meta_command(ws_root, "verify_cmd", validator=validate_verify_cmd_tokens, normalize_executable=True, prefer_project_venv=True)
 def resolve_project_static_command(ws_root: Path) -> tuple[list[str] | None, str | None]:
     return resolve_project_meta_command(ws_root, "static_check_cmd", validator=validate_static_cmd_tokens, normalize_executable=False)
 def resolve_project_smoke_command(ws_root: Path) -> tuple[list[str] | None, str | None]:
