@@ -4,13 +4,16 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from suite.adapters import mutation_runner_adapter as mra
+from suite.adapters import verification_state_adapter as vsa
 from suite.adapters import verify_command_adapter as vca
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable
 from suite.services import verification_service as vs
@@ -254,3 +257,75 @@ def test_check_file_gates_in_secondary_worktree_emits_untested_warning_without_w
     assert res_tested["ok"] is True, res_tested
     assert not any("src/tested_mod.py" in w for w in res_tested["warnings"]), res_tested
     assert not any(tag == "check_file_gates" for tag, _ in diag_logs), diag_logs
+
+
+def test_execute_full_workspace_verification_dev_py_uses_main_repo_venv_in_secondary_worktree(
+    fast_git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Arrange: repo principal com .venv PEP-405 válido + tools/dev.py e worktree secundário sem .venv
+    main_repo = fast_git_repo.resolve()
+    main_venv_py = _make_trusted_pep405_venv(main_repo, ".venv")
+    wt_dir = _create_secondary_worktree(main_repo, tmp_path / "wt_dev_py", "feat/wt-dev-py")
+    for root in (main_repo, wt_dir):
+        (root / "tools").mkdir(parents=True, exist_ok=True)
+        (root / "tools" / "dev.py").write_text("print('ok')\n", encoding="utf-8")
+    (wt_dir / "src").mkdir(parents=True, exist_ok=True)
+    (wt_dir / "src" / "mod_policy.py").write_text(
+        "# Role: policy\ndef calc(x: int) -> int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    (wt_dir / "tests").mkdir(parents=True, exist_ok=True)
+    (wt_dir / "tests" / "test_mod_policy.py").write_text(
+        "# Role: adapter\nfrom mod_policy import calc\ndef test_calc():\n    assert calc(1) == 2\n",
+        encoding="utf-8",
+    )
+    assert not (wt_dir / ".venv").exists()
+
+    cap_runs: list[tuple[list[str], dict[str, str]]] = []
+    for attr, fn in (
+        ("run_repo_static_checks", lambda *a, **kw: {"ok": True, "error": ""}),
+        ("execute_isolated_smoke_probe", lambda *a, **kw: {"ok": True, "command": "smoke"}),
+        ("measure_changed_line_numbers_by_file", lambda *a, **kw: {"src/mod_policy.py": {2, 3}}),
+        ("execute_mutation_trial", lambda *a, **kw: {"success": True, "survived": []}),
+        (
+            "measure_python_diff_coverage",
+            lambda *a, **kw: {
+                "ok": True,
+                "available": True,
+                "ratio": 1.0,
+                "min_ratio": 0.8,
+                "covered_lines": 2,
+                "total_lines": 2,
+                "uncovered_by_file": {},
+            },
+        ),
+        (
+            "run_silent",
+            lambda argv, cwd, env, timeout: (
+                cap_runs.append((list(argv), dict(env))),
+                SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n", stderr=""),
+            )[1],
+        ),
+    ):
+        monkeypatch.setattr(vsa, attr, fn)
+    monkeypatch.setenv("PATH", "")
+
+    # Act & Assert 1: worktree secundário com tools/dev.py herda .venv PEP-405 do repo principal
+    rv = vsa.execute_full_workspace_verification(str(wt_dir), ["src/mod_policy.py"], [])
+    assert rv["ok"] is True, rv
+    assert Path(cap_runs[-1][0][0]).resolve() == main_venv_py.resolve()
+    assert cap_runs[-1][0][2].endswith("dev.py")
+    assert cap_runs[-1][0][3] == "check"
+    assert str(main_venv_py) in rv["command"]
+    assert cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(main_venv_py.parent)
+
+    # Act & Assert 2: sem .venv no worktree nem no repo principal, fallback usa resolve_real_python_executable()
+    shutil.rmtree(main_repo / ".venv")
+    real_py = Path(resolve_real_python_executable())
+    rv_no_venv = vsa.execute_full_workspace_verification(str(wt_dir), ["src/mod_policy.py"], [])
+    assert rv_no_venv["ok"] is True, rv_no_venv
+    assert Path(cap_runs[-1][0][0]).resolve() == real_py.resolve()
+    assert cap_runs[-1][0][2].endswith("dev.py")
+    assert cap_runs[-1][0][3] == "check"
+    assert str(real_py) in rv_no_venv["command"]
+    assert cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(real_py.parent)

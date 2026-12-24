@@ -20,7 +20,7 @@ from suite.adapters.static_analysis_adapter import run_repo_static_checks
 from suite.adapters.verify_command_adapter import (
     _normalize_executable,
     guard_executable_not_in_workspace,
-    is_trusted_project_venv_python,
+    is_trusted_workspace_venv_python,
     resolve_project_venv_python,
     resolve_project_verify_command,
     sanitize_env_path,
@@ -216,7 +216,7 @@ def execute_full_workspace_verification(
     if custom_argv is not None:
         argv, cmd_label = custom_argv, " ".join(custom_argv)
     elif dev_py is not None:
-        argv, cmd_label = [py_exe, "-B", str(dev_py), "check"], f'"{py_exe}" "{dev_py}" check'
+        argv, cmd_label = [effective_py, "-B", str(dev_py), "check"], f'"{effective_py}" "{dev_py}" check'
     elif stack_id == "nvgt":
         nvgt_suite = next((rel for rel in ("tests/run_all_tests.nvgt", "tests/test_suite.nvgt") if (ws_root / rel).is_file()), "")
         if not nvgt_suite:
@@ -255,11 +255,10 @@ def execute_full_workspace_verification(
         if not static_res["ok"]: return _fail_verify(cmd_label, f"Análise estática falhou: {static_res['error']}")
         append_diagnostic_log("verification", f"{guard_err} cmd='{cmd_label}' root='{ws_root}'")
         return _fail_verify(cmd_label, guard_err, static_passed=True)
-    run_py = py_exe if dev_py is not None else effective_py
-    py_path = Path(run_py) if run_py else None
+    py_path = Path(effective_py) if effective_py else None
     safe_py = py_path is not None and py_path.is_absolute() and (
         (not py_path.resolve(strict=False).is_relative_to(ws_root) and not py_path.parent.resolve(strict=False).is_relative_to(ws_root))
-        or is_trusted_project_venv_python(py_path, ws_root)
+        or is_trusted_workspace_venv_python(py_path, ws_root)
     )
     py_prefix_dirs = (str(py_path.parent), *(str(py_path.parent / s) for s in ("Scripts", "bin") if (py_path.parent / s).is_dir())) if safe_py else ()
     suite_env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"} if lean_pytest else dict(os.environ)

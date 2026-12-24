@@ -313,7 +313,7 @@ def test_c1_diff_cov_mutation_and_verify_inprocess(tmp_path: Path, monkeypatch: 
     (ws / "tools" / "dev.py").write_text("print('ok')\n", encoding="utf-8")
     monkeypatch.setenv("PATH", "")
     assert vsa.execute_full_workspace_verification(str(ws), ["src/demo_policy.py"], [])["ok"] is True
-    assert cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(Path(vsa.resolve_real_python_executable()).parent)
+    assert Path(cap_runs[-1][0][0]).resolve() == venv_py.resolve() and cap_runs[-1][1]["PATH"].split(os.pathsep)[0] == str(venv_py.parent)
     (ws / "tools" / "dev.py").unlink()
 
     ws_dec = tmp_path / "vsa_dec_ws"
