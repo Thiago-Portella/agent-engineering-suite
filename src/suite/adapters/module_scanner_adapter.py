@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, ROLE_PATTERN
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, ROLE_PATTERN, is_test_code_file
 from suite.policies.project_sql_policy import VALID_MODULE_ROLES
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +27,9 @@ _INFER_DIR_ROLES = {
     "policies": "policy", "adapters": "adapter", "services": "service",
     "controllers": "controller", "entities": "entity", "values": "value", "ports": "port",
 }
+_INFER_ROLE_EXTS = frozenset({".py", ".ts", ".tsx", ".js", ".jsx"})
+_INFER_ROLE_SUFFIXES = ("policy", "adapter", "service", "controller", "value", "entity", "port")
+_ROOT_DEFAULT_DIRS = ("src", "tools")
 
 
 def _read_text_safe(path: Path) -> str:
@@ -136,14 +139,14 @@ def _extract_role(lines: list[str], rel_path: str) -> str:
             role = match.group(1).lower()
             if role in VALID_MODULE_ROLES:
                 return role
-    if rel_path.endswith(".py"):
+    if Path(rel_path).suffix.lower() in _INFER_ROLE_EXTS:
         parts = rel_path.lower().split("/")
         for part in parts[:-1]:
             if part in _INFER_DIR_ROLES:
                 return _INFER_DIR_ROLES[part]
         stem = Path(rel_path).stem.lower()
-        for suffix in ("policy", "adapter", "service", "controller", "value", "entity", "port"):
-            if stem.endswith(f"_{suffix}"):
+        for suffix in _INFER_ROLE_SUFFIXES:
+            if stem.endswith((f"_{suffix}", f"-{suffix}", f".{suffix}")):
                 return suffix
     return "service"
 
@@ -155,15 +158,56 @@ def _is_under_any_prefix(rel_posix: str, prefixes: list[str]) -> bool:
     return False
 
 
-def _is_excluded_as_test(rel_posix: str, test_roots: list[str] | None) -> bool:
-    if test_roots:
-        return _is_under_any_prefix(rel_posix, test_roots)
-    parts = {part.lower() for part in rel_posix.split("/")[:-1]}
-    return bool(parts & _DEFAULT_TEST_DIRS)
+def _is_excluded_as_test(
+    rel_posix: str,
+    test_roots: list[str] | None,
+    *,
+    is_explicit_file: bool = False,
+) -> bool:
+    if test_roots and _is_under_any_prefix(rel_posix, test_roots):
+        return True
+    if is_explicit_file:
+        return False
+    return is_test_code_file(rel_posix)
 
 
 def _has_skipped_dir(rel_parts: tuple[str, ...]) -> bool:
     return any(part in _SKIP_DIRS for part in rel_parts[:-1])
+
+
+def _iter_safe_subdirs(parent: Path) -> list[Path]:
+    try:
+        entries = sorted(parent.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        _LOGGER.debug("Falha ao listar diretório '%s': %s", parent, exc)
+        return []
+    result: list[Path] = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or name in _SKIP_DIRS or name in _DEFAULT_TEST_DIRS:
+            continue
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        result.append(entry)
+    return result
+
+
+def _discover_default_source_roots(root: Path) -> list[str]:
+    """Descobre ['src', 'tools'] e subprojetos */src e */*/src seguros quando source_roots não está configurado."""
+    roots: list[str] = list(_ROOT_DEFAULT_DIRS)
+    for lvl1 in _iter_safe_subdirs(root):
+        if lvl1.name in _ROOT_DEFAULT_DIRS:
+            continue
+        lvl1_src = lvl1 / "src"
+        if lvl1_src.is_dir() and not lvl1_src.is_symlink():
+            roots.append(f"{lvl1.name}/src")
+        for lvl2 in _iter_safe_subdirs(lvl1):
+            if lvl2.name == "src":
+                continue
+            lvl2_src = lvl2 / "src"
+            if lvl2_src.is_dir() and not lvl2_src.is_symlink():
+                roots.append(f"{lvl1.name}/{lvl2.name}/src")
+    return roots
 
 
 def _collect_from_root_entry(
@@ -184,7 +228,8 @@ def _collect_from_root_entry(
         _LOGGER.debug("Falha ao validar alvo '%s': %s", target, exc)
         return
 
-    candidates = [target] if target.is_file() else target.rglob("*")
+    is_explicit_file = target.is_file()
+    candidates = [target] if is_explicit_file else target.rglob("*")
     for item in candidates:
         if item.suffix.lower() not in allowed_exts or not _is_safe_file(item, ws_root):
             continue
@@ -192,30 +237,25 @@ def _collect_from_root_entry(
         if _has_skipped_dir(rel.parts):
             continue
         rel_posix = rel.as_posix()
-        if _is_excluded_as_test(rel_posix, test_roots):
+        if _is_excluded_as_test(rel_posix, test_roots, is_explicit_file=is_explicit_file):
             continue
         found[rel_posix] = item
 
 
 def scan_disk_modules(workspace: str | Path) -> list[dict[str, Any]]:
-    """Varre módulos de produção do workspace respeitando source_roots/test_roots ou fallback ['src', 'tools']."""
+    """Varre módulos de produção do workspace respeitando source_roots/test_roots ou autodescoberta multi-stack."""
     root = Path(workspace).resolve()
     if not root.is_dir():
         return []
 
     source_roots, test_roots = _load_configured_roots(root)
     found: dict[str, Path] = {}
+    entries_to_scan = source_roots if source_roots is not None else _discover_default_source_roots(root)
 
-    if source_roots is not None:
-        for entry in source_roots:
-            _collect_from_root_entry(
-                root, entry, allowed_exts=CODE_EXTENSIONS, test_roots=test_roots, found=found
-            )
-    else:
-        for entry in ("src", "tools"):
-            _collect_from_root_entry(
-                root, entry, allowed_exts=frozenset({".py"}), test_roots=test_roots, found=found
-            )
+    for entry in entries_to_scan:
+        _collect_from_root_entry(
+            root, entry, allowed_exts=CODE_EXTENSIONS, test_roots=test_roots, found=found
+        )
 
     modules: list[dict[str, Any]] = []
     for rel_posix in sorted(found):

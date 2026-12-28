@@ -10,6 +10,7 @@ from typing import Any
 
 from suite.policies.path_identity_policy import extract_stem_and_suffix
 from suite.policies.polyglot_test_lock_policy import validate_polyglot_tests
+from suite.policies.ts_hygiene_policy import audit_ts_hygiene_and_tests
 
 POLYGLOT_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".rs", ".go", ".cs"})
 PURE_ROLES = frozenset({"policy", "value"})
@@ -136,4 +137,6 @@ def validate_polyglot_guard(
             violations.append(
                 f"Módulo com 'Role: {role}' em '{file_name}' é proibido de importar bibliotecas de I/O."
             )
+    if fam == "js_ts":
+        violations.extend(audit_ts_hygiene_and_tests(content, is_test=False))
     return violations

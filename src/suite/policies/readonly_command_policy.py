@@ -6,6 +6,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection
 
+from suite.policies.readonly_node_policy import validate_readonly_node_runner
 from suite.policies.smoke_execution_policy import SAFE_PY_INIT_FLAGS, tokenize_smoke_cmd, validate_pytest_readonly_args, validate_smoke_cmd_tokens
 from suite.policies.workspace_path_scope_policy import (
     WIN_DRIVE_PREFIX_RE as _WIN_DRIVE_PREFIX_RE,
@@ -45,10 +46,8 @@ _SAFE_PS_PIPE_FLAGS = frozenset({
 })
 _DATA_ARG_FLAGS, _GIT_DIR_META_RE = frozenset({"--summary", "--sql"}), re.compile(r"""[;|&<>(){}$`"'\x00]""")
 _CARGO_RO = (frozenset({"--locked", "--offline", "--lib", "--bins", "--tests", "--all-targets", "--workspace", "--quiet", "-q", "--verbose", "-v", "--no-fail-fast", "--nocapture", "--"}), frozenset({"--package", "-p", "--bin", "--test", "--features"}))
-_JS_RO = (frozenset({"run", "--run", "--silent", "--bail", "--passWithNoTests", "--no-color", "--"}), frozenset({"--reporter", "-t", "--testNamePattern"}))
-_RUNNER_ALLOWLIST = {("go", "test"): (frozenset({"-v", "-race", "-short", "-json", "-failfast"}), frozenset({"-run", "-count", "-timeout", "-tags", "-parallel", "-mod"})), ("cargo", "check"): _CARGO_RO, ("cargo", "test"): _CARGO_RO, ("dotnet", "test"): (frozenset({"--no-build", "--no-restore", "--nologo"}), frozenset({"--filter", "--verbosity", "-v", "--configuration"})), ("npx", "vitest"): _JS_RO, ("npm", "test"): _JS_RO}
-_SAFE_REPORTERS = frozenset({"default", "basic", "verbose", "dot", "json", "junit", "tap", "tap-flat", "tree", "summary", "spec"})
-_RUNNER_VALS = {("go", "-mod"): frozenset({"readonly"}), ("npx", "--reporter"): _SAFE_REPORTERS, ("npm", "--reporter"): _SAFE_REPORTERS}
+_RUNNER_ALLOWLIST = {("go", "test"): (frozenset({"-v", "-race", "-short", "-json", "-failfast"}), frozenset({"-run", "-count", "-timeout", "-tags", "-parallel", "-mod"})), ("cargo", "check"): _CARGO_RO, ("cargo", "test"): _CARGO_RO, ("dotnet", "test"): (frozenset({"--no-build", "--no-restore", "--nologo"}), frozenset({"--filter", "--verbosity", "-v", "--configuration"}))}
+_RUNNER_VALS = {("go", "-mod"): frozenset({"readonly"})}
 _SMOKE_PROBE_VALUE_FLAGS = frozenset({"--workspace", "--cmd", "--timeout"})
 _PY_EXEC_RE, _SAFE_TIMEOUT_RE = re.compile(r"^(?:python[0-9.]*|py)(?:\.exe)?$", re.IGNORECASE), re.compile(r"\A(?:0*[1-9]\d*(?:\.\d+)?|0+\.0*[1-9]\d*)\Z")
 _ABS_PATH_RE, _SUITE_CLI_PATHS, _SUITE_PY_PATHS = re.compile(r"^(?:[a-z]:/|/(?!/))"), frozenset({"suite-cli", "suite-cli.cmd", "bin/suite-cli", "./bin/suite-cli", "bin/suite-cli.cmd", "./bin/suite-cli.cmd"}), frozenset({"src/suite/controllers/suite_cli.py", "./src/suite/controllers/suite_cli.py"})
@@ -180,18 +179,17 @@ def _is_safe_runner_arg(tok: str, *, forbid_sep: bool = False) -> bool:
 
 def _validate_runner_readonly_args(head_pair: tuple[str, str], rest: list[str]) -> bool:
     bool_flags, val_flags = _RUNNER_ALLOWLIST[head_pair]
-    runner, it, has_run, after_sep = head_pair[0], iter(rest), False, False
+    runner, it = head_pair[0], iter(rest)
     for tok in it:
-        if tok == "--" and tok in bool_flags: after_sep = True; continue
-        if tok in bool_flags: has_run = has_run or (not after_sep and tok in {"run", "--run"}); continue
+        if tok in bool_flags: continue
         if tok.startswith("-"):
             flag, eq, inline_val = tok.partition("=")
             if flag not in val_flags: return False
             val = inline_val if eq else next(it, "")
             allowed = _RUNNER_VALS.get((runner, flag))
             if not _is_safe_runner_arg(val) or (allowed is not None and val not in allowed): return False
-        elif (runner in {"npx", "npm"} and tok.lower() in {"init", "watch", "dev"}) or not _is_safe_runner_arg(tok, forbid_sep=(runner == "cargo")): return False
-    return head_pair != ("npx", "vitest") or has_run
+        elif not _is_safe_runner_arg(tok, forbid_sep=(runner == "cargo")): return False
+    return True
 
 
 def _strip_py_init_e(pairs: list[tuple[str, bool]], end: int) -> list[tuple[str, bool]]:
@@ -300,6 +298,7 @@ def _is_safe_single_readonly_command(norm: str, allowed_workspaces: tuple[str, .
     if head_kind == "suite-cli":
         if not matched or (matched == "smoke-probe" and not _smoke_probe_cmd_safe(head_tail[1:], allowed_workspaces)): return False
         return not _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=(matched in {"review-verdict", "project query"}), allow_quoted_literals=False)
+    if (node_verdict := validate_readonly_node_runner(tokens)) is not None: return node_verdict
     if len(tokens) >= 2 and (pair := (tokens[0].lower(), tokens[1].lower())) in _RUNNER_ALLOWLIST: return _validate_runner_readonly_args(pair, tokens[2:])
     if _has_forbidden_unquoted_token(stripped_pairs, allow_data_args=False, allow_quoted_literals=True): return False
     if head_kind == "dev-py": return [t.lower() for t in head_tail] in (["check"], ["doctor"])

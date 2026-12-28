@@ -7,6 +7,8 @@ Política pura anti-trapaça e Red-Green Lock para testes multi-linguagem
 import re
 from typing import Any
 
+from suite.policies.ts_hygiene_policy import audit_ts_hygiene_and_tests
+
 SUPPORTED_FAMILIES = frozenset({"js_ts", "rust", "go", "csharp"})
 
 _JS_TEST_HEAD_RE = re.compile(r"\b(?:test|it)\s*\(\s*(?:'([^']*)'|\"([^\"]*)\"|`([^`]*)`)\s*,")
@@ -200,7 +202,8 @@ def validate_polyglot_tests(
         old_counts, _ = extract_polyglot_test_metrics(
             existing_content, family, syntax_summary=existing_syntax_summary
         )
-    if not counts and not tautologies and not old_counts:
+    ts_violations = audit_ts_hygiene_and_tests(content, is_test=True) if family == "js_ts" else []
+    if not counts and not tautologies and not old_counts and not ts_violations:
         return []
 
     file_name = file_path.replace("\\", "/").rsplit("/", 1)[-1]
@@ -218,4 +221,5 @@ def validate_polyglot_tests(
                 violations.append(
                     f"Red-Green Lock: teste '{old_name}' teve asserções reduzidas de {old_total} para {counts[old_name]} em '{file_name}'."
                 )
+    violations.extend(ts_violations)
     return violations

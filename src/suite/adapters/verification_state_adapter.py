@@ -1,7 +1,7 @@
 # Role: adapter
 """Adaptador de inspeção Git, mutação AST isolada e certificação completa sem shell=True."""
 
-import ast, os, shlex, time
+import ast, inspect, os, shlex, time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -17,6 +17,7 @@ from suite.adapters.repo_root_adapter import detect_workspace_stack, find_git_to
 from suite.adapters.silent_subprocess_adapter import resolve_real_python_executable, run_silent
 from suite.adapters.smoke_probe_adapter import execute_isolated_smoke_probe
 from suite.adapters.static_analysis_adapter import run_repo_static_checks
+from suite.adapters.ts_diff_coverage_adapter import combine_diff_coverage_results, measure_ts_diff_coverage
 from suite.adapters.verify_command_adapter import (
     _normalize_executable,
     guard_executable_not_in_workspace,
@@ -29,9 +30,10 @@ from suite.policies.change_impact_policy import is_dirty_tracked_file
 from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_test_code_file
 from suite.policies.mutation_scope_policy import TestReferenceIndex, build_test_reference_index, should_disable_pytest_autoload
 from suite.policies.test_rigor_policy import find_untested_modules_ast
+from suite.policies.ts_mutation_policy import TS_CODE_SUFFIXES
 from suite.policies.verify_command_policy import detect_zero_test_pass
 
-_DEFAULT_RUN_SILENT, _DEFAULT_RESOLVE_REAL_PYTHON = run_silent, resolve_real_python_executable
+_DEFAULT_RUN_SILENT, _DEFAULT_RESOLVE_REAL_PYTHON, _DEFAULT_RUN_STATIC = run_silent, resolve_real_python_executable, run_repo_static_checks
 _SKIP_TEST_WALK_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".hypothesis", ".tmp"})
 _ARGV_STACK_MAP = {
     "python": "python", "python3": "python", "py": "python", "pytest": "python", "unittest": "python", "tox": "python", "nox": "python",
@@ -203,6 +205,11 @@ def _resolve_effective_stack(ws_root: Path, touched_files: list[str], stack_id: 
 def _fail_verify(command: str, error: str, *, static_passed: bool = False, mutants_survived: int = 0, **extra: Any) -> dict[str, Any]:
     return {"ok": False, "command": command, "mutants_survived": mutants_survived, "static_passed": static_passed, "smoke_passed": False, "smoke_cmd": "", **extra, "error": error}
 
+def _call_repo_static_checks(ws_root: Path, stack_id: str, runner: Any, timeout_sec: float, touched_files: list[str]) -> dict[str, Any]:
+    if run_repo_static_checks is _DEFAULT_RUN_STATIC or any(p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "touched_files" for p in inspect.signature(run_repo_static_checks).parameters.values()):
+        return run_repo_static_checks(ws_root, stack_id, runner=runner, timeout_sec=timeout_sec, touched_files=touched_files)
+    return run_repo_static_checks(ws_root, stack_id, runner=runner, timeout_sec=timeout_sec)
+
 def execute_full_workspace_verification(
     workspace: str, touched_files: list[str], new_prod_files: list[str], max_auto_mutants: int = 4
 ) -> dict[str, Any]:
@@ -251,7 +258,7 @@ def execute_full_workspace_verification(
     lean_pytest = custom_argv is None and dev_py is None and stack_id == "python" and should_disable_pytest_autoload(test_map.values())
     guard_err = guard_executable_not_in_workspace(argv[0] if argv else "", ws_root, allow_node_bin=True, allow_project_venv=True) if patched_runner is None else None
     if guard_err:
-        static_res = run_repo_static_checks(ws_root, eff_stack, runner=patched_runner, timeout_sec=scale_cfg.static_timeout_sec)
+        static_res = _call_repo_static_checks(ws_root, eff_stack, patched_runner, scale_cfg.static_timeout_sec, touched_files)
         if not static_res["ok"]: return _fail_verify(cmd_label, f"Análise estática falhou: {static_res['error']}")
         append_diagnostic_log("verification", f"{guard_err} cmd='{cmd_label}' root='{ws_root}'")
         return _fail_verify(cmd_label, guard_err, static_passed=True)
@@ -278,7 +285,7 @@ def execute_full_workspace_verification(
 
     suite_start_ts = time.time()
     with ThreadPoolExecutor(max_workers=3) as phase1_pool:
-        f_static = phase1_pool.submit(run_repo_static_checks, ws_root, eff_stack, runner=patched_runner, timeout_sec=scale_cfg.static_timeout_sec)
+        f_static = phase1_pool.submit(_call_repo_static_checks, ws_root, eff_stack, patched_runner, scale_cfg.static_timeout_sec, touched_files)
         f_suite = phase1_pool.submit(_run_suite_task)
         f_smoke = phase1_pool.submit(execute_isolated_smoke_probe, ws_root, runner=patched_runner, stack_id=eff_stack, timeout_sec=scale_cfg.smoke_timeout_sec)
         static_res = f_static.result()
@@ -300,34 +307,25 @@ def execute_full_workspace_verification(
 
     def _run_auto_mutation() -> tuple[str | None, int, list[dict[str, Any]]]:
         batch = run_parallel_mutation_batch(
-            ws_root,
-            touched_files,
-            rel_to_path,
-            rel_test_sources,
-            ordered_exec_keys,
-            test_ref_index,
-            diff_lines_cf,
-            effective_py=effective_py,
-            custom_mut_cmd=custom_mut_cmd,
-            max_auto_mutants=max_auto_mutants,
-            mut_timeout=mut_timeout,
-            trial_fn=execute_mutation_trial,
+            ws_root, touched_files, rel_to_path, rel_test_sources, ordered_exec_keys, test_ref_index, diff_lines_cf,
+            effective_py=effective_py, custom_mut_cmd=custom_mut_cmd, max_auto_mutants=max_auto_mutants,
+            mut_timeout=mut_timeout, trial_fn=execute_mutation_trial, ts_runner=patched_runner,
         )
         return (batch["fatal_error"], int(batch["mutants_survived"]), list(batch["details"]))
 
     if eff_stack == "python" and diff_lines_map:
         with ThreadPoolExecutor(max_workers=1) as phase2_pool:
             f_cov = phase2_pool.submit(
-                measure_python_diff_coverage,
-                ws_root, diff_lines_map, rel_test_sources, rel_to_path,
+                measure_python_diff_coverage, ws_root, diff_lines_map, rel_test_sources, rel_to_path,
                 py_exe=effective_py, timeout_sec=mut_timeout, runner=patched_runner,
-                env_base=suite_env, test_reference_index=test_ref_index,
-                suite_start_ts=suite_start_ts,
+                env_base=suite_env, test_reference_index=test_ref_index, suite_start_ts=suite_start_ts,
             )
             mut_fatal_err, total_survived, survived_details = _run_auto_mutation()
             diff_cov = f_cov.result()
     else:
         mut_fatal_err, total_survived, survived_details = _run_auto_mutation()
+    if diff_lines_map and any(Path(rel).suffix.lower() in TS_CODE_SUFFIXES for rel in diff_lines_map):
+        diff_cov = combine_diff_coverage_results(diff_cov, measure_ts_diff_coverage(ws_root, diff_lines_map))
 
     if mut_fatal_err is not None:
         return _fail_verify(cmd_label, mut_fatal_err, static_passed=True)

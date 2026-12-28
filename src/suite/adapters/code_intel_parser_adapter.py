@@ -25,11 +25,13 @@ CODE_SUFFIXES = PYTHON_SUFFIXES | NVGT_SUFFIXES | frozenset(TS_SUFFIX_TO_LANG.ke
 _TS_CLASS_NODES = frozenset({
     "class_declaration", "interface_declaration", "enum_declaration", "enum_item",
     "enum_specifier", "struct_item", "trait_item", "type_spec",
-    "class_specifier", "struct_specifier", "object_declaration",
+    "class_specifier", "struct_specifier", "object_declaration", "type_alias_declaration",
 })
 _TS_FUNC_NODES = frozenset({
     "function_declaration", "method_definition", "method_declaration", "function_item", "function_definition",
 })
+_JS_TS_LANGS = frozenset({"typescript", "tsx", "javascript"})
+_TS_FUNC_EXPR_NODES = frozenset({"arrow_function", "function_expression"})
 _TS_NAME_NODES = frozenset({"identifier", "simple_identifier", "type_identifier", "property_identifier", "field_identifier"})
 _TS_STRING_NODES = frozenset({"string_content", "string_fragment", "string_literal", "interpreted_string_literal", "raw_string_literal"})
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{1,127}$")
@@ -166,6 +168,16 @@ def _extract_ts_decl_name(src_bytes: bytes, node: Any) -> str:
     return ""
 
 
+def _extract_ts_var_func_name(src_bytes: bytes, node: Any) -> str:
+    val_node = node.child_by_field_name("value")
+    if val_node is None or val_node.type not in _TS_FUNC_EXPR_NODES:
+        return ""
+    name_node = node.child_by_field_name("name")
+    if name_node is None or name_node.type not in _TS_NAME_NODES:
+        return ""
+    return _node_text(src_bytes, name_node).strip()
+
+
 def _extract_tree_sitter(rel_path: str, lang_name: str, content: str) -> dict[str, list[dict[str, Any]]]:
     parser = _get_ts_parser(lang_name, rel_path)
     if parser is None:
@@ -187,9 +199,14 @@ def _extract_tree_sitter(rel_path: str, lang_name: str, content: str) -> dict[st
         node = stack.pop()
         ntype = node.type
         line = int(node.start_point[0]) + 1
-        if ntype in _TS_CLASS_NODES or ntype in _TS_FUNC_NODES:
-            kind = "class" if ntype in _TS_CLASS_NODES else "function"
-            decl_name = _extract_ts_decl_name(src_bytes, node)
+        if ntype in _TS_CLASS_NODES or ntype in _TS_FUNC_NODES or (
+            ntype == "variable_declarator" and lang_name in _JS_TS_LANGS
+        ):
+            if ntype == "variable_declarator":
+                kind, decl_name = "function", _extract_ts_var_func_name(src_bytes, node)
+            else:
+                kind = "class" if ntype in _TS_CLASS_NODES else "function"
+                decl_name = _extract_ts_decl_name(src_bytes, node)
             if _IDENT_RE.fullmatch(decl_name):
                 skey = (decl_name, kind, line)
                 if skey not in seen_syms:
