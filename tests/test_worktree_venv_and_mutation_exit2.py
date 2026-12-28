@@ -35,6 +35,8 @@ def _create_secondary_worktree(main_repo: Path, wt_path: Path, branch: str) -> P
         check=True,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     return wt_path
 
@@ -59,7 +61,6 @@ def _create_dir_link(link_path: Path, target_dir: Path) -> bool:
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link_path), str(target_dir)],
             capture_output=True,
-            text=True,
             check=False,
         )
         return proc.returncode == 0 and link_path.exists()

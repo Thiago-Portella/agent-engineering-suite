@@ -15,6 +15,7 @@ from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
 
 _LOGGER = logging.getLogger(__name__)
 _VALID_STATUSES = frozenset({"pending", "active", "in_progress", "completed", "blocked"})
+_U7_ARCH_ROLES = frozenset({"entity", "value", "policy", "port", "adapter", "service", "controller"})
 _UPSERT_SQL = (
     "INSERT INTO tasks (feature, subtask_id, title, role, target_files, context_files, reference_files, status, summary, updated_at) "
     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
@@ -23,6 +24,10 @@ _UPSERT_SQL = (
     "reference_files = excluded.reference_files, status = excluded.status, summary = excluded.summary, "
     "updated_at = excluded.updated_at;"
 )
+
+
+def _resolve_suggested_agent(role: str) -> str:
+    return "coder" if role.lower() in _U7_ARCH_ROLES else role
 
 
 def _clean_required(value: str, label: str) -> str:
@@ -138,7 +143,9 @@ class ProjectDbTasksAdapter:
                 raise ValueError("Cada subtarefa deve ser um dicionário.")
             sub_id = _clean_required(str(item.get("subtask_id", item.get("id", ""))), "subtask_id")
             title = str(item.get("title", sub_id)).strip() or sub_id
-            role = str(item.get("role") or item.get("suggested_agent") or "coder").strip() or "coder"
+            raw_role = str(item.get("role") or "").strip()
+            raw_agent = str(item.get("suggested_agent") or "").strip()
+            role = raw_agent if (raw_agent and raw_role.lower() in _U7_ARCH_ROLES) else (raw_role or raw_agent or "coder")
             status = str(item.get("status", "pending")).strip().lower()
             if status not in _VALID_STATUSES:
                 raise ValueError(f"Status inválido para subtarefa '{sub_id}': {status!r}")
@@ -207,7 +214,7 @@ class ProjectDbTasksAdapter:
             summary = str(row["summary"])
             subtasks.append({
                 "id": sub_id, "subtask_id": sub_id, "title": str(row["title"]),
-                "role": role, "suggested_agent": role, "status": str(row["status"]).strip().lower(),
+                "role": role, "suggested_agent": _resolve_suggested_agent(role), "status": str(row["status"]).strip().lower(),
                 "target_files": target_files, "files": list(target_files),
                 "context_files": context_files, "reference_files": reference_files,
                 "depends_on": deps_by_sub.get(sub_id, []), "summary": summary,

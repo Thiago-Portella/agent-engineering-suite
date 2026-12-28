@@ -248,3 +248,58 @@ def test_sqlite_first_clean_cut_passes_mvi_guard_hint_and_doctor(fast_git_repo: 
     VerificationStoreAdapter().mark_tree_verified("cc-1", "pytest", "ok")
     stop_pl = {"conversationId": "cc-1", "workspacePaths": [str(fast_git_repo)], "terminationReason": "NO_TOOL_CALL", "fullyIdle": True}
     assert evaluate_mvi_stop_guard(stop_pl) == {"decision": "allow"}
+
+
+def test_tasks_ready_maps_u7_arch_roles_to_coder_and_preserves_agents(tmp_path: Path) -> None:
+    ws = tmp_path / "ws_u7_roles"
+    ws.mkdir()
+    project_init(str(ws), name="u7-roles", stack="python")
+
+    u7_roles = ("entity", "value", "policy", "port", "adapter", "Adapter", "service", "controller")
+    explicit_agents = ("test-engineer", "doc-writer", "nvgt-audiogame-specialist")
+    subtasks: list[dict[str, object]] = [
+        {"id": f"U{idx}", "title": f"Papel {role_name}", "role": role_name, "files": [f"src/u{idx}.py"], "depends_on": []}
+        for idx, role_name in enumerate(u7_roles, start=1)
+    ]
+    subtasks.extend(
+        {"id": f"A{idx}", "title": f"Agente {agent_name}", "role": agent_name, "files": [f"src/a{idx}.py"], "depends_on": []}
+        for idx, agent_name in enumerate(explicit_agents, start=1)
+    )
+    subtasks.append(
+        {
+            "id": "B1",
+            "title": "Ambos role e suggested_agent",
+            "role": "adapter",
+            "suggested_agent": "test-engineer",
+            "files": ["src/b1.py"],
+            "depends_on": [],
+        }
+    )
+
+    adapter = ProjectDbTasksAdapter()
+    upserted = adapter.upsert_feature_tasks(ws, "feat-u7", subtasks)
+    assert upserted["ok"] is True and upserted["upserted_count"] == len(subtasks)
+
+    read_doc = adapter.read_feature_tasks(ws, "feat-u7")
+    ready = tasks_ready(str(ws), "feat-u7", max_parallel=20)
+    assert ready["ok"] is True
+
+    read_by_id = {item["id"]: item for item in read_doc["subtasks"]}
+    ready_by_id = {item["id"]: item for item in ready["batch"]}
+    assert set(read_by_id) == set(ready_by_id) == {str(item["id"]) for item in subtasks}
+
+    for idx, role_name in enumerate(u7_roles, start=1):
+        sid = f"U{idx}"
+        assert read_by_id[sid]["role"] == role_name
+        assert read_by_id[sid]["suggested_agent"] == "coder"
+        assert ready_by_id[sid]["role"] == role_name
+        assert ready_by_id[sid]["suggested_agent"] == "coder"
+
+    for idx, agent_name in enumerate(explicit_agents, start=1):
+        sid = f"A{idx}"
+        assert read_by_id[sid]["suggested_agent"] == agent_name
+        assert ready_by_id[sid]["suggested_agent"] == agent_name
+
+    assert read_by_id["B1"]["suggested_agent"] == "test-engineer"
+    assert ready_by_id["B1"]["suggested_agent"] == "test-engineer"
+    assert ProjectDbCoreAdapter.check_integrity(ws)["ok"] is True

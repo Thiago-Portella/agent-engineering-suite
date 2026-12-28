@@ -287,6 +287,10 @@ def test_readonly_rg_context_flag_allow_and_fail_closed_blocks() -> None:
         'rg -n -C 2 -- "foo" src/a.py',
         'rg -C 2 -C=4 "foo" src/a.py',
         'rg -n -C 3 "foo" src/ | Select-Object -First 5',
+        'rg -c "a" src/',
+        'rg.exe -c "foo" src/a.py',
+        'rg -n -c "foo" src/a.py',
+        'rg -c "foo" src/ | Select-Object -First 5',
     )
     for cmd in allowed:
         assert is_safe_readonly_command(cmd) is True, cmd
@@ -295,7 +299,6 @@ def test_readonly_rg_context_flag_allow_and_fail_closed_blocks() -> None:
         "rg -C",
         'rg -C abc "a" src/',
         'rg.exe -C evil "foo" src/a.py',
-        'rg.exe -c "foo" src/a.py',
         'rg -C -1 "a" src/',
         'rg -C "5" "a" src/',
         'rg "-C" 5 "a" src/',
@@ -308,10 +311,15 @@ def test_readonly_rg_context_flag_allow_and_fail_closed_blocks() -> None:
         'rg -C 5 "a" ; rm -rf /',
         'rg -C 5 --pre=cat "a" src/',
         'rg -C 5 --pre-glob="*.py" "a" src/',
-        'rg -c "a" src/',
         'rg -c5 "a" src/',
+        'rg -c=5 "a" src/',
+        'rg "-c" "a" src/',
+        'rg -n -- -c "a" src/',
+        'rg -c --pre=cat "a" src/',
+        'rg -c "a" ; rm -rf /',
         'rg -n -- -C 5 "a" src/',
         "python -C 5",
+        'python -c "print(1)"',
         "sh -C 5",
         "git -C 5",
         "git -c core.fsmonitor=calc status",
@@ -329,10 +337,18 @@ def test_readonly_rg_context_flag_allow_and_fail_closed_blocks() -> None:
         ("RG", False),
         ("foo", True),
     ]
+    assert _strip_safe_rg_context_flags([("rg", False), ("-c", False), ("foo", True)]) == [("rg", False), ("foo", True)]
+    assert _strip_safe_rg_context_flags([("rg.exe", False), ("-n", False), ("-c", False), ("foo", True)]) == [
+        ("rg.exe", False),
+        ("-n", False),
+        ("foo", True),
+    ]
     quoted_head = [("rg", True), ("-C", False), ("5", False)]
     assert _strip_safe_rg_context_flags(quoted_head) == quoted_head
     after_dd = [("rg", False), ("--", False), ("-C", False), ("5", False)]
     assert _strip_safe_rg_context_flags(after_dd) == after_dd
+    after_dd_c = [("rg", False), ("--", False), ("-c", False)]
+    assert _strip_safe_rg_context_flags(after_dd_c) == after_dd_c
     assert _strip_safe_rg_context_flags([("rg", False), ("-C", False), ("5", True)]) is None
     assert _strip_safe_rg_context_flags([("rg", False), ("-C", False), ("\u00b2", False)]) is None
     assert _strip_safe_rg_context_flags([("rg", False), ("-C\u00b2", False)]) is None

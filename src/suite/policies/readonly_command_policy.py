@@ -252,7 +252,7 @@ def _has_unsafe_git_ls_files_arg(args: list[tuple[str, bool]]) -> bool:
 
 
 def _strip_safe_rg_context_flags(token_pairs: list[tuple[str, bool]]) -> list[tuple[str, bool]] | None:
-    """Remove flags de contexto -C <N>/-C<N>/-C=<N> exclusivas de rg/rg.exe (fail-closed)."""
+    """Remove flags de contexto -C <N>/-C<N>/-C=<N> e contagem -c (--count) exclusivas de rg/rg.exe (fail-closed)."""
     if not token_pairs or token_pairs[0][1] or token_pairs[0][0].lower() not in {"rg", "rg.exe"}: return token_pairs
     out: list[tuple[str, bool]] = [token_pairs[0]]
     i, n, opts_done = 1, len(token_pairs), False
@@ -266,6 +266,8 @@ def _strip_safe_rg_context_flags(token_pairs: list[tuple[str, bool]]) -> list[tu
             elif tok.startswith("-C"):
                 rest = tok[3:] if tok.startswith("-C=") else tok[2:]
                 if not (rest.isascii() and rest.isdigit()): return None
+                i += 1; continue
+            elif tok == "-c":
                 i += 1; continue
         out.append((tok, is_quoted)); i += 1
     return out
