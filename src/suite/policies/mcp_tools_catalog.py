@@ -27,10 +27,15 @@ CORE_TOOLS_CATALOG: tuple[dict[str, Any], ...] = (
     },
     {
         "name": "check_code_gates",
-        "description": "Valida Gate U7 (Role:, <= 350 linhas prod / <= 500 testes, nomes) e AST multi-linguagem em um arquivo (params: file_path, content, is_new_file).",
+        "description": "Valida Gate U7 (Role:, <= 350 linhas prod / <= 500 testes, nomes) e AST multi-linguagem em um arquivo (params: file_path, workspace, content, is_new_file).",
         "inputSchema": {
             "type": "object",
-            "properties": {"file_path": {"type": "string"}, "content": {"type": "string"}, "is_new_file": {"type": "boolean"}},
+            "properties": {
+                "file_path": {"type": "string"},
+                "workspace": {"type": "string", "default": ""},
+                "content": {"type": "string"},
+                "is_new_file": {"type": "boolean"},
+            },
             "required": ["file_path"],
         },
     },

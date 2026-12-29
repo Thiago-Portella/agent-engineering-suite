@@ -33,7 +33,7 @@ from suite.services.telemetry_service import (
     telemetry_scan,
     telemetry_verify,
 )
-from suite.services.verification_service import check_file_gates
+from suite.services.verification_service import check_file_gates, normalize_and_contain_gate_target
 from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
@@ -91,6 +91,19 @@ def dispatch_code_intel(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _dispatch_check_code_gates(args: dict[str, Any]) -> dict[str, Any]:
+    """Despacha check_code_gates com isolamento de workspace, normalização e bloqueio de path traversal."""
+    raw_fp_val = args.get("file_path")
+    if not isinstance(raw_fp_val, str) or not raw_fp_val.strip() or "\x00" in raw_fp_val:
+        raise ValueError("Caminho inválido para check_code_gates.")
+    raw_fp = raw_fp_val.strip()
+    raw_ws = args.get("workspace")
+    ws_given = raw_ws is not None and bool(str(raw_ws).strip())
+    ws = _resolve_mcp_workspace("check_code_gates", args, mutating=False) if (ws_given or not Path(raw_fp).is_absolute()) else None
+    target = normalize_and_contain_gate_target(raw_fp, workspace=ws)
+    return check_file_gates(target, content=args.get("content"), is_new_file=args.get("is_new_file"), workspace=ws)
+
+
 def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Roteia chamadas de ferramentas MCP para os serviços correspondentes."""
     if name.startswith("project_"):
@@ -105,7 +118,7 @@ def dispatch_mcp_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         conv_id = "" if args.get("conv_id") is None else str(args.get("conv_id"))
         return PresenceCoordService().get_workspace_status(ws, conv_id)
     if name == "check_code_gates":
-        return check_file_gates(str(args["file_path"]), content=args.get("content"), is_new_file=args.get("is_new_file"))
+        return _dispatch_check_code_gates(args)
     if name == "verify_full_suite":
         ws = _resolve_mcp_workspace(name, args, mutating=True)
         return verify_workspace_suite(ws, str(args.get("conv_id") or "default"))

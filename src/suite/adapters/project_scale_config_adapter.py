@@ -209,12 +209,28 @@ def load_project_scale_config(workspace: str | Path) -> ProjectScaleConfig:
 
 
 def resolve_workspace_relative_path(workspace: str | Path, file_path: str | Path) -> str:
-    """Resolve file_path relativo sob workspace quando não for absoluto nem existir no CWD."""
+    """Resolve file_path relativo sob workspace quando não for absoluto (sem vazar arquivos do CWD)."""
     ws_str = str(workspace or "").strip()
     fp_str = str(file_path or "")
     if not ws_str or not fp_str:
         return fp_str
     fp_obj = Path(fp_str)
-    if fp_obj.is_absolute() or fp_obj.exists():
+    if fp_obj.is_absolute():
         return fp_str
     return str(Path(ws_str) / fp_obj)
+
+
+def normalize_and_contain_gate_target(file_path: Any, workspace: str | None = None) -> str:
+    """Valida, confina em workspace (quando informado) e normaliza '..' para check-gates/check_code_gates."""
+    if not isinstance(file_path, str) or not file_path.strip() or "\x00" in file_path:
+        raise ValueError("Caminho inválido para check_code_gates.")
+    raw_fp = file_path.strip()
+    fp_obj = Path(raw_fp)
+    ws_str = str(workspace or "").strip()
+    if ws_str:
+        ws_root = Path(ws_str).resolve()
+        candidate = (fp_obj if fp_obj.is_absolute() else (ws_root / fp_obj)).resolve()
+        if not candidate.is_relative_to(ws_root):
+            raise ValueError("Caminho fora do workspace informado.")
+        return candidate.relative_to(ws_root).as_posix()
+    return str(fp_obj.resolve())

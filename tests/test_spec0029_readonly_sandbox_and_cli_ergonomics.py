@@ -278,8 +278,13 @@ def test_cli_b64_query_review_verdict_and_check_gates_workspace(tmp_path: Path, 
     rc_cg_legacy = suite_cli.main(["check-gates", "--file-path", str(ok_file)])
     assert rc_cg_legacy == 0 and json.loads(capsys.readouterr().out)["ok"] is True
 
-    rc_cg_abs = suite_cli.main(["check-gates", "--workspace", str(ws), "--file-path", str(outside)])
-    assert rc_cg_abs == 0 and json.loads(capsys.readouterr().out)["ok"] is True
+    rc_cg_abs_out = suite_cli.main(["check-gates", "--workspace", str(ws), "--file-path", str(outside)])
+    out_abs_out = json.loads(capsys.readouterr().out)
+    assert rc_cg_abs_out == 1 and out_abs_out["ok"] is False and "fora do workspace" in out_abs_out["error"]
+
+    rc_cg_abs_in = suite_cli.main(["check-gates", "--workspace", str(ws), "--file-path", str(ok_file)])
+    out_abs_in = json.loads(capsys.readouterr().out)
+    assert rc_cg_abs_in == 0 and out_abs_in["ok"] is True and out_abs_in["file_path"] == "src/ok.py"
 
 
 def test_gate_status_auto_resolution_and_store_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

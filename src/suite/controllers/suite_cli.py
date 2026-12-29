@@ -26,7 +26,7 @@ from suite.services.review_certification_service import (
 from suite.services.runtime_env_service import bootstrap_managed_venv, get_suite_status, run_manual_or_scheduled_update
 from suite.services.task_workspace_service import tmp_clean
 from suite.services.telemetry_service import telemetry_migrate, telemetry_register_plugin, telemetry_scan, telemetry_verify
-from suite.services.verification_service import check_file_gates
+from suite.services.verification_service import check_file_gates, normalize_and_contain_gate_target
 from suite.services.workspace_doctor_service import session_bundle, workspace_doctor
 
 
@@ -187,15 +187,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.cmd == "check-gates":
         def _run_gates() -> dict[str, Any]:
-            target_path = args.file_path
-            ws_arg = (args.workspace or "").strip()
-            if ws_arg and not Path(target_path).is_absolute():
-                ws_root = Path(ws_arg).resolve()
-                candidate = (ws_root / target_path).resolve()
-                if not candidate.is_relative_to(ws_root):
-                    return {"ok": False, "error": "Caminho fora do workspace informado."}
-                target_path = str(candidate)
-            return check_file_gates(target_path, is_new_file=True if args.new_file else None, workspace=(ws_arg or None))
+            ws_arg = (args.workspace or "").strip() or None
+            target = normalize_and_contain_gate_target(args.file_path, workspace=ws_arg)
+            return check_file_gates(target, is_new_file=True if args.new_file else None, workspace=ws_arg)
         return _run_guarded(_run_gates)
     if args.cmd == "verify":
         return _run_guarded(lambda: verify_workspace_suite(workspace=args.workspace, conv_id=args.conv_id))
