@@ -37,10 +37,41 @@ _DIRTY_IGNORED_DIRS: frozenset[str] = frozenset(
         "venv",
         "build",
         "dist",
+        "coverage",
+        "lcov-report",
+        ".wrangler",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".nyc_output",
+        "target",
     }
 )
 _NON_RUNTIME_DIRS: frozenset[str] = frozenset(
-    {".git", ".tmp", ".agents", "tests", "test", "__tests__", "node_modules", "scratch", "build", "dist", ".venv", "venv"}
+    {
+        ".git",
+        ".tmp",
+        ".agents",
+        "tests",
+        "test",
+        "__tests__",
+        "node_modules",
+        "scratch",
+        "build",
+        "dist",
+        ".venv",
+        "venv",
+        "coverage",
+        "lcov-report",
+        ".wrangler",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".nyc_output",
+        "target",
+    }
 )
 
 _NUMSTAT_LINE_RE = re.compile(r"^(\d+)\t(\d+)\t(.+)$", re.ASCII)

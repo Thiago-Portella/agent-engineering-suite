@@ -27,14 +27,16 @@ from suite.adapters.verify_command_adapter import (
     sanitize_env_path,
 )
 from suite.policies.change_impact_policy import is_dirty_tracked_file
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_test_code_file
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, LATIN1_TEXT_EXTENSIONS, is_js_ts_tooling_or_declaration_file, is_test_code_file
 from suite.policies.mutation_scope_policy import TestReferenceIndex, build_test_reference_index, should_disable_pytest_autoload
 from suite.policies.test_rigor_policy import find_untested_modules_ast
 from suite.policies.ts_mutation_policy import TS_CODE_SUFFIXES
 from suite.policies.verify_command_policy import detect_zero_test_pass
 
 _DEFAULT_RUN_SILENT, _DEFAULT_RESOLVE_REAL_PYTHON, _DEFAULT_RUN_STATIC = run_silent, resolve_real_python_executable, run_repo_static_checks
-_SKIP_TEST_WALK_DIRS = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".hypothesis", ".tmp"})
+_SKIP_TEST_WALK_DIRS = frozenset(
+    {".git", "node_modules", "__pycache__", ".venv", "venv", ".pytest_cache", ".hypothesis", ".tmp", "coverage", "lcov-report", ".wrangler", "dist", "build", "target", ".next", ".nuxt", ".svelte-kit", ".turbo", ".nyc_output"}
+)
 _ARGV_STACK_MAP = {
     "python": "python", "python3": "python", "py": "python", "pytest": "python", "unittest": "python", "tox": "python", "nox": "python",
     "npm": "node", "npx": "node", "pnpm": "node", "yarn": "node", "bun": "node", "vitest": "node", "jest": "node", "mocha": "node", "node": "node",
@@ -66,7 +68,7 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     root_res = root.resolve()
     if any((d / ".git").exists() for d in (root, *root.parents)):
         try:
-            proc = run_silent(["git", "-c", "core.quotePath=false", "status", "--porcelain"], cwd=root, timeout=5.0)
+            proc = run_silent(["git", "-c", "core.quotePath=false", "status", "--porcelain", "-uall"], cwd=root, timeout=5.0)
             if proc.returncode == 0:
                 found: list[Path] = []
                 for raw_line in proc.stdout.splitlines():
@@ -83,8 +85,9 @@ def inspect_git_modified_code_files(workspace_dir: str | Path) -> list[Path]:
     # Fallback ultrarrápido com teto seguro para diretórios temporários sem Git
     fallback: list[Path] = []
     for sub in root.rglob("*"):
-        if any(p in sub.parts for p in (".git", "node_modules", "__pycache__", ".venv", "venv")): continue
-        if sub.is_file() and is_dirty_tracked_file(sub.relative_to(root).as_posix()):
+        rel_sub = sub.relative_to(root)
+        if any(p.lower() in _SKIP_TEST_WALK_DIRS for p in rel_sub.parts[:-1]): continue
+        if sub.is_file() and is_dirty_tracked_file(rel_sub.as_posix()):
             fallback.append(sub.resolve())
             if len(fallback) >= 1500: break
     return fallback
@@ -168,7 +171,7 @@ def execute_mutation_trial(
 def _collect_workspace_test_map(root: Path) -> dict[Path, str]:
     tmap, root_res = {}, root.resolve()
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_TEST_WALK_DIRS)
+        dirnames[:] = sorted(d for d in dirnames if d.lower() not in _SKIP_TEST_WALK_DIRS)
         base, rel_dir = Path(dirpath), Path(dirpath).relative_to(root).as_posix()
         for fname in sorted(filenames):
             f = base / fname
@@ -244,9 +247,12 @@ def execute_full_workspace_verification(
         test_map[p], rel_test_sources[rel_key], rel_to_path[rel_key] = txt, txt, p
     py_exec_test_sources = {rel: txt for rel, txt in rel_test_sources.items() if rel.lower().endswith(".py") and is_test_code_file(rel) and ((st := Path(rel).stem.lower()).startswith("test_") or st.endswith("_test"))}
     new_prod_rel = [
-        (np_res.relative_to(ws_root).as_posix() if np_res.is_relative_to(ws_root) else str(nf).replace("\\", "/"))
+        rel_np
         for nf in new_prod_files
-        if (np_res := (Path(nf).resolve() if Path(nf).is_absolute() else (ws_root / nf).resolve())).is_file() and np_res.stem != "__init__"
+        if (np_res := (Path(nf).resolve() if Path(nf).is_absolute() else (ws_root / nf).resolve())).is_file()
+        and np_res.stem != "__init__"
+        and is_dirty_tracked_file(rel_np := (np_res.relative_to(ws_root).as_posix() if np_res.is_relative_to(ws_root) else str(nf).replace("\\", "/")))
+        and not is_js_ts_tooling_or_declaration_file(rel_np)
     ]
     untested_new = find_untested_modules_ast(new_prod_rel, rel_test_sources) if new_prod_rel else []
     if untested_new: return _fail_verify(cmd_label, f"Novos módulos de produção sem referência em testes: {', '.join(untested_new)}")

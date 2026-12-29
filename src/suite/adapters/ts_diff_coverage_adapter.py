@@ -11,7 +11,11 @@ from typing import Any
 
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.ts_mutation_adapter import find_nearest_ts_subproject_root
-from suite.policies.code_hygiene_policy import is_test_code_file
+from suite.policies.code_hygiene_policy import (
+    IGNORED_GENERATED_DIR_PARTS,
+    is_js_ts_tooling_or_declaration_file,
+    is_test_code_file,
+)
 from suite.policies.ts_coverage_policy import (
     combine_diff_coverage_results,
     evaluate_ts_diff_coverage,
@@ -20,7 +24,10 @@ from suite.policies.ts_coverage_policy import (
 )
 from suite.policies.ts_mutation_policy import TS_CODE_SUFFIXES, is_ts_test_file
 
-_IGNORED_TREE_PARTS = frozenset({"node_modules", ".git", "dist", "build", "coverage", "__pycache__", ".venv", "venv"})
+_IGNORED_TREE_PARTS = (
+    frozenset({"node_modules", ".git", "dist", "build", "coverage", "__pycache__", ".venv", "venv"})
+    | IGNORED_GENERATED_DIR_PARTS
+)
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 _COVERAGE_ARTIFACTS: tuple[tuple[str, str], ...] = (
     ("lcov.info", "lcov"),
@@ -87,7 +94,7 @@ def _resolve_contained_ts_diff_target(root_res: Path, raw_rel: str) -> tuple[str
         return None
     if {p.lower() for p in Path(rel_posix).parts} & _IGNORED_TREE_PARTS:
         return None
-    if is_ts_test_file(rel_posix) or is_test_code_file(rel_posix):
+    if is_ts_test_file(rel_posix) or is_test_code_file(rel_posix) or is_js_ts_tooling_or_declaration_file(rel_posix):
         return None
     return rel_posix, resolved
 

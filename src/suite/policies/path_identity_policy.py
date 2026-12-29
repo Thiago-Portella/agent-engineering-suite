@@ -21,8 +21,8 @@ def extract_stem_and_suffix(file_path: str) -> tuple[str, str, list[str]]:
         return "", "", []
     parts = [p for p in norm.split("/") if p and p != "."]
     name = parts[-1] if parts else ""
-    if "." in name and not name.startswith("."):
-        idx = name.rfind(".")
+    idx = name.rfind(".")
+    if 0 < idx < len(name) - 1 and name[:idx].strip("."):
         return name[:idx], name[idx:].lower(), parts
     return name, "", parts
 

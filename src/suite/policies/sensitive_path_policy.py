@@ -8,7 +8,7 @@ import re
 from typing import Any
 
 from suite.policies.change_impact_policy import is_critical_runtime_config
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS
+from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, IGNORED_GENERATED_DIR_PARTS
 from suite.policies.path_identity_policy import extract_stem_and_suffix, is_test_module_path
 
 DEFAULT_SENSITIVE_PATHS: tuple[str, ...] = (
@@ -23,27 +23,30 @@ DEFAULT_SENSITIVE_PATHS: tuple[str, ...] = (
     "crypto",
 )
 
-NON_PROD_DIR_PARTS: frozenset[str] = frozenset(
-    {
-        "tests",
-        "test",
-        "__tests__",
-        "spec",
-        "specs",
-        "fixtures",
-        "examples",
-        "scratch",
-        ".agents",
-        ".git",
-        ".venv",
-        "venv",
-        "node_modules",
-        "__pycache__",
-        ".tmp",
-        "dist",
-        "build",
-        "target",
-    }
+NON_PROD_DIR_PARTS: frozenset[str] = (
+    frozenset(
+        {
+            "tests",
+            "test",
+            "__tests__",
+            "spec",
+            "specs",
+            "fixtures",
+            "examples",
+            "scratch",
+            ".agents",
+            ".git",
+            ".venv",
+            "venv",
+            "node_modules",
+            "__pycache__",
+            ".tmp",
+            "dist",
+            "build",
+            "target",
+        }
+    )
+    | IGNORED_GENERATED_DIR_PARTS
 )
 
 _CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")

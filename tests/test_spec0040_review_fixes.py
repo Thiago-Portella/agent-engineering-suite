@@ -4,13 +4,21 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
 
+from suite.adapters import module_scanner_adapter as msa
+from suite.adapters import mutation_batch_adapter as mba
 from suite.adapters import ts_diff_coverage_adapter
+from suite.adapters import verification_state_adapter as vsa
 from suite.adapters.mutation_batch_adapter import run_parallel_mutation_batch
 from suite.adapters.ts_diff_coverage_adapter import measure_ts_diff_coverage
+from suite.policies import change_impact_policy as cip
+from suite.policies import code_hygiene_policy as chp
+from suite.policies import sensitive_path_policy as spp
+from suite.services.project_db_service import project_init
 from suite.policies.ts_coverage_policy import (
     evaluate_ts_diff_coverage,
     parse_istanbul_v8_json,
@@ -291,3 +299,189 @@ def test_mutation_batch_skips_ts_test_files_across_all_filter_branches(tmp_path:
     assert res["mutants_tested"] == 1
     assert res["mutants_survived"] == 0
     assert called == ["prod.ts"]
+
+
+def test_js_ts_tooling_and_declaration_files_exempt_from_role_but_keep_suppressions_guard() -> None:
+    """Configs *.config.{ts,js} e *.d.ts dispensam Role:, mas bloqueiam @ts-ignore; módulos reais seguem exigindo Role:."""
+    tooling_paths = (
+        "cloud/api/vitest.config.ts", "vite.config.ts", "jest.config.js",
+        "cloud/api/src/env.d.ts", "cloudflare-env.d.ts",
+        ".eslintrc.js", ".prettierrc.js", ".babelrc.js", ".stylelintrc.js", ".mocharc.js",
+    )
+    for rel in tooling_paths:
+        assert chp.is_js_ts_tooling_or_declaration_file(rel) is True, rel
+        assert chp.is_production_code_file(rel) is False, rel
+        assert chp.validate_code_hygiene(rel, "export default { test: true };\n", is_new_file=True) == [], rel
+        suppressed = chp.validate_code_hygiene(rel, "// @ts-ignore\nexport default { test: true };\n", is_new_file=True)
+        assert suppressed and any("@ts-ignore" in msg for msg in suppressed), rel
+
+    for rc_mod in (".eslintrc.cjs", ".eslintrc.mjs"):
+        assert chp.is_js_ts_tooling_or_declaration_file(rc_mod) is True, rc_mod
+        assert chp.is_production_code_file(rc_mod) is False, rc_mod
+
+    prod_paths = (
+        "src/app_config.ts", "src/config.ts", "src/packaging_config.py",
+        "src/.config.ts", "src/.d.ts", "src/d.ts",
+        "src/..config.ts", "src/..d.ts", "src/ .config.ts", "src/ .d.ts", "src/..rc.js", "src/.rc.js",
+    )
+    for rel in prod_paths:
+        assert chp.is_js_ts_tooling_or_declaration_file(rel) is False, rel
+        assert chp.is_production_code_file(rel) is True, rel
+        sample = "VALUE = 1\n" if rel.endswith(".py") else "export const value = 1;\n"
+        missing_role = chp.validate_code_hygiene(rel, sample, is_new_file=True)
+        assert missing_role and any("Role:" in msg for msg in missing_role), rel
+
+
+def test_verify_and_mutation_batch_skip_ts_tooling_and_declaration_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """verify não exige teste AST para vitest.config.ts/env.d.ts e mutation_batch gera 0 jobs para vitest.config.ts."""
+    ws = tmp_path / "ts_tooling_ws"
+    (ws / "cloud" / "api" / "src").mkdir(parents=True)
+    (ws / "cloud" / "api" / "tests").mkdir(parents=True)
+    (ws / "package.json").write_text(
+        json.dumps({"scripts": {"test": "vitest run"}, "devDependencies": {"vitest": "^2.0.0"}}),
+        encoding="utf-8",
+    )
+    (ws / "cloud" / "api" / "vitest.config.ts").write_text(
+        "// Role: adapter\nexport const timeout = 10 + 5;\n",
+        encoding="utf-8",
+    )
+    (ws / "cloud" / "api" / "src" / "env.d.ts").write_text(
+        "export interface Env { DB: string }\n",
+        encoding="utf-8",
+    )
+    (ws / "cloud" / "api" / "src" / "app_config.ts").write_text(
+        "// Role: policy\nexport function calc(x: number) { return x + 1; }\n",
+        encoding="utf-8",
+    )
+    test_src = (
+        'import { expect, test } from "vitest";\n'
+        'import { calc } from "../src/app_config";\n'
+        'test("calc", () => { expect(calc(1)).toBe(2); });\n'
+    )
+    (ws / "cloud" / "api" / "tests" / "app_config.test.ts").write_text(test_src, encoding="utf-8")
+
+    monkeypatch.setattr(
+        vsa,
+        "run_silent",
+        lambda argv, **kw: subprocess.CompletedProcess(args=list(argv), returncode=0, stdout="1 passed\n", stderr=""),
+    )
+    rv = vsa.execute_full_workspace_verification(
+        str(ws),
+        touched_files=[],
+        new_prod_files=["cloud/api/vitest.config.ts", "cloud/api/src/env.d.ts"],
+    )
+    assert rv["ok"] is True, rv
+    assert "Novos módulos de produção sem referência em testes" not in str(rv.get("error") or "")
+
+    diff_lines_cf = {
+        "cloud/api/vitest.config.ts": {2},
+        "cloud/api/src/app_config.ts": {2},
+    }
+    rel_test_sources = {"cloud/api/tests/app_config.test.ts": test_src}
+    jobs = mba._prepare_mutation_jobs(
+        ws.resolve(),
+        touched_files=["cloud/api/vitest.config.ts", "cloud/api/src/app_config.ts"],
+        rel_to_path={},
+        rel_test_sources=rel_test_sources,
+        ordered_exec_keys=[],
+        test_ref_index={},
+        diff_lines_cf=diff_lines_cf,
+        effective_py="python",
+        custom_mut_cmd="",
+    )
+    assert [tp.name for _, tp, *_ in jobs] == ["app_config.ts"]
+
+    called: list[str] = []
+
+    def fake_ts_trial(target_path: str, ws_root: Path, target_lines: set[int] | None, **kwargs: object) -> dict[str, object]:
+        called.append(Path(target_path).name)
+        return {"success": True, "mutants_tested": 1, "killed": 1, "survived": []}
+
+    batch = mba.run_parallel_mutation_batch(
+        ws,
+        touched_files=["cloud/api/vitest.config.ts", "cloud/api/src/app_config.ts"],
+        rel_to_path={},
+        rel_test_sources=rel_test_sources,
+        ordered_exec_keys=[],
+        test_ref_index={},
+        diff_lines_cf=diff_lines_cf,
+        effective_py="python",
+        ts_trial_fn=fake_ts_trial,
+    )
+    assert batch["ok"] is True
+    assert batch["mutants_tested"] == 1
+    assert batch["mutants_survived"] == 0
+    assert called == ["app_config.ts"]
+
+
+def test_generated_coverage_and_wrangler_dirs_ignored_by_dirty_hygiene_and_git_inspect(fast_git_repo: Path) -> None:
+    """Diretórios gerados (coverage/lcov-report, .wrangler) são ignorados por dirty, hygiene e inspect_git_modified_code_files."""
+    cov_rel = "cloud/api/coverage/lcov-report/block-navigation.js"
+    wrangler_rel = "cloud/api/.wrangler/tmp/worker.js"
+    app_rel = "cloud/api/src/app.ts"
+
+    assert cip.is_dirty_tracked_file(cov_rel) is False
+    assert cip.is_dirty_tracked_file(wrangler_rel) is False
+    assert cip.is_dirty_tracked_file(app_rel) is True
+    assert chp.is_production_code_file(cov_rel) is False
+    assert chp.is_test_code_file(cov_rel) is False
+    assert chp.is_production_code_file(wrangler_rel) is False
+    assert chp.is_test_code_file(wrangler_rel) is False
+    assert chp.is_test_code_file("cloud/api/coverage/lcov-report/nav.test.js") is False
+    assert {"coverage", "lcov-report", ".wrangler"} <= spp.NON_PROD_DIR_PARTS
+    assert spp.is_sensitive_production_path("cloud/api/coverage/auth.js") is False
+    assert spp.is_sensitive_production_path("cloud/api/.wrangler/auth.js") is False
+    assert chp.validate_code_hygiene(cov_rel, "/* eslint-disable */\nfunction x(){}", is_new_file=True) == []
+    assert chp.validate_code_hygiene(wrangler_rel, "function x(){}", is_new_file=True) == []
+
+    (fast_git_repo / ".gitignore").write_text("cloud/*/coverage/\n", encoding="utf-8")
+    for rel, body in (
+        (cov_rel, "/* eslint-disable */\nfunction nav() { return 1; }\n"),
+        (wrangler_rel, "export default { fetch() { return new Response('ok'); } };\n"),
+        (app_rel, "// Role: adapter\nexport const ready = true;\n"),
+    ):
+        target = fast_git_repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body, encoding="utf-8")
+
+    found = vsa.inspect_git_modified_code_files(fast_git_repo)
+    found_rels = {p.relative_to(fast_git_repo.resolve()).as_posix() for p in found}
+    assert app_rel in found_rels
+    assert cov_rel not in found_rels
+    assert not any("coverage/" in rel or ".wrangler/" in rel for rel in found_rels)
+
+
+def test_ts_diff_target_scanner_and_test_walk_ignore_generated_and_tooling(tmp_path: Path) -> None:
+    """_resolve_contained_ts_diff_target, scan_disk_modules e _collect_workspace_test_map ignoram gerados e tooling JS/TS."""
+    ws = tmp_path / "ws_hotfix"
+    files = {
+        "cloud/api/src/app.ts": "// Role: adapter\nexport const ok = true;\n",
+        "cloud/api/src/env.d.ts": "export interface Env { DB: string }\n",
+        "cloud/api/vitest.config.ts": "export default { test: true };\n",
+        "cloud/api/Coverage/lcov-report/block-navigation.js": "function nav() { return 1; }\n",
+        "cloud/api/Coverage/lcov-report/nav.test.js": "test('x', () => expect(1).toBe(1));\n",
+        "cloud/web/coverage/lcov-report/block-navigation.js": "function nav() { return 1; }\n",
+        "cloud/api/.wrangler/tmp/worker.js": "export default {};\n",
+    }
+    for rel, body in files.items():
+        p = ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    root_res = ws.resolve()
+    for ignored in (
+        "cloud/web/coverage/lcov-report/block-navigation.js",
+        "cloud/api/Coverage/lcov-report/block-navigation.js",
+        "cloud/api/.wrangler/tmp/worker.js",
+        "cloud/api/vitest.config.ts",
+        "cloud/api/src/env.d.ts",
+    ):
+        assert ts_diff_coverage_adapter._resolve_contained_ts_diff_target(root_res, ignored) is None, ignored
+    assert ts_diff_coverage_adapter._resolve_contained_ts_diff_target(root_res, "cloud/api/src/app.ts") is not None
+
+    assert [m["path"] for m in msa.scan_disk_modules(ws)] == ["cloud/api/src/app.ts"]
+    project_init(str(ws), name="hotfix", summary="s", source_roots=["cloud/api"])
+    assert [m["path"] for m in msa.scan_disk_modules(ws)] == ["cloud/api/src/app.ts"]
+    assert vsa._collect_workspace_test_map(root_res) == {}

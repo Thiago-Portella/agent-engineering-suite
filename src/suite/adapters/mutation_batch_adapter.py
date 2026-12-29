@@ -16,7 +16,8 @@ from typing import Any
 from suite.adapters.mutation_runner_adapter import run_isolated_mutation_trial
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.ts_mutation_adapter import find_nearest_ts_subproject_root, run_isolated_ts_mutation_trial
-from suite.policies.code_hygiene_policy import is_test_code_file
+from suite.policies.change_impact_policy import is_dirty_tracked_file
+from suite.policies.code_hygiene_policy import is_js_ts_tooling_or_declaration_file, is_test_code_file
 from suite.policies.mutation_scope_policy import (
     TestReferenceIndex,
     collect_sources_covered_by_targets,
@@ -158,7 +159,13 @@ def _prepare_mutation_jobs(
             cmd = custom_mut_cmd or shlex.join(mut_argv)
             jobs.append(("py", tp, cmd, should_disable_pytest_autoload(covered_sources), diff_lines if diff_lines else None))
         elif suffix in TS_CODE_SUFFIXES:
-            if target_rel in rel_to_path or is_test_code_file(target_rel) or is_ts_test_file(target_rel):
+            if (
+                target_rel in rel_to_path
+                or is_test_code_file(target_rel)
+                or is_ts_test_file(target_rel)
+                or is_js_ts_tooling_or_declaration_file(target_rel)
+                or not is_dirty_tracked_file(target_rel)
+            ):
                 continue
             try:
                 hdr = "\n".join(tp.read_text(encoding="utf-8", errors="ignore").splitlines()[:5])

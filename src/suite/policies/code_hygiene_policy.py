@@ -32,6 +32,24 @@ CHANGELOG_COMMENT_PATTERN = re.compile(
 MAX_NEW_FILE_LINES = 350
 MAX_TEST_FILE_LINES = 500
 _IGNORED_TEST_TREE_PARTS = frozenset({"node_modules", ".git", "__pycache__"})
+_JS_TS_TOOLING_SUFFIXES = frozenset({".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"})
+IGNORED_GENERATED_DIR_PARTS = frozenset(
+    {
+        "coverage",
+        "lcov-report",
+        ".wrangler",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".nyc_output",
+        "node_modules",
+        "dist",
+        "build",
+        "target",
+    }
+)
+_IGNORED_GENERATED_DIR_PARTS = IGNORED_GENERATED_DIR_PARTS
 _EXEMPT_WILDCARD_CHARS = frozenset("*?[]")
 _MAX_EXEMPT_GLOB_LEN = 256
 
@@ -109,9 +127,24 @@ def is_test_code_file(file_path: str) -> bool:
     _, suffix, parts = extract_stem_and_suffix(file_path)
     if not parts or suffix not in CODE_EXTENSIONS:
         return False
+    if {p.lower() for p in parts[:-1]} & IGNORED_GENERATED_DIR_PARTS:
+        return False
     if {p.lower() for p in parts} & _IGNORED_TEST_TREE_PARTS:
         return False
     return is_test_module_path(file_path, include_conftest=False)
+
+
+def is_js_ts_tooling_or_declaration_file(file_path: str) -> bool:
+    """Retorna True para configs de tooling (*.config.*, .*rc.*) e declarações (*.d.*) JS/TS."""
+    stem, suffix, parts = extract_stem_and_suffix(file_path)
+    if not parts or suffix not in _JS_TS_TOOLING_SUFFIXES:
+        return False
+    low = stem.lower()
+    if low.startswith("."):
+        return low.endswith("rc") and bool(low[1:-2].strip(". "))
+    return (low.endswith(".config") and bool(low[:-7].strip(". "))) or (
+        low.endswith(".d") and bool(low[:-2].strip(". "))
+    )
 
 
 def is_production_code_file(file_path: str) -> bool:
@@ -119,9 +152,13 @@ def is_production_code_file(file_path: str) -> bool:
     stem, suffix, parts = extract_stem_and_suffix(file_path)
     if not parts or suffix not in CODE_EXTENSIONS:
         return False
+    if {p.lower() for p in parts[:-1]} & IGNORED_GENERATED_DIR_PARTS:
+        return False
     if {p.lower() for p in parts} & EXEMPT_PATH_PARTS:
         return False
     if stem.lower() in {"__init__", "conftest", "setup", "mod", "lib", "index"}:
+        return False
+    if is_js_ts_tooling_or_declaration_file(file_path):
         return False
     return not is_test_module_path(file_path, include_conftest=True)
 
@@ -157,6 +194,9 @@ def validate_code_hygiene(
     exempt_globs: Sequence[str] | None = None,
 ) -> list[str]:
     """Valida Gate U7 + AST Python + AST Poliglota sem realizar nenhum I/O."""
+    stem, _, parts = extract_stem_and_suffix(file_path)
+    if parts and ({p.lower() for p in parts[:-1]} & IGNORED_GENERATED_DIR_PARTS):
+        return []
     violations: list[str] = []
     violations.extend(validate_python_ast_guard(file_path, content, existing_content=existing_content))
     violations.extend(
@@ -169,7 +209,6 @@ def validate_code_hygiene(
         )
     )
 
-    stem, _, parts = extract_stem_and_suffix(file_path)
     file_name = parts[-1] if parts else file_path
     lines = content.splitlines()
     is_exempt = _matches_exempt_glob(file_path, exempt_globs)

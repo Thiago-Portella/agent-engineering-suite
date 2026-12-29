@@ -11,15 +11,24 @@ from pathlib import Path
 from typing import Any
 
 from suite.adapters.project_db_core_adapter import ProjectDbCoreAdapter
-from suite.policies.code_hygiene_policy import CODE_EXTENSIONS, ROLE_PATTERN, is_test_code_file
+from suite.policies.code_hygiene_policy import (
+    CODE_EXTENSIONS,
+    IGNORED_GENERATED_DIR_PARTS,
+    ROLE_PATTERN,
+    is_js_ts_tooling_or_declaration_file,
+    is_test_code_file,
+)
 from suite.policies.project_sql_policy import VALID_MODULE_ROLES
 
 _LOGGER = logging.getLogger(__name__)
 
-_SKIP_DIRS = frozenset({
-    ".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
-    ".hypothesis", ".tmp", "dist", "build", "target", "bin", "obj",
-})
+_SKIP_DIRS = (
+    frozenset({
+        ".git", ".venv", "venv", "__pycache__", "node_modules", ".pytest_cache",
+        ".hypothesis", ".tmp", "dist", "build", "target", "bin", "obj",
+    })
+    | IGNORED_GENERATED_DIR_PARTS
+)
 _DEFAULT_TEST_DIRS = frozenset({"tests", "test", "__tests__"})
 _UNC_PREFIX_RE = re.compile(r"^[\\/]{2}")
 _DRIVE_OR_COLON_RE = re.compile(r":")
@@ -172,7 +181,7 @@ def _is_excluded_as_test(
 
 
 def _has_skipped_dir(rel_parts: tuple[str, ...]) -> bool:
-    return any(part in _SKIP_DIRS for part in rel_parts[:-1])
+    return any(part.lower() in _SKIP_DIRS for part in rel_parts[:-1])
 
 
 def _iter_safe_subdirs(parent: Path) -> list[Path]:
@@ -184,7 +193,7 @@ def _iter_safe_subdirs(parent: Path) -> list[Path]:
     result: list[Path] = []
     for entry in entries:
         name = entry.name
-        if name.startswith(".") or name in _SKIP_DIRS or name in _DEFAULT_TEST_DIRS:
+        if name.startswith(".") or name.lower() in _SKIP_DIRS or name.lower() in _DEFAULT_TEST_DIRS:
             continue
         if entry.is_symlink() or not entry.is_dir():
             continue
@@ -237,6 +246,8 @@ def _collect_from_root_entry(
         if _has_skipped_dir(rel.parts):
             continue
         rel_posix = rel.as_posix()
+        if is_js_ts_tooling_or_declaration_file(rel_posix):
+            continue
         if _is_excluded_as_test(rel_posix, test_roots, is_explicit_file=is_explicit_file):
             continue
         found[rel_posix] = item
