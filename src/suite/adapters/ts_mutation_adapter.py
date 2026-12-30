@@ -9,6 +9,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -16,15 +17,14 @@ from typing import Any
 from suite.adapters.plugin_data_paths import append_diagnostic_log
 from suite.adapters.silent_subprocess_adapter import run_silent
 from suite.adapters.verify_command_adapter import _normalize_executable, guard_executable_not_in_workspace, sanitize_env_path
-from suite.policies.ts_mutation_policy import (
-    TS_BINARY_OP_SWAPS, TS_BOOLEAN_SWAPS, TS_CODE_SUFFIXES, TS_SKIP_AST_NODE_TYPES,
-    apply_byte_span_mutation, find_ts_referencing_tests, is_ts_test_file, select_ts_mutation_candidates,
-)
+from suite.policies.ts_mutation_policy import TS_BINARY_OP_SWAPS, TS_BOOLEAN_SWAPS, TS_CODE_SUFFIXES, TS_SKIP_AST_NODE_TYPES, apply_byte_span_mutation, find_ts_referencing_tests, is_ts_test_file, select_ts_mutation_candidates
 from suite.policies.verify_command_policy import detect_zero_test_pass, validate_verify_cmd_tokens
 
 _SUFFIX_TO_PARSER_LANG = {".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript"}
 _SKIP_SCAN_DIRS = frozenset({".git", "node_modules", "dist", "build", "coverage", ".next", ".turbo", ".tmp", "__pycache__", ".venv", "venv"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+_WIN_LOCK_ERRORS = frozenset({5, 32})
+_ATOMIC_RETRY_ATTEMPTS = 8
 _THREAD_LOCAL = threading.local()
 _SUBPROJ_LOCKS_GUARD = threading.Lock()
 _SUBPROJ_LOCKS: dict[str, threading.Lock] = {}
@@ -92,7 +92,6 @@ def extract_ts_mutation_candidates(source_bytes: bytes, suffix: str) -> list[dic
     except (ImportError, OSError, RuntimeError, ValueError) as exc:
         append_diagnostic_log("ts_mutation", f"Falha ao analisar AST tree-sitter ({lang_name}): {exc}")
         return []
-
     candidates: list[dict[str, Any]] = []
     stack: list[Any] = [tree.root_node]
     while stack:
@@ -161,7 +160,6 @@ def _build_default_ts_test_command(subproj_root: Path, target_res: Path) -> list
                 pkg_data = loaded
         except (OSError, ValueError) as exc:
             append_diagnostic_log("ts_mutation", f"Falha ao ler package.json em '{subproj_root}': {exc}")
-
     scripts = pkg_data.get("scripts") if isinstance(pkg_data.get("scripts"), dict) else {}
     deps = {
         **(pkg_data.get("dependencies") if isinstance(pkg_data.get("dependencies"), dict) else {}),
@@ -177,14 +175,28 @@ def _build_default_ts_test_command(subproj_root: Path, target_res: Path) -> list
     return ["npm", "test"]
 
 
+def _is_win_transient_lock(exc: OSError) -> bool:
+    return isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in _WIN_LOCK_ERRORS
+
+
+def _retry_win_lock(op: Callable[[], Any]) -> Any:
+    for attempt in range(_ATOMIC_RETRY_ATTEMPTS):
+        try:
+            return op()
+        except OSError as exc:
+            if not _is_win_transient_lock(exc) or attempt + 1 >= _ATOMIC_RETRY_ATTEMPTS:
+                raise
+            time.sleep(0.025 * (attempt + 1))
+
+
 def _atomic_write_bytes(target_path: Path, payload: bytes) -> None:
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=target_path.parent, prefix=".suite_ts_mut_", suffix=".tmp", delete=False) as fh:
-            tmp_path = Path(fh.name)
+            src_path = tmp_path = Path(fh.name)
             fh.write(payload)
             fh.flush()
-        os.replace(tmp_path, target_path)
+        _retry_win_lock(lambda: os.replace(src_path, target_path))
         tmp_path = None
     finally:
         if tmp_path is not None and tmp_path.exists():
@@ -199,7 +211,7 @@ def _restore_original_bytes(target_path: Path, orig_bytes: bytes) -> None:
         _atomic_write_bytes(target_path, orig_bytes)
     except OSError as exc:
         append_diagnostic_log("ts_mutation", f"Fallback na restauração atômica de '{target_path}': {exc}")
-        target_path.write_bytes(orig_bytes)
+        _retry_win_lock(lambda: target_path.write_bytes(orig_bytes))
 
 
 def _runner_accepts_env(runner: Callable[..., Any]) -> bool:
@@ -237,16 +249,7 @@ def _validate_contained_ts_file(target_file: str | Path, root_res: Path) -> tupl
     return target_res, ""
 
 
-def run_isolated_ts_mutation_trial(
-    target_file: str | Path,
-    ws_root: str | Path,
-    diff_lines: set[int] | None = None,
-    *,
-    max_mutants: int = 4,
-    timeout_sec: float = 30.0,
-    runner: Callable[..., Any] | None = None,
-    test_command: list[str] | None = None,
-) -> dict[str, Any]:
+def run_isolated_ts_mutation_trial(target_file: str | Path, ws_root: str | Path, diff_lines: set[int] | None = None, *, max_mutants: int = 4, timeout_sec: float = 30.0, runner: Callable[..., Any] | None = None, test_command: list[str] | None = None) -> dict[str, Any]:
     """Executa mutação AST diff-scoped em arquivo TS/JS com escrita atômica e restauração garantida."""
     root_path = Path(ws_root)
     if not root_path.is_dir():
@@ -256,18 +259,15 @@ def run_isolated_ts_mutation_trial(
     if target_res is None:
         return _error_result(target_err)
     subproj_root = find_nearest_ts_subproject_root(target_res, root_res)
-
     with _subproject_lock(subproj_root):
         try:
             orig_bytes = target_res.read_bytes()
         except OSError as exc:
             append_diagnostic_log("ts_mutation", f"Falha ao ler '{target_res}': {exc}")
             return _error_result(f"Falha ao ler arquivo TS '{target_res.name}': {exc}")
-
         selected = select_ts_mutation_candidates(extract_ts_mutation_candidates(orig_bytes, target_res.suffix.lower()), diff_lines, max_mutants=max_mutants)
         if not selected:
             return {"success": True, "mutants_tested": 0, "killed": 0, "survived": [], "error": ""}
-
         argv = [str(tok) for tok in test_command] if test_command is not None else _build_default_ts_test_command(subproj_root, target_res)
         cmd_ok, cmd_reason = validate_verify_cmd_tokens(argv)
         if not cmd_ok:
@@ -277,15 +277,12 @@ def run_isolated_ts_mutation_trial(
             if guard_err := guard_executable_not_in_workspace(argv[0], subproj_root, extra_dirs=(root_res,), allow_node_bin=True):
                 append_diagnostic_log("ts_mutation", f"{guard_err} cmd={argv!r} root='{subproj_root}'")
                 return _error_result(guard_err)
-
         run_env = {**os.environ, "CI": "1", "PATH": sanitize_env_path(subproj_root, extra_dirs=(root_res,))}
         effective_runner = runner or run_silent
         pass_env = _runner_accepts_env(effective_runner)
         baseline_checked, baseline_err = False, ""
-
         def _invoke() -> Any:
             return effective_runner(argv, cwd=subproj_root, env=run_env, timeout=float(timeout_sec)) if pass_env else effective_runner(argv, cwd=subproj_root, timeout=float(timeout_sec))
-
         def _check_baseline_fail_closed() -> str:
             nonlocal baseline_checked, baseline_err
             if baseline_checked:
@@ -298,7 +295,6 @@ def run_isolated_ts_mutation_trial(
             except OSError as exc:
                 baseline_err = f"Baseline TS falhou sem mutação: {exc}"
             return baseline_err
-
         survived: list[dict[str, Any]] = []
         killed = tested = 0
         for mutant in selected:
@@ -308,20 +304,34 @@ def run_isolated_ts_mutation_trial(
                 return _error_result(f"Mutante TS inválido: {exc}", mutants_tested=tested, killed=killed, survived=survived)
             if mutated_bytes == orig_bytes:
                 continue
-            proc: Any = None
-            run_os_error: OSError | None = None
+            proc, mutant_written = None, False
+            write_os_error = restore_os_error = run_os_error = None
             try:
-                _atomic_write_bytes(target_res, mutated_bytes)
                 try:
-                    proc = _invoke()
+                    _atomic_write_bytes(target_res, mutated_bytes)
                 except OSError as exc:
-                    run_os_error = exc
+                    write_os_error = exc
+                    append_diagnostic_log("ts_mutation", f"Erro ao gravar mutante TS '{target_res.name}': {exc}")
+                else:
+                    mutant_written = True
+                    try:
+                        proc = _invoke()
+                    except OSError as exc:
+                        run_os_error = exc
+                        append_diagnostic_log("ts_mutation", f"Erro ao executar mutação TS '{target_res.name}': {exc}")
             finally:
-                _restore_original_bytes(target_res, orig_bytes)
+                if mutant_written:
+                    try:
+                        _restore_original_bytes(target_res, orig_bytes)
+                    except OSError as exc:
+                        restore_os_error = exc
+                        append_diagnostic_log("ts_mutation", f"Erro ao restaurar arquivo TS '{target_res.name}': {exc}")
+            if write_os_error is not None:
+                return _error_result(f"Falha ao gravar mutante TS '{target_res.name}': {write_os_error}", mutants_tested=tested, killed=killed, survived=survived)
+            if restore_os_error is not None:
+                return _error_result(f"Falha ao restaurar arquivo TS '{target_res.name}': {restore_os_error}", mutants_tested=tested, killed=killed, survived=survived)
             if run_os_error is not None:
-                append_diagnostic_log("ts_mutation", f"Erro ao executar mutação TS '{target_res.name}': {run_os_error}")
                 return _error_result(f"Falha ao executar runner TS: {run_os_error}", mutants_tested=tested, killed=killed, survived=survived)
-
             tested += 1
             rc = 1 if getattr(proc, "returncode", 1) is None else int(getattr(proc, "returncode", 1))
             if rc == 0:
@@ -333,7 +343,6 @@ def run_isolated_ts_mutation_trial(
                 if base_err := _check_baseline_fail_closed():
                     return _error_result(base_err, mutants_tested=tested, killed=killed, survived=survived)
             killed += 1
-
         return {"success": not survived, "mutants_tested": tested, "killed": killed, "survived": survived, "error": ""}
 
 
